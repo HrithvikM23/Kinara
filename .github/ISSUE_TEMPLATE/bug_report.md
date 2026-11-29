@@ -5,9 +5,6 @@ title: "[BUG] "
 labels: bug
 assignees: ''
 ---
-
-> **Note**: Kinara is currently in **inactive maintenance status**. Issues and pull requests may not be actively monitored or maintained. Users are encouraged to fork the repository for fixes or ongoing work.
-
 ### Describe the Bug
 A clear and concise description of what the bug is.
 
