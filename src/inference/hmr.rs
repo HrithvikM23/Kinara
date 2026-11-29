@@ -115,53 +115,103 @@ impl HmrIpcClient {
         self.stdin.flush()?;
 
         // Response packet: 2B "KP" + u32 status + f64 ts + f32 conf + 3 f32 root + 52*9 f32 row-major rot
-        const RECORD_BYTES: usize = 2 + 4 + 8 + 4 + 12 + BONE_COUNT * 36;
-        let mut buf = vec![0u8; RECORD_BYTES];
+        let mut buf = vec![0u8; KP_RECORD_BYTES];
         self.stdout
             .read_exact(&mut buf)
             .context("HMR worker disconnected while sending pose")?;
-        if &buf[0..2] != b"KP" {
-            bail!("Corrupted HMR worker magic bytes");
-        }
-        let status = u32::from_le_bytes(buf[2..6].try_into().unwrap());
-        if status == 0 {
-            bail!("HMR worker signaled inference error");
-        }
-        let ts = f64::from_le_bytes(buf[6..14].try_into().unwrap());
-        let conf = f32::from_le_bytes(buf[14..18].try_into().unwrap());
-        let rx = f32::from_le_bytes(buf[18..22].try_into().unwrap());
-        let ry = f32::from_le_bytes(buf[22..26].try_into().unwrap());
-        let rz = f32::from_le_bytes(buf[26..30].try_into().unwrap());
-        let root_pos = Vec3::new(rx, ry, rz);
-
-        let mut local_rotations = [Mat3::IDENTITY; BONE_COUNT];
-        let base = 30usize;
-        for (j, slot) in local_rotations.iter_mut().enumerate() {
-            let mut row_major = [0.0_f32; 9];
-            for (k, val) in row_major.iter_mut().enumerate() {
-                let off = base + (j * 9 + k) * 4;
-                *val = f32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
-            }
-            *slot = Mat3::from_cols(
-                Vec3::new(row_major[0], row_major[3], row_major[6]),
-                Vec3::new(row_major[1], row_major[4], row_major[7]),
-                Vec3::new(row_major[2], row_major[5], row_major[8]),
-            );
-        }
-
-        let (world_positions, world_rotations) = rig.fk(root_pos, &local_rotations);
-        Ok(PoseFrame {
-            frame_index,
-            timestamp: ts,
-            root_pos,
-            local_rotations,
-            world_rotations,
-            world_positions,
-            confidence: conf,
-            face_landmarks: None,
-            face_blendshapes: None,
-        })
+        parse_kp_record(&buf, rig, frame_index)
     }
+}
+
+/// HMR IPC protocol emits the 52 body + hand SMPL-X bones (face bones 52..152 stay identity).
+const HMR_BONE_COUNT: usize = 52;
+const KP_RECORD_BYTES: usize = 2 + 4 + 8 + 4 + 12 + HMR_BONE_COUNT * 36;
+
+fn parse_kp_record(buf: &[u8], rig: &MixamoRig, frame_index: usize) -> Result<PoseFrame> {
+    if buf.len() < KP_RECORD_BYTES || &buf[0..2] != b"KP" {
+        bail!("Corrupted HMR worker magic bytes");
+    }
+    let status = u32::from_le_bytes(buf[2..6].try_into().unwrap());
+    if status == 0 {
+        bail!("HMR worker signaled inference error");
+    }
+    let ts = f64::from_le_bytes(buf[6..14].try_into().unwrap());
+    let conf = f32::from_le_bytes(buf[14..18].try_into().unwrap());
+    let rx = f32::from_le_bytes(buf[18..22].try_into().unwrap());
+    let ry = f32::from_le_bytes(buf[22..26].try_into().unwrap());
+    let rz = f32::from_le_bytes(buf[26..30].try_into().unwrap());
+    let root_pos = Vec3::new(rx, ry, rz);
+
+    let mut local_rotations = [Mat3::IDENTITY; BONE_COUNT];
+    let base = 30usize;
+    for (j, slot) in local_rotations[..HMR_BONE_COUNT].iter_mut().enumerate() {
+        let mut row_major = [0.0_f32; 9];
+        for (k, val) in row_major.iter_mut().enumerate() {
+            let off = base + (j * 9 + k) * 4;
+            *val = f32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        }
+        *slot = Mat3::from_cols(
+            Vec3::new(row_major[0], row_major[3], row_major[6]),
+            Vec3::new(row_major[1], row_major[4], row_major[7]),
+            Vec3::new(row_major[2], row_major[5], row_major[8]),
+        );
+    }
+
+    let (world_positions, world_rotations) = rig.fk(root_pos, &local_rotations);
+    Ok(PoseFrame {
+        frame_index,
+        timestamp: ts,
+        root_pos,
+        local_rotations,
+        world_rotations,
+        world_positions,
+        confidence: conf,
+        face_landmarks: None,
+        face_blendshapes: None,
+    })
+}
+
+/// Runs sequence-level HMR inference over an entire video clip via `tools/hmr_worker.py --batch-video`.
+pub fn infer_video_batch(
+    model: HmrModel,
+    device: &str,
+    video_path: &Path,
+    rig: &MixamoRig,
+) -> Result<Vec<PoseFrame>> {
+    let py = find_python_exe();
+    let script = Path::new("tools/hmr_worker.py");
+    if !script.exists() {
+        bail!("HMR IPC worker script missing at {:?}", script);
+    }
+    let mut child = Command::new(&py)
+        .arg(script)
+        .args(["--model", model.as_str(), "--device", device, "--batch-video"])
+        .arg(video_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .with_context(|| format!("Failed to spawn batch HMR worker via {py}"))?;
+    let mut stdout = BufReader::new(child.stdout.take().context("Missing worker stdout")?);
+    let mut line = String::new();
+    stdout.read_line(&mut line).context("Failed waiting for batch HMR handshake")?;
+    let hs: WorkerHandshake = serde_json::from_str(line.trim())
+        .with_context(|| format!("Invalid HMR worker handshake JSON: {line:?}"))?;
+    if !hs.ready {
+        let _ = child.kill();
+        bail!("HMR worker failed to initialize: {}", hs.error);
+    }
+    let mut frames = Vec::new();
+    let mut buf = vec![0u8; KP_RECORD_BYTES];
+    let mut idx = 0usize;
+    while stdout.read_exact(&mut buf).is_ok() {
+        frames.push(parse_kp_record(&buf, rig, idx)?);
+        idx += 1;
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        bail!("Batch HMR worker exited with status {status}");
+    }
+    Ok(frames)
 }
 
 impl Drop for HmrIpcClient {
@@ -195,13 +245,15 @@ fn find_python_exe() -> String {
             return p;
         }
     }
-    let venv_win = Path::new("venv-base/Scripts/python.exe");
-    if venv_win.exists() {
-        return venv_win.to_string_lossy().into_owned();
-    }
-    let venv_unix = Path::new("venv-base/bin/python");
-    if venv_unix.exists() {
-        return venv_unix.to_string_lossy().into_owned();
+    for candidate in [
+        "venv-base/Scripts/python.exe",
+        "../venv-base/Scripts/python.exe",
+        "venv-base/bin/python",
+        "../venv-base/bin/python",
+    ] {
+        if Path::new(candidate).exists() {
+            return candidate.to_string();
+        }
     }
     "python".to_string()
 }
