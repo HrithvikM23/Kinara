@@ -115,6 +115,34 @@ impl HingeSolver {
                 }
             }
 
+            // Reference leg_poles & arm_poles (ref/mocap/mixamo_rig.py:225-238):
+            // - Knees (1, 2): project anatomical pelvis left-right hinge axis (+X) so knees never bend sideways.
+            // - Elbows (16, 17): transport proximal collar/thorax hinge axis along shoulder-to-wrist swing,
+            //   blending smoothly with observed plane when confident and consistent with thorax posterior prior.
+            if upper < 3 {
+                let leg_pole = unit_dvec3(rotations[0] * DVec3::X, DVec3::X);
+                let blended = if prev_opt.is_some() {
+                    unit_dvec3(0.65 * leg_pole + 0.35 * transported, leg_pole)
+                } else {
+                    leg_pole
+                };
+                normal = perpendicular_dvec3(blended, direction, hint);
+                let pelvis_fwd = unit_dvec3(rotations[0] * DVec3::Z, DVec3::Z);
+                if (-normal.cross(direction)).dot(pelvis_fwd) < 0.0 {
+                    normal = unit_dvec3(pelvis_fwd.cross(direction), leg_pole);
+                }
+            } else {
+                let collar = if upper == 16 { 13 } else { 14 };
+                let arm_pole = unit_dvec3(rotations[collar] * normal0, normal0);
+                let transported_arm = align_dmat3(rotations[upper] * u0, direction) * arm_pole;
+                let blended = if prev_opt.is_some() {
+                    unit_dvec3(0.55 * normal + 0.45 * transported_arm, transported_arm)
+                } else {
+                    unit_dvec3(0.35 * normal + 0.65 * transported_arm, transported_arm)
+                };
+                normal = perpendicular_dvec3(blended, direction, hint);
+            }
+
             // Clamp flexion angle: knees [2°, 150°], elbows [5°, 155°]
             let (min_flex, max_flex) = if upper < 3 {
                 (2.0_f64.to_radians(), 150.0_f64.to_radians())
@@ -154,13 +182,16 @@ impl HingeSolver {
                 },
             );
 
-            // Swing-twist preservation: apply minimal shortest-arc rotation instead of overwriting parent twist
-            let old_upper_dir = rotations[upper] * u0;
-            rotations[upper] = align_dmat3(old_upper_dir, u) * rotations[upper];
-
+            // Reconstruct upper & middle in the exact shared hinge plane (ref/mocap/mixamo_rig.py:251-256)
+            // while preserving distal end-effector alignment via delta_mid.
             let old_mid_rot = rotations[middle];
-            let old_mid_dir = old_mid_rot * l0;
-            rotations[middle] = align_dmat3(old_mid_dir, v) * old_mid_rot;
+            for &(j, dir_j, ref_j) in &[(upper, u, u0), (middle, v, l0)] {
+                let normal_j = unit_dvec3(normal - dir_j * normal.dot(dir_j), normal);
+                let rest_n = unit_dvec3(normal0 - ref_j * normal0.dot(ref_j), normal0);
+                let now = DMat3::from_cols(dir_j, normal_j, dir_j.cross(normal_j));
+                let before = DMat3::from_cols(ref_j, rest_n, ref_j.cross(rest_n));
+                rotations[j] = now * before.transpose();
+            }
 
             // Propagate delta rotation to distal end-effector (foot/toe or hand/fingers)
             let delta_mid = rotations[middle] * old_mid_rot.transpose();
@@ -199,6 +230,7 @@ pub struct SolveContext {
 pub struct PoseRetargeter {
     hinges: HingeSolver,
     origin: Option<DVec3>,
+    prev_joints: Option<[DVec3; BODY_BONE_COUNT]>,
 }
 
 impl PoseRetargeter {
@@ -209,6 +241,7 @@ impl PoseRetargeter {
     pub fn reset(&mut self) {
         self.hinges.reset();
         self.origin = None;
+        self.prev_joints = None;
     }
 
     /// Retargets MediaPipe 33 metric world landmarks (plus screen landmarks for camera-space placement).
@@ -392,13 +425,22 @@ impl PoseRetargeter {
 
     fn solve_from_joints_22(
         &mut self,
-        pts: &[DVec3; BODY_BONE_COUNT],
+        raw_pts: &[DVec3; BODY_BONE_COUNT],
         head_target: Option<HeadTarget<'_>>,
         root_pos: Vec3,
         rig: &MixamoRig,
         confidence: f32,
         ctx: SolveContext,
     ) -> PoseFrame {
+        // Pre-IK landmark smoothing to suppress 2D/3D detector jitter before hinge solving
+        let smooth_alpha = (0.35 + 0.35 * confidence as f64).clamp(0.25, 0.70);
+        let pts: [DVec3; BODY_BONE_COUNT] = if let Some(prev) = self.prev_joints {
+            std::array::from_fn(|i| prev[i].lerp(raw_pts[i], smooth_alpha))
+        } else {
+            *raw_pts
+        };
+        self.prev_joints = Some(pts);
+        let pts = &pts;
         let mut world_rot = [DMat3::IDENTITY; BONE_COUNT];
 
         // 1. Pelvis rigid orientation via fit_frame

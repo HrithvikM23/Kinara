@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Kinara — Real-Time & Offline Markerless 3D Motion Capture CLI & Desktop UI.
 
 use anyhow::{bail, Result};
@@ -29,7 +30,7 @@ use kinara::video::VideoInputSource;
 )]
 struct CliArgs {
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -373,7 +374,10 @@ fn fetch_preset(preset: &str, mp_pose: &str, hmr_model: &str, model_dir: &Path) 
 
 fn main() -> Result<()> {
     let cli = CliArgs::parse();
-    match cli.command {
+    let Some(cmd) = cli.command else {
+        return launch_desktop_ui();
+    };
+    match cmd {
         Commands::Process {
             input,
             output,

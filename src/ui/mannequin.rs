@@ -1,11 +1,11 @@
 //! Binary FBX mesh loader and automatic 22-bone skinning for `assets/dummy.fbx`.
 
 use flate2::read::ZlibDecoder;
-use glam::Vec3;
+use glam::{Mat3, Vec3};
 use std::io::Read;
 use std::path::Path;
 
-use crate::skeleton::{MixamoRig, PoseFrame, BODY_BONE_COUNT};
+use crate::skeleton::{MixamoRig, PoseFrame, BODY_BONE_COUNT, BONE_COUNT};
 
 pub struct MannequinMesh {
     /// `(bone_idx, local_offset_in_bone_rest_space)` per vertex.
@@ -63,23 +63,43 @@ impl MannequinMesh {
             }
         }
 
-        // Auto-bind each vertex to its nearest Mixamo body bone segment (0..22)
+        // Auto-bind each vertex to its nearest Mixamo body bone in UE4 A-pose (-/+ 45 deg arms)
+        let mut bind_local = [Mat3::IDENTITY; BONE_COUNT];
+        bind_local[16] = Mat3::from_rotation_z(-45.0_f32.to_radians());
+        bind_local[17] = Mat3::from_rotation_z(45.0_f32.to_radians());
+        let (bind_pos, bind_rot) = rig.fk(rig.rest[0], &bind_local);
+
         let mut segs: Vec<(usize, Vec3, Vec3)> = Vec::with_capacity(BODY_BONE_COUNT);
         for j in 0..BODY_BONE_COUNT {
-            let a = rig.rest[j];
+            let a = bind_pos[j];
             let child = (1..BODY_BONE_COUNT)
                 .find(|&c| rig.parents[c] as usize == j)
-                .map(|c| rig.rest[c])
-                .unwrap_or_else(|| a + rig.ends[j]);
+                .map(|c| bind_pos[c])
+                .unwrap_or_else(|| a + bind_rot[j] * rig.ends[j]);
             segs.push((j, a, child));
         }
+
+        let hip_y = bind_pos[0].y;
 
         let bound_verts = raw
             .into_iter()
             .map(|v| {
+                // Torso half-width in dummy.fbx: ~0.195 at pecs/shoulders, ~0.175 at ribs/waist.
+                // Everything lateral to torso_max_x (and above hip_y - 0.20 for hanging hands) is arm/hand.
+                let torso_max_x = if v.y >= 1.28 { 0.195 } else { 0.175 };
                 let mut best_j = 0usize;
                 let mut best_d2 = f32::INFINITY;
                 for &(j, a, b) in &segs {
+                    let allowed = match j {
+                        16 | 18 | 20 => v.x >= torso_max_x && v.y >= hip_y - 0.25,
+                        17 | 19 | 21 => v.x <= -torso_max_x && v.y >= hip_y - 0.25,
+                        1 | 4 | 7 | 10 => v.x >= -0.015 && v.y <= hip_y + 0.04,
+                        2 | 5 | 8 | 11 => v.x <= 0.015 && v.y <= hip_y + 0.04,
+                        _ => v.x.abs() < torso_max_x || v.y > 1.44,
+                    };
+                    if !allowed {
+                        continue;
+                    }
                     let ab = b - a;
                     let len2 = ab.length_squared().max(1e-6);
                     let t = ((v - a).dot(ab) / len2).clamp(0.0, 1.0);
@@ -89,7 +109,7 @@ impl MannequinMesh {
                         best_j = j;
                     }
                 }
-                (best_j, v - rig.rest[best_j])
+                (best_j, bind_rot[best_j].transpose() * (v - bind_pos[best_j]))
             })
             .collect();
 

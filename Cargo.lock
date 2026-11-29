@@ -3,6 +3,22 @@
 version = 4
 
 [[package]]
+name = "Kinara"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "eframe",
+ "ffmpeg-sidecar",
+ "flate2",
+ "glam",
+ "image",
+ "ort",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ab_glyph"
 version = "0.2.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1852,22 +1868,6 @@ name = "khronos_api"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
-
-[[package]]
-name = "kinara"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "eframe",
- "ffmpeg-sidecar",
- "flate2",
- "glam",
- "image",
- "ort",
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "libc"

@@ -163,6 +163,7 @@ impl AdaptiveRotationFilter {
 pub struct PoseTemporalFilter {
     rot_filter: AdaptiveRotationFilter,
     root_filter: AdaptiveVec3Filter,
+    prev_shapes: Option<Vec<(String, f32)>>,
     last_time: Option<f64>,
 }
 
@@ -170,8 +171,9 @@ impl PoseTemporalFilter {
     pub fn new(strength: f64) -> Self {
         let scale = strength_scale(strength);
         Self {
-            rot_filter: AdaptiveRotationFilter::new(1.2 / scale, 0.65 / scale, 8.0 / scale),
-            root_filter: AdaptiveVec3Filter::new(1.2 / scale, 4.0 / scale, 8.0 / scale),
+            rot_filter: AdaptiveRotationFilter::new(1.0 / scale, 0.55 / scale, 7.0 / scale),
+            root_filter: AdaptiveVec3Filter::new(1.0 / scale, 3.5 / scale, 7.0 / scale),
+            prev_shapes: None,
             last_time: None,
         }
     }
@@ -179,6 +181,7 @@ impl PoseTemporalFilter {
     pub fn reset(&mut self) {
         self.rot_filter.reset();
         self.root_filter.reset();
+        self.prev_shapes = None;
         self.last_time = None;
     }
 
@@ -196,6 +199,16 @@ impl PoseTemporalFilter {
             root_filtered.z as f32,
         );
         frame.local_rotations = local_filtered;
+        if let Some(ref mut shapes) = frame.face_blendshapes {
+            if let Some(ref prev) = self.prev_shapes {
+                for (name, val) in shapes.iter_mut() {
+                    if let Some((_, pval)) = prev.iter().find(|(n, _)| n == name) {
+                        *val = *pval * 0.55 + *val * 0.45;
+                    }
+                }
+            }
+            self.prev_shapes = Some(shapes.clone());
+        }
         frame.update_fk(rig);
     }
 }
