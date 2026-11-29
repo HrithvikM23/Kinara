@@ -9,7 +9,7 @@ import bpy
 
 from .bake import BakeJob
 from .constants import (
-    ACTOR_FRAME, ACTOR_ID_BYTES, LIMIT, MAX_ACTORS, MAX_BAD_FRAMES, OWNER,
+    ACTOR, ACTOR_FRAME, ACTOR_ID_BYTES, LIMIT, MAX_ACTORS, MAX_BAD_FRAMES, OWNER,
     PoseError, RECOVERABLE, SELECTION_COUNT, SKELETON, SNAPSHOT,
 )
 from .rig import canonical_rigs, RigTarget, valid_actor_id
@@ -93,6 +93,7 @@ class Receiver:
         if target is None:
             raise ValueError('Select an actively streaming armature in Object Mode.')
         job = BakeJob(context, *target)
+        assert self.sock is not None
         self.sock.sendall(b'B' + bytes.fromhex(job.actor) + bytes.fromhex(job.key))
         self.bake = job
         self.bake_pending = True
@@ -148,10 +149,11 @@ class Receiver:
             self.visible.discard(job.rig.object)
         self.bake = None
         self.bake_status = f'Baked {len(job.times)} frames - rig detached'
-        try:
-            self.sock.sendall(b'A' + bytes.fromhex(job.actor))
-        except OSError:
-            self.close('Stream stopped after baking.')
+        if self.sock is not None:
+            try:
+                self.sock.sendall(b'A' + bytes.fromhex(job.actor))
+            except OSError:
+                self.close('Stream stopped after baking.')
         return True
 
     def apply(self, context, payload):
@@ -322,7 +324,7 @@ def inactive_rigs(context):
     else:
         candidates = {obj for obj in canonical_rigs(context.scene)
                       if obj.library is None and len(obj.users_scene) == 1}
-    users = bpy.data.user_map(subset=candidates) if candidates else {}
+    users = bpy.data.user_map(subset=list(candidates)) if candidates else {}
     return sorted((obj for obj in candidates if obj.override_library is None
                    and all(isinstance(user, (bpy.types.Collection, bpy.types.Scene))
                            for user in users.get(obj, ()))), key=lambda obj: obj.name)

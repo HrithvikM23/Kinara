@@ -182,7 +182,15 @@ impl RtmposePipeline {
         };
         let pose_path = ensure_model(model_dir, pose_id)?;
         let pose_session = build_ort_session(&pose_path, backend)?;
-        let (pose_w, pose_h) = (192usize, 256usize);
+        let (mut pose_w, mut pose_h) = (192usize, 256usize);
+        if let Some(inp) = pose_session.inputs().first() {
+            if let ort::value::ValueType::Tensor { shape, .. } = inp.dtype() {
+                if shape.len() == 4 && shape[2] > 0 && shape[3] > 0 {
+                    pose_h = shape[2] as usize;
+                    pose_w = shape[3] as usize;
+                }
+            }
+        }
 
         let hand_session = if !wholebody && hands {
             let hand_path = ensure_model(model_dir, ModelId::RtmposeHand)?;

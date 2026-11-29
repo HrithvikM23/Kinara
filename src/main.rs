@@ -216,13 +216,15 @@ fn run_pipeline(
         })?)
     };
 
-    let mut filters: HashMap<u64, PoseTemporalFilter> = HashMap::new();
+   let mut filters: HashMap<u64, PoseTemporalFilter> = HashMap::new();
     let mut foot_locks: HashMap<u64, LiveFootLock> = HashMap::new();
     let mut primary_frames = Vec::new();
     let mut frame_index = 0usize;
     let is_streaming = stream_server.is_some();
+    let frame_period = std::time::Duration::from_secs_f64(1.0 / fps.max(1.0));
 
     while let Some(rgb) = video.read_frame()? {
+        let frame_start = std::time::Instant::now();
         let timestamp = frame_index as f64 / fps.max(1.0);
         let mut people = if let Some(ref mut infer) = session {
             infer.infer_people(
@@ -257,6 +259,9 @@ fn run_pipeline(
                 .map(|(tid, p)| (*tid, format!("Kinara Actor {tid}"), p.clone()))
                 .collect();
             srv.broadcast_actors(&batch);
+            if let Some(rem) = frame_period.checked_sub(frame_start.elapsed()) {
+                std::thread::sleep(rem);
+            }
         }
 
         if let Some((_, primary)) = people.into_iter().next() {

@@ -133,6 +133,7 @@ struct ClientConn {
     include_selection: bool,
     detached: HashSet<String>,
     rx_buf: Vec<u8>,
+    pending_bakes: Vec<String>,
     closed: bool,
 }
 
@@ -184,6 +185,7 @@ impl BlenderStreamServer {
                 include_selection: false,
                 detached: HashSet::new(),
                 rx_buf: Vec::new(),
+                pending_bakes: Vec::new(),
                 closed: false,
             });
             added = true;
@@ -316,8 +318,7 @@ impl BlenderStreamServer {
     }
 
     pub fn poll_client_commands(&mut self) {
-        let mut to_bake: Vec<(usize, String)> = Vec::new();
-        for (idx, client) in self.clients.iter_mut().enumerate() {
+        for client in &mut self.clients {
             let mut tmp = [0u8; 4096];
             loop {
                 match client.stream.read(&mut tmp) {
@@ -360,7 +361,7 @@ impl BlenderStreamServer {
                         let req_key = hex_encode(&client.rx_buf[33..65]);
                         client.rx_buf.drain(..65);
                         if req_key == self.rig.rig_key && self.recorded_actors.contains_key(&req_actor) {
-                            to_bake.push((idx, req_actor));
+                            client.pending_bakes.push(req_actor);
                         } else if let Ok(err_pkt) =
                             encode_packet(b'F', b"Unexpected actor or rig key for bake.")
                         {
@@ -375,10 +376,14 @@ impl BlenderStreamServer {
         }
         self.clients.retain(|c| !c.closed);
 
-        for (idx, actor_hex) in to_bake {
-            if idx < self.clients.len() {
-                let _ = self.send_bake_to_client(idx, &actor_hex);
+        let mut to_bake: Vec<(usize, String)> = Vec::new();
+        for (idx, client) in self.clients.iter_mut().enumerate() {
+            for actor_hex in client.pending_bakes.drain(..) {
+                to_bake.push((idx, actor_hex));
             }
+        }
+        for (idx, actor_hex) in to_bake {
+            let _ = self.send_bake_to_client(idx, &actor_hex);
         }
     }
 

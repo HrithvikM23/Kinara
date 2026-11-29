@@ -239,11 +239,11 @@ impl KinaraApp {
 impl eframe::App for KinaraApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let (running, status, latest_rgb, latest_poses, rec_len) = {
-            let st = self.shared.lock().unwrap();
+            let mut st = self.shared.lock().unwrap();
             (
                 st.running,
                 st.status.clone(),
-                st.latest_rgb.clone(),
+                st.latest_rgb.take(),
                 st.latest_poses.clone(),
                 st.recorded.len(),
             )
@@ -252,7 +252,11 @@ impl eframe::App for KinaraApp {
         if let Some(rgb) = latest_rgb {
             let size = [rgb.width() as usize, rgb.height() as usize];
             let color_img = egui::ColorImage::from_rgb(size, rgb.as_raw());
-            self.video_tex = Some(ctx.load_texture("kinara_cam", color_img, egui::TextureOptions::LINEAR));
+            if let Some(ref mut tex) = self.video_tex {
+                tex.set(color_img, egui::TextureOptions::LINEAR);
+            } else {
+                self.video_tex = Some(ctx.load_texture("kinara_cam", color_img, egui::TextureOptions::LINEAR));
+            }
         }
 
         if running {
