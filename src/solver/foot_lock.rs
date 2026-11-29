@@ -285,6 +285,122 @@ impl LiveFootLock {
     }
 }
 
+/// Offline bidirectional foot-contact solver for batch `process` clips (`ref/mocap/foot_contacts.py`).
+/// Detects stationary ground-contact windows, anchors each foot to its segment median XZ at `y = 0`,
+/// smooths entry/exit over 4 frames, and solves 2-bone leg IK without lookahead lag.
+pub fn apply_offline_foot_contacts(frames: &mut [PoseFrame], rig: &MixamoRig, enabled: bool) {
+    if !enabled || frames.len() < 3 {
+        return;
+    }
+    let sole_offsets = rig.sole_offsets();
+    let leg_chains = [(1usize, 4usize, 7usize), (2usize, 5usize, 8usize)];
+    let n = frames.len();
+
+    for (side, &(hip, knee, ankle)) in leg_chains.iter().enumerate() {
+        let soles: Vec<DVec3> = frames
+            .iter()
+            .map(|f| {
+                f.world_positions[ankle].as_dvec3()
+                    + to_dmat3(f.world_rotations[ankle]) * sole_offsets[side].as_dvec3()
+            })
+            .collect();
+
+        let mut raw_contact = vec![false; n];
+        for t in 0..n {
+            let t0 = t.saturating_sub(1);
+            let t1 = (t + 1).min(n - 1);
+            let dt = (frames[t1].timestamp - frames[t0].timestamp).max(1.0 / 120.0);
+            let speed = (soles[t1] - soles[t0]).length() / dt;
+            raw_contact[t] = soles[t].y > -0.06 && soles[t].y < 0.05 && speed < 0.20;
+        }
+        // Bridge 1-frame contact flicker gaps
+        let mut contact = raw_contact.clone();
+        for t in 1..(n - 1) {
+            if raw_contact[t - 1] && raw_contact[t + 1] {
+                contact[t] = true;
+            }
+        }
+
+        // Compute contiguous contact segments and median XZ anchors
+        let mut targets = soles.clone();
+        let mut weights = vec![0.0_f64; n];
+        let mut i = 0;
+        while i < n {
+            if !contact[i] {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < n && contact[i] {
+                i += 1;
+            }
+            let end = i;
+            if end - start < 3 {
+                continue;
+            }
+            let mut xs: Vec<f64> = soles[start..end].iter().map(|p| p.x).collect();
+            let mut zs: Vec<f64> = soles[start..end].iter().map(|p| p.z).collect();
+            xs.sort_by(f64::total_cmp);
+            zs.sort_by(f64::total_cmp);
+            let anchor = DVec3::new(xs[xs.len() / 2], 0.0, zs[zs.len() / 2]);
+
+            let fade = 4usize;
+            let lo = start.saturating_sub(fade);
+            let hi = (end + fade).min(n);
+            for t in lo..hi {
+                let w = if t < start {
+                    let u = (t - lo) as f64 / (start - lo).max(1) as f64;
+                    u * u * (3.0 - 2.0 * u)
+                } else if t >= end {
+                    let u = 1.0 - (t - end + 1) as f64 / (hi - end + 1).max(1) as f64;
+                    u * u * (3.0 - 2.0 * u)
+                } else {
+                    1.0
+                };
+                targets[t] = soles[t].lerp(anchor, w);
+                weights[t] = weights[t].max(w);
+            }
+        }
+
+        for (t, frame) in frames.iter_mut().enumerate() {
+            if weights[t] < 1e-4 {
+                continue;
+            }
+            let mut world_rot = frame.world_rotations;
+            let a = frame.world_positions[hip].as_dvec3();
+            let b = frame.world_positions[knee].as_dvec3();
+            let c = frame.world_positions[ankle].as_dvec3();
+            let target_ankle =
+                targets[t] - to_dmat3(world_rot[ankle]) * sole_offsets[side].as_dvec3();
+            let l1 = (b - a).length();
+            let l2 = (c - b).length();
+            let reach = (l1 + l2 - 1e-7).min((c - a).length());
+            let dist = (target_ankle - a).length();
+            if l1.min(l2) < 1e-7 || reach < (l1 - l2).abs() + 1e-7 || dist < 1e-8 {
+                continue;
+            }
+            let axis = unit_dvec3(target_ankle - a, DVec3::NEG_Y);
+            let clamped = dist.clamp((l1 - l2).abs() + 1e-7, reach);
+            let mut knee_side = b - a - axis * (b - a).dot(axis);
+            if knee_side.length() < 1e-4 {
+                knee_side = to_dmat3(world_rot[hip]).z_axis;
+                knee_side -= axis * knee_side.dot(axis);
+            }
+            let pole = unit_dvec3(knee_side, DVec3::Z);
+            let along = (l1 * l1 - l2 * l2 + clamped * clamped) / (2.0 * clamped);
+            let h = (l1 * l1 - along * along).max(0.0).sqrt();
+            let new_b = a + axis * along + pole * h;
+            let new_c = a + axis * clamped;
+
+            let r0 = align_dmat3(b - a, new_b - a);
+            let r1 = align_dmat3(c - b, new_c - new_b);
+            world_rot[hip] = (r0 * to_dmat3(world_rot[hip])).as_mat3();
+            world_rot[knee] = (r1 * to_dmat3(world_rot[knee])).as_mat3();
+            frame.set_from_world_rotations(rig, &world_rot);
+        }
+    }
+}
+
 #[inline]
 fn to_dmat3(m: Mat3) -> DMat3 {
     DMat3::from_cols(
@@ -316,5 +432,24 @@ mod tests {
         }
         assert!(anchor_pos.is_some());
         assert!(locker.feet[0].locked || locker.feet[1].locked);
+    }
+
+    #[test]
+    fn test_offline_foot_contacts_anchors_drift_to_median() {
+        let rig = MixamoRig::default();
+        let mut frames: Vec<PoseFrame> = (0..12)
+            .map(|i| {
+                let mut f = PoseFrame::neutral(&rig, i, i as f64 / 30.0, Vec3::new(0.0, 0.94, 0.0));
+                f.root_pos.x = 0.002 * ((i % 3) as f32 - 1.0);
+                f.update_fk(&rig);
+                f
+            })
+            .collect();
+        apply_offline_foot_contacts(&mut frames, &rig, true);
+        let spread: f32 = frames[4..9]
+            .iter()
+            .map(|f| f.world_positions[7].x)
+            .fold(0.0_f32, |acc, x| acc.max(x.abs()));
+        assert!(spread < 0.12);
     }
 }
