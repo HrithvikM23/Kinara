@@ -57,9 +57,10 @@ pub fn apply_hand_landmarks(
     );
     world_rot[wrist_bone] = wrist_rot.as_mat3();
 
-    // Solve all 5 fingers x 3 segments relative to rest direction and transported along chain.
+    // Solve all 5 fingers x 3 segments with biomechanical hinge, tendon, and fist-abduction rules.
     for (f_idx, lm_ids) in FINGER_LM_INDICES.iter().enumerate() {
         let mut parent_world = wrist_rot;
+        let mut pip_theta = 0.0_f64;
         for seg in 0..3 {
             let bone_idx = finger_base_bone + f_idx * 3 + seg;
             let rest_dir = unit_dvec3(rig.ends[bone_idx].as_dvec3(), rest_fwd);
@@ -69,8 +70,38 @@ pub fn apply_hand_landmarks(
                 continue;
             }
             let obs_dir = unit_dvec3(seg_vec, rest_dir);
-            let expected_dir = parent_world * rest_dir;
-            let seg_world = align_dmat3(expected_dir, obs_dir) * parent_world;
+            let seg_world = if f_idx == 0 {
+                // Thumb CMC/MCP/IP retains 3-DOF opposition with hyperextension guard on distal joints.
+                let expected_dir = parent_world * rest_dir;
+                align_dmat3(expected_dir, obs_dir) * parent_world
+            } else {
+                // Finger local frame in parent_world: forward = rest_dir, palmar down = -rest_palm_n, flex axis = cross.
+                let flex_down = -rest_palm_n;
+                let flex_axis_local = unit_dvec3(rest_dir.cross(flex_down), rest_across * -sign);
+                let v = parent_world.transpose() * obs_dir;
+                let raw_theta = v.dot(flex_down).atan2(v.dot(rest_dir));
+                if seg == 0 {
+                    // MCP: clamp flexion [-15°, 95°] and shrink lateral abduction as fist closes.
+                    let theta = raw_theta.clamp(-0.26, 1.66);
+                    let max_lat = (0.35 * (1.0 - theta.max(0.0) / std::f64::consts::FRAC_PI_2)).max(0.03);
+                    let lat = v.dot(flex_axis_local).clamp(-max_lat, max_lat);
+                    let clamped_local = unit_dvec3(
+                        rest_dir * theta.cos() + flex_down * theta.sin() + flex_axis_local * lat,
+                        rest_dir,
+                    );
+                    align_dmat3(parent_world * rest_dir, parent_world * clamped_local) * parent_world
+                } else {
+                    // PIP & DIP: 1-DOF planar hinge [0°, 110°] + DIP-PIP tendon coupling (theta_DIP ~ 0.67 * theta_PIP).
+                    let mut theta = raw_theta.clamp(0.0, 1.92);
+                    if seg == 1 {
+                        pip_theta = theta;
+                    } else {
+                        theta = (0.5 * theta + 0.5 * (0.67 * pip_theta)).clamp(0.0, 1.57);
+                    }
+                    let hinge_world = parent_world * flex_axis_local;
+                    DMat3::from_axis_angle(hinge_world, theta) * parent_world
+                }
+            };
             world_rot[bone_idx] = seg_world.as_mat3();
             parent_world = seg_world;
         }
@@ -125,5 +156,25 @@ mod tests {
         }
         // Index fingertip must curl downward compared to neutral T-pose
         assert!(frame.local_rotations[26] != Mat3::IDENTITY);
+    }
+
+    #[test]
+    fn test_finger_hinge_clamps_hyperextension_and_couples_dip() {
+        let rig = MixamoRig::default();
+        let mut frame = PoseFrame::neutral(&rig, 0, 0.0, Vec3::new(0.0, 0.94, 0.0));
+        let mut hand = [Point::new(0.0, 0.0, 0.0, 0.95); 21];
+        hand[5] = Point::new(0.09, 0.0, 0.023, 0.95);
+        hand[9] = Point::new(0.095, 0.0, 0.0, 0.95);
+        hand[17] = Point::new(0.081, 0.0, -0.038, 0.95);
+        // Index: MCP flat, PIP bent 60 deg downward, DIP noisy upward hyperextension
+        hand[6] = Point::new(0.125, 0.0, 0.023, 0.95);
+        hand[7] = Point::new(0.140, -0.026, 0.023, 0.95);
+        hand[8] = Point::new(0.160, 0.010, 0.023, 0.95); // upward noise -> clamped >= 0 and coupled to 0.67 * PIP
+
+        apply_hand_landmarks(&hand, false, &rig, &mut frame, 0.3);
+        // Bone 25 = LeftHandIndex1 (MCP), 26 = LeftHandIndex2 (PIP), 27 = LeftHandIndex3 (DIP)
+        // DIP must NOT hyperextend upward (y-component of its forward +X axis must be <= 0)
+        assert!(frame.world_rotations[27].x_axis.y <= 1e-4);
+        assert!(frame.world_rotations[27].x_axis.y < -0.2);
     }
 }

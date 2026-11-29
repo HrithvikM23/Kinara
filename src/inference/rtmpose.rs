@@ -6,6 +6,7 @@ use image::RgbImage;
 use ort::session::Session;
 use std::path::Path;
 
+use crate::inference::mediapipe::run_hand_landmarker_crop;
 use crate::inference::models::{
     build_ort_session, decode_simcc_2d, ensure_model, letterbox_rgb_hwc, nms_boxes,
     top_left_letterbox_rgb, ExecutionBackend, IoUTracker, ModelId,
@@ -157,6 +158,7 @@ pub struct RtmposePipeline {
     pose_h: usize,
     is_wholebody: bool,
     hand_session: Option<Session>,
+    hand_3d_session: Option<Session>,
     tracker: IoUTracker,
     retargeters: HashMap<u64, PoseRetargeter>,
     last_good_coco: HashMap<u64, [Point; 17]>,
@@ -194,6 +196,13 @@ impl RtmposePipeline {
         } else {
             None
         };
+        let hand_3d_session = if hands {
+            ensure_model(model_dir, ModelId::MpHand)
+                .ok()
+                .and_then(|p| build_ort_session(&p, backend).ok())
+        } else {
+            None
+        };
 
         Ok(Self {
             detector,
@@ -202,6 +211,7 @@ impl RtmposePipeline {
             pose_h,
             is_wholebody: wholebody,
             hand_session,
+            hand_3d_session,
             tracker: IoUTracker::default(),
             retargeters: HashMap::new(),
             last_good_coco: HashMap::new(),
@@ -314,40 +324,81 @@ impl RtmposePipeline {
             );
 
             if hand_ik {
-                if self.is_wholebody && kpts.len() >= 133 {
-                    let left_h: [Point; 21] = std::array::from_fn(|i| kpts[91 + i]);
-                    let right_h: [Point; 21] = std::array::from_fn(|i| kpts[112 + i]);
-                    apply_hand_2d_lifted(&left_h, false, rig, &mut pose);
-                    apply_hand_2d_lifted(&right_h, true, rig, &mut pose);
-                } else if let Some(ref mut hand_sess) = self.hand_session {
-                    for &(is_right, elbow_idx, wrist_idx) in &[(false, 7usize, 9usize), (true, 8usize, 10usize)] {
-                        let elbow = coco[elbow_idx];
-                        let wrist = coco[wrist_idx];
-                        if wrist.confidence < 0.15 {
-                            continue;
+                for &(is_right, elbow_idx, wrist_idx, wb_offset) in &[
+                    (false, 7usize, 9usize, 91usize),
+                    (true, 8usize, 10usize, 112usize),
+                ] {
+                    let wb_hand: Option<[Point; 21]> = if self.is_wholebody && kpts.len() >= wb_offset + 21 {
+                        Some(std::array::from_fn(|i| kpts[wb_offset + i]))
+                    } else {
+                        None
+                    };
+
+                    // Prefer 3D hand crop inference (`mp_hand_cv.onnx`) for true Z depth; fall back to 2D.
+                    let mut solved_3d = false;
+                    if let Some(ref mut h3d) = self.hand_3d_session {
+                        let hint = if let Some(ref hpts) = wb_hand {
+                            let avg_c = hpts.iter().map(|p| p.confidence).sum::<f32>() / 21.0;
+                            if avg_c >= 0.15 {
+                                let w_pt = Vec2::new(hpts[0].x, hpts[0].y);
+                                let m_pt = Vec2::new(hpts[9].x, hpts[9].y);
+                                let delta = m_pt - w_pt;
+                                let span = delta.length().max(18.0);
+                                let up = delta.normalize_or_zero();
+                                let up = if up.length_squared() > 0.5 { up } else { Vec2::new(0.0, -1.0) };
+                                Some((w_pt + up * (span * 0.8), up, (span * 3.0).clamp(64.0, img_w.max(img_h))))
+                            } else {
+                                None
+                            }
+                        } else if coco[wrist_idx].confidence >= 0.15 {
+                            let elbow = Vec2::new(coco[elbow_idx].x, coco[elbow_idx].y);
+                            let wrist = Vec2::new(coco[wrist_idx].x, coco[wrist_idx].y);
+                            let delta = wrist - elbow;
+                            let len = delta.length().max(24.0);
+                            let up = delta.normalize_or_zero();
+                            let up = if up.length_squared() > 0.5 { up } else { Vec2::new(0.0, -1.0) };
+                            Some((wrist + up * (len * 0.35), up, (len * 1.4).clamp(64.0, img_w.max(img_h))))
+                        } else {
+                            None
+                        };
+                        if let Some((center, up, side)) = hint {
+                            if let Some((world_21, _)) = run_hand_landmarker_crop(h3d, img, center, up, side)? {
+                                apply_hand_landmarks(&world_21, is_right, rig, &mut pose, 0.35);
+                                solved_3d = true;
+                            }
                         }
-                        let delta = Vec2::new(wrist.x - elbow.x, wrist.y - elbow.y);
-                        let len = delta.length().max(24.0);
-                        let h_center = Vec2::new(wrist.x, wrist.y) + delta.normalize_or_zero() * (len * 0.35);
-                        let h_side = (len * 1.4).clamp(48.0, img_w.max(img_h));
-                        let hx = h_center.x - h_side * 0.5;
-                        let hy = h_center.y - h_side * 0.5;
-                        let h_nchw = prepare_imagenet_crop_nchw(img, hx, hy, h_side, h_side, 256, 256);
-                        let h_in = ort::value::Tensor::from_array(([1, 3, 256, 256], h_nchw))?;
-                        let h_out = hand_sess.run(ort::inputs![h_in])?;
-                        let (hsx_s, hsx) = h_out[0].try_extract_tensor::<f32>()?;
-                        let (hsy_s, hsy) = h_out[1].try_extract_tensor::<f32>()?;
-                        let h_pts = decode_simcc_2d(
-                            hsx,
-                            hsy,
-                            hsx_s[1] as usize,
-                            [hsx_s[2] as usize, hsy_s[2] as usize],
-                            [hx, hy, h_side, h_side],
-                            [256, 256],
-                        );
-                        if h_pts.len() >= 21 {
-                            let arr: [Point; 21] = std::array::from_fn(|i| h_pts[i]);
-                            apply_hand_2d_lifted(&arr, is_right, rig, &mut pose);
+                    }
+                    if !solved_3d {
+                        if let Some(ref hpts) = wb_hand {
+                            apply_hand_2d_lifted(hpts, is_right, rig, &mut pose);
+                        } else if let Some(ref mut hand_sess) = self.hand_session {
+                            let elbow = coco[elbow_idx];
+                            let wrist = coco[wrist_idx];
+                            if wrist.confidence >= 0.15 {
+                                let delta = Vec2::new(wrist.x - elbow.x, wrist.y - elbow.y);
+                                let len = delta.length().max(24.0);
+                                let h_center = Vec2::new(wrist.x, wrist.y) + delta.normalize_or_zero() * (len * 0.35);
+                                let h_side = (len * 1.4).clamp(48.0, img_w.max(img_h));
+                                let hx = h_center.x - h_side * 0.5;
+                                let hy = h_center.y - h_side * 0.5;
+                                let h_nchw = prepare_imagenet_crop_nchw(img, hx, hy, h_side, h_side, 256, 256);
+                                let h_in = ort::value::Tensor::from_array(([1, 3, 256, 256], h_nchw))?;
+                                let h_out = hand_sess.run(ort::inputs![h_in])?;
+                                let (hsx_s, hsx) = h_out[0].try_extract_tensor::<f32>()?;
+                                let (hsy_s, hsy) = h_out[1].try_extract_tensor::<f32>()?;
+                                let h_pts = decode_simcc_2d(
+                                    hsx,
+                                    hsy,
+                                    hsx_s[1] as usize,
+                                    [hsx_s[2] as usize, hsy_s[2] as usize],
+                                    [hx, hy, h_side, h_side],
+                                    [256, 256],
+                                );
+                                if h_pts.len() >= 21 {
+                                    let arr: [Point; 21] = std::array::from_fn(|i| h_pts[i]);
+                                    apply_hand_2d_lifted(&arr, is_right, rig, &mut pose);
+                                }
+                            }
                         }
                     }
                 }

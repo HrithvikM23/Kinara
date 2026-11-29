@@ -224,9 +224,17 @@ impl MediaPipePipeline {
             },
         );
 
-        if hand_ik && self.palm_det.is_some() && self.hand_landmarker.is_some() {
-            for (world_hand, is_right) in self.detect_hands_3d(img, img_w, img_h)? {
-                apply_hand_landmarks(&world_hand, is_right, rig, &mut pose, 0.4);
+        if hand_ik && self.hand_landmarker.is_some() {
+            let mut hands = if let Some(ref scr) = screen_33 {
+                self.detect_hands_from_pose_hints(img, scr, img_w, img_h)?
+            } else {
+                Vec::new()
+            };
+            if hands.is_empty() && self.palm_det.is_some() {
+                hands = self.detect_hands_3d(img, img_w, img_h)?;
+            }
+            for (world_hand, is_right) in hands {
+                apply_hand_landmarks(&world_hand, is_right, rig, &mut pose, 0.35);
             }
         }
 
@@ -392,9 +400,9 @@ impl MediaPipePipeline {
         let Some(ref mut palm_det) = self.palm_det else {
             return Ok(Vec::new());
         };
-        let Some(ref mut hand_lm) = self.hand_landmarker else {
+        if self.hand_landmarker.is_none() {
             return Ok(Vec::new());
-        };
+        }
 
         let (hwc, pad_x, pad_y, det_scale) = letterbox_rgb_hwc(img, 192, 192, [0.0, 0.0, 0.0]);
         let mut nhwc = Vec::with_capacity(192 * 192 * 3);
@@ -444,6 +452,9 @@ impl MediaPipePipeline {
         }
 
         let keep = nms_boxes(&mut boxes, 0.3);
+        let Some(ref mut hand_lm) = self.hand_landmarker else {
+            return Ok(Vec::new());
+        };
         let mut results = Vec::new();
         for idx in keep.into_iter().take(2) {
             let (center, palm_sz, p0, p2) = palms[idx];
@@ -455,49 +466,108 @@ impl MediaPipePipeline {
             };
             let shift_center = center + up_dir * (palm_sz * 0.5);
             let crop_side = (palm_sz * 2.6).max(48.0);
-            let angle_rad = std::f32::consts::FRAC_PI_2 - (-up_dir.y).atan2(up_dir.x);
-            let crop = extract_rotated_crop_rgb(
-                img,
-                [shift_center.x, shift_center.y],
-                [crop_side, crop_side],
-                -angle_rad,
-                [224, 224],
-            );
-            let mut h_in_buf = Vec::with_capacity(224 * 224 * 3);
-            for [r, g, b] in crop {
-                h_in_buf.push(r / 255.0);
-                h_in_buf.push(g / 255.0);
-                h_in_buf.push(b / 255.0);
+            if let Some(res) = run_hand_landmarker_crop(hand_lm, img, shift_center, up_dir, crop_side)? {
+                results.push(res);
             }
-            let h_in = ort::value::Tensor::from_array(([1, 224, 224, 3], h_in_buf))?;
-            let h_out = hand_lm.run(ort::inputs![h_in])?;
-
-            // mp_hand_cv outputs: Identity(63 screen), Identity_1(1 conf), Identity_2(1 handedness), Identity_3(63 world)
-            let (_, conf_d) = h_out[1].try_extract_tensor::<f32>()?;
-            let (_, hand_d) = h_out[2].try_extract_tensor::<f32>()?;
-            let (_, w_d) = h_out[3].try_extract_tensor::<f32>()?;
-            let conf = conf_d[0];
-            if conf < 0.45 {
-                continue;
-            }
-            let is_right = hand_d[0] >= 0.5;
-            let right_axis = Vec2::new(-up_dir.y, up_dir.x);
-            let down_axis = Vec2::new(-up_dir.x, -up_dir.y);
-
-            let mut world_21 = [Point::zero(); 21];
-            for k in 0..21 {
-                let wx = w_d[k * 3];
-                let wy = w_d[k * 3 + 1];
-                let wz = w_d[k * 3 + 2];
-                // Flip from MediaPipe image(+x right, +y down, +z away) to Mixamo Y-up(+x, -y, -z)
-                let sx = right_axis.x * wx + down_axis.x * wy;
-                let sy = right_axis.y * wx + down_axis.y * wy;
-                world_21[k] = Point::new(sx, -sy, -wz, conf);
-            }
-            results.push((world_21, is_right));
         }
         Ok(results)
     }
+
+    fn detect_hands_from_pose_hints(
+        &mut self,
+        img: &RgbImage,
+        scr: &[Point; 33],
+        img_w: f32,
+        img_h: f32,
+    ) -> Result<Vec<([Point; 21], bool)>> {
+        let Some(ref mut hand_lm) = self.hand_landmarker else {
+            return Ok(Vec::new());
+        };
+        let max_side = img_w.max(img_h);
+        let mut results = Vec::new();
+        // MediaPipe Pose: Left (13=elbow, 15=wrist, 17=pinky, 19=index), Right (14, 16, 18, 20)
+        for &(is_right, elbow_i, wrist_i, pinky_i, index_i) in &[
+            (false, 13usize, 15usize, 17usize, 19usize),
+            (true, 14usize, 16usize, 18usize, 20usize),
+        ] {
+            let wrist = scr[wrist_i];
+            if wrist.confidence < 0.25 {
+                continue;
+            }
+            let w_pt = Vec2::new(wrist.x, wrist.y);
+            let hand_mid = if scr[pinky_i].confidence > 0.2 && scr[index_i].confidence > 0.2 {
+                Vec2::new(
+                    0.5 * (scr[pinky_i].x + scr[index_i].x),
+                    0.5 * (scr[pinky_i].y + scr[index_i].y),
+                )
+            } else {
+                let elbow = Vec2::new(scr[elbow_i].x, scr[elbow_i].y);
+                let forearm = w_pt - elbow;
+                w_pt + forearm * 0.28
+            };
+            let delta = hand_mid - w_pt;
+            let palm_span = delta.length().max(18.0);
+            let up_dir = delta.normalize_or_zero();
+            let up_dir = if up_dir.length_squared() > 0.5 { up_dir } else { Vec2::new(0.0, -1.0) };
+            let center = w_pt + up_dir * (palm_span * 0.75);
+            let crop_side = (palm_span * 3.4).clamp(72.0, max_side);
+            if let Some((pts, _)) = run_hand_landmarker_crop(hand_lm, img, center, up_dir, crop_side)? {
+                // Trust known pose-side handedness rather than crop classifier when wrist is tracked.
+                results.push((pts, is_right));
+            }
+        }
+        Ok(results)
+    }
+}
+
+/// Runs `mp_hand_cv.onnx` on an oriented square crop and un-rotates 3D world landmarks to Y-up meters.
+pub(crate) fn run_hand_landmarker_crop(
+    hand_lm: &mut Session,
+    img: &RgbImage,
+    center: Vec2,
+    up_dir: Vec2,
+    crop_side: f32,
+) -> Result<Option<([Point; 21], bool)>> {
+    let angle_rad = std::f32::consts::FRAC_PI_2 - (-up_dir.y).atan2(up_dir.x);
+    let crop = extract_rotated_crop_rgb(
+        img,
+        [center.x, center.y],
+        [crop_side, crop_side],
+        -angle_rad,
+        [224, 224],
+    );
+    let mut h_in_buf = Vec::with_capacity(224 * 224 * 3);
+    for [r, g, b] in crop {
+        h_in_buf.push(r / 255.0);
+        h_in_buf.push(g / 255.0);
+        h_in_buf.push(b / 255.0);
+    }
+    let h_in = ort::value::Tensor::from_array(([1, 224, 224, 3], h_in_buf))?;
+    let h_out = hand_lm.run(ort::inputs![h_in])?;
+
+    // mp_hand_cv outputs: Identity(63 screen), Identity_1(1 conf), Identity_2(1 handedness), Identity_3(63 world)
+    let (_, conf_d) = h_out[1].try_extract_tensor::<f32>()?;
+    let (_, hand_d) = h_out[2].try_extract_tensor::<f32>()?;
+    let (_, w_d) = h_out[3].try_extract_tensor::<f32>()?;
+    let conf = conf_d[0];
+    if conf < 0.35 {
+        return Ok(None);
+    }
+    let is_right = hand_d[0] >= 0.5;
+    let right_axis = Vec2::new(-up_dir.y, up_dir.x);
+    let down_axis = Vec2::new(-up_dir.x, -up_dir.y);
+
+    let mut world_21 = [Point::zero(); 21];
+    for k in 0..21 {
+        let wx = w_d[k * 3];
+        let wy = w_d[k * 3 + 1];
+        let wz = w_d[k * 3 + 2];
+        // Flip from MediaPipe image(+x right, +y down, +z away) to Mixamo Y-up(+x, -y, -z)
+        let sx = right_axis.x * wx + down_axis.x * wy;
+        let sy = right_axis.y * wx + down_axis.y * wy;
+        world_21[k] = Point::new(sx, -sy, -wz, conf);
+    }
+    Ok(Some((world_21, is_right)))
 }
 
 /// Computes 25 detailed ARKit-compatible facial blendshapes from FaceMesh-468/478 landmarks.
