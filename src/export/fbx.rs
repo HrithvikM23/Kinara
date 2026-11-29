@@ -194,15 +194,38 @@ fn write_conn<W: Write + Seek>(w: &mut W, c: &Conn) -> Result<()> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestPose {
+    T,
+    A,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FbxExportOptions {
+    pub rest_pose: Option<RestPose>,
+    pub prepend_tpose: bool,
+}
+
 /// Exports 52-bone animation frames into Binary FBX 7.4 (`ref/mocap/fbx_writer.py`).
 pub fn export_to_fbx(path: &Path, rig: &MixamoRig, frames: &[PoseFrame], fps: f64) -> Result<()> {
+    export_to_fbx_with_options(path, rig, frames, fps, FbxExportOptions::default())
+}
+
+/// Exports 52-bone animation frames into Binary FBX 7.4 with optional A/T bind rest pose and leading T-pose key.
+pub fn export_to_fbx_with_options(
+    path: &Path,
+    rig: &MixamoRig,
+    frames: &[PoseFrame],
+    fps: f64,
+    options: FbxExportOptions,
+) -> Result<()> {
     if frames.is_empty() || !fps.is_finite() || fps <= 0.0 {
         bail!("Cannot export empty frames or invalid fps ({fps}) to FBX");
     }
 
     let binding = ExportBinding::from_rig(rig);
     let rig_name = "KinaraAnimation";
-    let key_count = frames.len();
+    let key_count = frames.len() + usize::from(options.prepend_tpose);
     let times: Vec<i64> = (0..key_count)
         .map(|i| ((i as f64 / fps) * FBX_TIME_UNIT as f64).round() as i64)
         .collect();
@@ -241,6 +264,37 @@ pub fn export_to_fbx(path: &Path, rig: &MixamoRig, frames: &[PoseFrame], fps: f6
             rest_frames[p as usize].transpose() * rest_frames[j]
         }
     });
+
+    // Optional A-pose (-45 deg arm bind) matching `ref/mocap/fbx_writer.py::_arm_bind`
+    let mut bind_axes = rest_frames;
+    let mut arm_defaults = [None::<DMat3>; BONE_COUNT];
+    if let Some(rp) = options.rest_pose {
+        let target_ang = if rp == RestPose::A { -45.0_f64.to_radians() } else { 0.0 };
+        for (arm, elbow, sign) in [(16usize, 18usize, 1.0_f64), (17usize, 19usize, -1.0_f64)] {
+            let dir = bind_positions[elbow] - bind_positions[arm];
+            let horiz = dir.x.hypot(dir.z);
+            let axis = if horiz >= 1e-10 {
+                DVec3::new(-dir.z, 0.0, dir.x) / horiz
+            } else {
+                DVec3::new(0.0, 0.0, sign)
+            };
+            let delta_ang = target_ang - dir.y.atan2(horiz);
+            let rot = DMat3::from_axis_angle(axis, delta_ang);
+            let mut subtree = [false; BONE_COUNT];
+            subtree[arm] = true;
+            for j in (arm + 1)..BONE_COUNT {
+                subtree[j] = subtree[binding.parents[j] as usize];
+            }
+            let pivot = bind_positions[arm];
+            for j in arm..BONE_COUNT {
+                if subtree[j] {
+                    bind_positions[j] = rot * (bind_positions[j] - pivot) + pivot;
+                    bind_axes[j] = rot * rest_frames[j];
+                }
+            }
+            arm_defaults[arm] = Some(rest_frames[arm].transpose() * bind_axes[arm]);
+        }
+    }
 
     let file = File::create(path)?;
     let mut out = BufWriter::new(file);
@@ -336,6 +390,9 @@ pub fn export_to_fbx(path: &Path, rig: &MixamoRig, frames: &[PoseFrame], fps: f6
             binding.display[p as usize].transpose() * (binding.rest[j] - binding.rest[p as usize])
         };
         let pre_deg = mat3_to_euler_xyz_rad(local_rest_j) * (180.0 / std::f64::consts::PI);
+        let def_deg = arm_defaults[j]
+            .map(|m| mat3_to_euler_xyz_rad(m) * (180.0 / std::f64::consts::PI))
+            .unwrap_or(DVec3::ZERO);
         let model_name = format!("{}\0\x01Model", binding.names[j]);
         let m_elem = begin_elem(
             &mut out,
@@ -358,7 +415,7 @@ pub fn export_to_fbx(path: &Path, rig: &MixamoRig, frames: &[PoseFrame], fps: f6
             "Lcl Rotation",
             "",
             "A",
-            &[Prop::F64(0.0), Prop::F64(0.0), Prop::F64(0.0)],
+            &[Prop::F64(def_deg.x), Prop::F64(def_deg.y), Prop::F64(def_deg.z)],
         )?;
         write_prop(
             &mut out,
@@ -451,9 +508,8 @@ pub fn export_to_fbx(path: &Path, rig: &MixamoRig, frames: &[PoseFrame], fps: f6
     write_leaf(&mut out, "Node", &[Prop::I64(900)])?;
     write_leaf(&mut out, "Matrix", &[Prop::ArrF64(&id_m)])?;
     end_elem(&mut out, "PoseNode", 0, pn0, true)?;
-    for j in 0..BONE_COUNT {
-        let r = rest_frames[j];
-        let pos = bind_positions[j];
+    for (j, &pos) in bind_positions.iter().enumerate() {
+        let r = bind_axes[j];
         let m = DMat4::from_cols(
             DVec4::from((r.x_axis, 0.0)),
             DVec4::from((r.y_axis, 0.0)),
@@ -554,7 +610,10 @@ pub fn export_to_fbx(path: &Path, rig: &MixamoRig, frames: &[PoseFrame], fps: f6
         let p = binding.parents[j];
         let bone_id = 1000 + j as i64;
         if p < 0 {
-            let positions: Vec<DVec3> = frames.iter().map(|f| f.root_pos.as_dvec3()).collect();
+            let mut positions: Vec<DVec3> = frames.iter().map(|f| f.root_pos.as_dvec3()).collect();
+            if options.prepend_tpose {
+                positions.insert(0, positions[0]);
+            }
             write_curve_triple(bone_id, "Lcl Translation", "T", &positions)?;
         }
 
@@ -573,6 +632,12 @@ pub fn export_to_fbx(path: &Path, rig: &MixamoRig, frames: &[PoseFrame], fps: f6
             })
             .collect();
         continuous_angles(&mut rads);
+        if options.prepend_tpose {
+            let lead_mat = arm_defaults[j].unwrap_or(DMat3::IDENTITY);
+            let mut pair = [rads[0], mat3_to_euler_xyz_rad(lead_mat)];
+            continuous_angles(&mut pair);
+            rads.insert(0, pair[1]);
+        }
         let degs: Vec<DVec3> = rads.into_iter().map(|r| r * (180.0 / std::f64::consts::PI)).collect();
         write_curve_triple(bone_id, "Lcl Rotation", "R", &degs)?;
     }
