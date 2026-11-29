@@ -5,7 +5,7 @@ import struct
 import time
 import traceback
 
-import bpy
+import bpy # type: ignore
 
 from .bake import BakeJob
 from .constants import (
