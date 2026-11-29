@@ -171,6 +171,24 @@ impl Drop for HmrIpcClient {
     }
 }
 
+/// Fetches open-weight PyTorch HMR checkpoints into `models/` using `tools/hmr_worker.py --fetch-hmr`.
+pub fn fetch_hmr_weights(model: HmrModel) -> Result<()> {
+    let py = find_python_exe();
+    let script = Path::new("tools/hmr_worker.py");
+    if !script.exists() {
+        bail!("HMR worker script missing at {:?}", script);
+    }
+    let status = Command::new(&py)
+        .arg(script)
+        .args(["--model", model.as_str(), "--fetch-hmr"])
+        .status()
+        .with_context(|| format!("Failed to invoke {py} for HMR asset download"))?;
+    if !status.success() {
+        bail!("HMR checkpoint download failed with status {status}");
+    }
+    Ok(())
+}
+
 fn find_python_exe() -> String {
     if let Ok(p) = std::env::var("KINARA_PYTHON") {
         if Path::new(&p).exists() {
