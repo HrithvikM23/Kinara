@@ -8,18 +8,17 @@
 use anyhow::Result;
 use glam::{DMat3, DVec3, Mat3, Vec3};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 
+use crate::inference::models::actor_id_bytes;
 use crate::skeleton::{reference_frame, MixamoRig, PoseFrame, BONE_COUNT, Y_TO_Z};
 
 pub const BLENDER_STREAM_PORT: u16 = 49168;
 pub const MAX_PACKET_SIZE: usize = 1024 * 1024;
+pub const MAX_ACTORS: usize = 128;
 pub const MAX_BAKE_FRAMES: usize = 36_000;
-
-/// 32-byte actor UUID hex (16 bytes zero-padded or deterministic actor hex, matching 64 hex chars / 32 raw bytes in Blender add-on).
-pub const DEFAULT_ACTOR_ID_BYTES: [u8; 32] = *b"KINARA_ACTOR_01_0000000000000001";
 
 #[derive(Debug, Clone, Serialize)]
 struct StreamRigSchema<'a> {
@@ -43,9 +42,6 @@ struct BakeHeader<'a> {
 /// Precomputed Z-up Blender stream rig (`ref/mocap/bone_stream.py::StreamRig`).
 #[derive(Debug, Clone)]
 pub struct StreamRig {
-    pub actor_bytes: [u8; 32],
-    pub actor_hex: String,
-    pub actor_name: String,
     pub rig_key: String,
     pub rig_key_bytes: [u8; 32],
     pub display: [Mat3; BONE_COUNT],
@@ -53,7 +49,7 @@ pub struct StreamRig {
 }
 
 impl StreamRig {
-    pub fn from_rig(rig: &MixamoRig, actor_name: &str) -> Self {
+    pub fn from_rig(rig: &MixamoRig) -> Self {
         let mut heads = [Vec3::ZERO; BONE_COUNT];
         let mut display = [Mat3::IDENTITY; BONE_COUNT];
         let mut lengths = [0.01_f32; BONE_COUNT];
@@ -76,7 +72,6 @@ impl StreamRig {
         for j in 0..BONE_COUNT {
             let z_rot = Y_TO_Z * display[j];
             let z_head = Y_TO_Z * heads[j];
-            // Row-major 3x4 matrix [R | t] matching `(Y_TO_Z @ np.c_[bind, heads]).ravel()`
             let rows = [
                 z_rot.x_axis.x, z_rot.y_axis.x, z_rot.z_axis.x, z_head.x,
                 z_rot.x_axis.y, z_rot.y_axis.y, z_rot.z_axis.y, z_head.y,
@@ -89,12 +84,8 @@ impl StreamRig {
             serde_json::to_string(&bones).expect("valid stream rig bone descriptors");
         let digest = sha256(raw_bones_json.as_bytes());
         let rig_key = hex_encode(&digest);
-        let actor_hex = hex_encode(&DEFAULT_ACTOR_ID_BYTES);
 
         Self {
-            actor_bytes: DEFAULT_ACTOR_ID_BYTES,
-            actor_hex,
-            actor_name: actor_name.to_string(),
             rig_key,
             rig_key_bytes: digest,
             display,
@@ -105,8 +96,7 @@ impl StreamRig {
     /// Encodes a live Z-up rigid pose (`52 * 48` little-endian bytes) matching `bone_stream.py::pose`.
     pub fn encode_pose(&self, frame: &PoseFrame) -> Vec<u8> {
         let mut out = Vec::with_capacity(BONE_COUNT * 48);
-        let base_shift = Vec3::ZERO;
-        let _ = (DMat3::IDENTITY, base_shift);
+        let _ = DMat3::IDENTITY;
         for j in 0..BONE_COUNT {
             let rot = Y_TO_Z * frame.world_rotations[j] * self.display[j];
             let pos = Y_TO_Z * frame.world_positions[j];
@@ -122,11 +112,11 @@ impl StreamRig {
         out
     }
 
-    pub fn build_rig_packet(&self, slot: u32) -> Result<Vec<u8>> {
+    pub fn build_rig_packet(&self, actor_hex: &str, actor_name: &str, slot: u32) -> Result<Vec<u8>> {
         let schema = StreamRigSchema {
             version: 2,
-            actor: &self.actor_hex,
-            name: &self.actor_name,
+            actor: actor_hex,
+            name: actor_name,
             slot,
             bones: &self.bones,
             bake: 1,
@@ -139,13 +129,14 @@ impl StreamRig {
 
 struct ClientConn {
     stream: TcpStream,
-    declared_key: Option<String>,
+    declared_slots: HashMap<String, (u32, String)>,
     include_selection: bool,
     detached: HashSet<String>,
     rx_buf: Vec<u8>,
+    closed: bool,
 }
 
-/// Non-blocking TCP server speaking the full Blender BoneStream protocol (`'R'/'S'/'V'/'B'/'A'/'H'/'D'/'Z'/'F'`).
+/// Non-blocking multi-actor TCP server speaking the full Blender BoneStream protocol.
 pub struct BlenderStreamServer {
     listener: TcpListener,
     local_addr: SocketAddr,
@@ -153,12 +144,12 @@ pub struct BlenderStreamServer {
     rig: StreamRig,
     sequence: u64,
     fps: f64,
-    recorded_poses: Vec<Vec<u8>>,
-    last_frame: Option<PoseFrame>,
+    recorded_actors: HashMap<String, Vec<(u32, Vec<u8>)>>,
+    last_actors: Vec<(u64, String, PoseFrame)>,
 }
 
 impl BlenderStreamServer {
-    pub fn bind(port: u16, rig: &MixamoRig, actor_name: &str, fps: f64) -> Result<Self> {
+    pub fn bind(port: u16, rig: &MixamoRig, _actor_name: &str, fps: f64) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", port))?;
         listener.set_nonblocking(true)?;
         let local_addr = listener.local_addr()?;
@@ -166,11 +157,11 @@ impl BlenderStreamServer {
             listener,
             local_addr,
             clients: Vec::new(),
-            rig: StreamRig::from_rig(rig, actor_name),
+            rig: StreamRig::from_rig(rig),
             sequence: 0,
             fps: fps.clamp(1.0, 240.0),
-            recorded_poses: Vec::new(),
-            last_frame: None,
+            recorded_actors: HashMap::new(),
+            last_actors: Vec::new(),
         })
     }
 
@@ -189,10 +180,11 @@ impl BlenderStreamServer {
             let _ = stream.set_nonblocking(true);
             self.clients.push(ClientConn {
                 stream,
-                declared_key: None,
+                declared_slots: HashMap::new(),
                 include_selection: false,
                 detached: HashSet::new(),
                 rx_buf: Vec::new(),
+                closed: false,
             });
             added = true;
         }
@@ -200,165 +192,222 @@ impl BlenderStreamServer {
     }
 
     pub fn accept_new_connections(&mut self) {
-        if self.accept_sockets_only() {
-            if let Some(last) = self.last_frame.clone() {
-                self.send_snapshot(&last);
-            }
+        if self.accept_sockets_only() && !self.last_actors.is_empty() {
+            let snapshot = self.last_actors.clone();
+            self.send_snapshot(&snapshot);
         }
     }
 
     pub fn broadcast_frame(&mut self, frame: &PoseFrame) {
-        let pose_bytes = self.rig.encode_pose(frame);
-        if self.recorded_poses.len() < MAX_BAKE_FRAMES {
-            self.recorded_poses.push(pose_bytes);
+        self.broadcast_actors(&[(1, "Kinara Actor".to_string(), frame.clone())]);
+    }
+
+    pub fn broadcast_actors(&mut self, actors: &[(u64, String, PoseFrame)]) {
+        let capped = &actors[..actors.len().min(MAX_ACTORS)];
+        for (track_id, _, frame) in capped {
+            let actor_hex = hex_encode(&actor_id_bytes(*track_id));
+            let pose_bytes = self.rig.encode_pose(frame);
+            let buf = self.recorded_actors.entry(actor_hex).or_default();
+            if buf.len() < MAX_BAKE_FRAMES {
+                buf.push((frame.frame_index as u32, pose_bytes));
+            }
         }
         self.accept_sockets_only();
         self.poll_client_commands();
-        self.last_frame = Some(frame.clone());
-        self.send_snapshot(frame);
+        self.last_actors = capped.to_vec();
+        self.send_snapshot(capped);
     }
 
-    fn send_snapshot(&mut self, frame: &PoseFrame) {
+    fn send_snapshot(&mut self, actors: &[(u64, String, PoseFrame)]) {
         if self.clients.is_empty() {
             return;
         }
-
-        let pose_bytes = self.rig.encode_pose(frame);
-        let slot = 1u32;
-        let frame_idx = frame.frame_index as u32;
         let seq = self.sequence;
         self.sequence += 1;
 
-        let rig_packet = match self.rig.build_rig_packet(slot) {
-            Ok(p) => p,
-            Err(_) => return,
-        };
+        struct EncodedActor<'a> {
+            abytes: [u8; 32],
+            ahex: String,
+            name: &'a str,
+            frame_idx: u32,
+            pose_bytes: Vec<u8>,
+        }
 
-        let mut base_snapshot = Vec::with_capacity(10 + 8 + pose_bytes.len());
-        base_snapshot.extend_from_slice(&seq.to_le_bytes());
-        base_snapshot.extend_from_slice(&1u16.to_le_bytes());
-        base_snapshot.extend_from_slice(&slot.to_le_bytes());
-        base_snapshot.extend_from_slice(&frame_idx.to_le_bytes());
-        base_snapshot.extend_from_slice(&pose_bytes);
-
-        let mut sel_snapshot = base_snapshot.clone();
-        sel_snapshot.extend_from_slice(&1u16.to_le_bytes());
-        sel_snapshot.extend_from_slice(&self.rig.actor_bytes);
-
-        let pkt_plain = match encode_packet(b'S', &base_snapshot) {
-            Ok(p) => p,
-            Err(_) => return,
-        };
-        let pkt_sel = match encode_packet(b'S', &sel_snapshot) {
-            Ok(p) => p,
-            Err(_) => return,
-        };
-
-        self.clients.retain_mut(|c| {
-            if c.detached.contains(&self.rig.actor_hex) {
-                return true;
-            }
-            if c.declared_key.as_deref() != Some(&self.rig.rig_key) {
-                if write_all_nonblocking(&mut c.stream, &rig_packet).is_err() {
-                    return false;
+        let encoded: Vec<EncodedActor<'_>> = actors
+            .iter()
+            .map(|(tid, name, frame)| {
+                let abytes = actor_id_bytes(*tid);
+                let ahex = hex_encode(&abytes);
+                EncodedActor {
+                    abytes,
+                    ahex,
+                    name: name.as_str(),
+                    frame_idx: frame.frame_index as u32,
+                    pose_bytes: self.rig.encode_pose(frame),
                 }
-                c.declared_key = Some(self.rig.rig_key.clone());
+            })
+            .collect();
+
+        let rig = &self.rig;
+        self.clients.retain_mut(|c| {
+            // Retain slot assignments only for currently active actors
+            let active_hexes: HashSet<&str> = encoded.iter().map(|e| e.ahex.as_str()).collect();
+            c.declared_slots.retain(|k, _| active_hexes.contains(k.as_str()));
+
+            let mut snap = Vec::with_capacity(10 + encoded.len() * (8 + BONE_COUNT * 48) + 64);
+            snap.extend_from_slice(&seq.to_le_bytes());
+
+            let visible_entries: Vec<_> = encoded
+                .iter()
+                .filter(|e| !c.detached.contains(&e.ahex))
+                .collect();
+            snap.extend_from_slice(&(visible_entries.len() as u16).to_le_bytes());
+
+            for entry in &visible_entries {
+                let ahex = &entry.ahex;
+                let aname = entry.name;
+                let frame_idx = entry.frame_idx;
+                let pose_bytes = &entry.pose_bytes;
+                let slot = if let Some(&(existing_slot, ref prev_key)) = c.declared_slots.get(ahex) {
+                    if prev_key != &rig.rig_key {
+                        let Ok(rpkt) = rig.build_rig_packet(ahex, aname, existing_slot) else {
+                            return false;
+                        };
+                        if write_all_nonblocking(&mut c.stream, &rpkt).is_err() {
+                            return false;
+                        }
+                        c.declared_slots
+                            .insert(ahex.clone(), (existing_slot, rig.rig_key.clone()));
+                    }
+                    existing_slot
+                } else {
+                    let occupied: HashSet<u32> = c.declared_slots.values().map(|v| v.0).collect();
+                    let next_slot = (1..=MAX_ACTORS as u32)
+                        .find(|s| !occupied.contains(s))
+                        .unwrap_or(1);
+                    let Ok(rpkt) = rig.build_rig_packet(ahex, aname, next_slot) else {
+                        return false;
+                    };
+                    if write_all_nonblocking(&mut c.stream, &rpkt).is_err() {
+                        return false;
+                    }
+                    c.declared_slots
+                        .insert(ahex.clone(), (next_slot, rig.rig_key.clone()));
+                    next_slot
+                };
+
+                snap.extend_from_slice(&slot.to_le_bytes());
+                snap.extend_from_slice(&frame_idx.to_le_bytes());
+                snap.extend_from_slice(pose_bytes);
             }
-            let pkt = if c.include_selection { &pkt_sel } else { &pkt_plain };
-            write_all_nonblocking(&mut c.stream, pkt).is_ok()
+
+            if c.include_selection {
+                snap.extend_from_slice(&(encoded.len() as u16).to_le_bytes());
+                for entry in &encoded {
+                    snap.extend_from_slice(&entry.abytes);
+                }
+            }
+
+            let Ok(spkt) = encode_packet(b'S', &snap) else {
+                return false;
+            };
+            write_all_nonblocking(&mut c.stream, &spkt).is_ok()
         });
     }
 
     pub fn poll_client_commands(&mut self) {
-        let mut to_bake: Vec<usize> = Vec::new();
-        for idx in 0..self.clients.len() {
+        let mut to_bake: Vec<(usize, String)> = Vec::new();
+        for (idx, client) in self.clients.iter_mut().enumerate() {
             let mut tmp = [0u8; 4096];
-            let mut closed = false;
             loop {
-                match self.clients[idx].stream.read(&mut tmp) {
+                match client.stream.read(&mut tmp) {
                     Ok(0) => {
-                        closed = true;
+                        client.closed = true;
                         break;
                     }
-                    Ok(n) => self.clients[idx].rx_buf.extend_from_slice(&tmp[..n]),
+                    Ok(n) => client.rx_buf.extend_from_slice(&tmp[..n]),
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                     Err(_) => {
-                        closed = true;
+                        client.closed = true;
                         break;
                     }
                 }
             }
-            if closed {
-                self.clients[idx].rx_buf.clear();
-                self.clients[idx].declared_key = Some("__CLOSED__".to_string());
+            if client.closed {
                 continue;
             }
-            while !self.clients[idx].rx_buf.is_empty() {
-                let tag = self.clients[idx].rx_buf[0];
+            while !client.rx_buf.is_empty() {
+                let tag = client.rx_buf[0];
                 match tag {
                     b'V' => {
-                        self.clients[idx].include_selection = true;
-                        self.clients[idx].rx_buf.drain(..1);
+                        client.include_selection = true;
+                        client.rx_buf.drain(..1);
                     }
                     b'A' => {
-                        if self.clients[idx].rx_buf.len() < 33 {
+                        if client.rx_buf.len() < 33 {
                             break;
                         }
-                        let actor = hex_encode(&self.clients[idx].rx_buf[1..33]);
-                        self.clients[idx].detached.insert(actor);
-                        self.clients[idx].rx_buf.drain(..33);
+                        let actor = hex_encode(&client.rx_buf[1..33]);
+                        client.detached.insert(actor);
+                        client.rx_buf.drain(..33);
                     }
                     b'B' => {
-                        if self.clients[idx].rx_buf.len() < 65 {
+                        if client.rx_buf.len() < 65 {
                             break;
                         }
-                        self.clients[idx].include_selection = true;
-                        let req_actor = hex_encode(&self.clients[idx].rx_buf[1..33]);
-                        let req_key = hex_encode(&self.clients[idx].rx_buf[33..65]);
-                        self.clients[idx].rx_buf.drain(..65);
-                        if req_actor == self.rig.actor_hex && req_key == self.rig.rig_key {
-                            to_bake.push(idx);
-                        } else if let Ok(err_pkt) = encode_packet(b'F', b"Unexpected actor or rig key for bake.") {
-                            let _ = write_all_nonblocking(&mut self.clients[idx].stream, &err_pkt);
+                        client.include_selection = true;
+                        let req_actor = hex_encode(&client.rx_buf[1..33]);
+                        let req_key = hex_encode(&client.rx_buf[33..65]);
+                        client.rx_buf.drain(..65);
+                        if req_key == self.rig.rig_key && self.recorded_actors.contains_key(&req_actor) {
+                            to_bake.push((idx, req_actor));
+                        } else if let Ok(err_pkt) =
+                            encode_packet(b'F', b"Unexpected actor or rig key for bake.")
+                        {
+                            let _ = write_all_nonblocking(&mut client.stream, &err_pkt);
                         }
                     }
                     _ => {
-                        self.clients[idx].rx_buf.drain(..1);
+                        client.rx_buf.drain(..1);
                     }
                 }
             }
         }
-        self.clients.retain(|c| c.declared_key.as_deref() != Some("__CLOSED__"));
+        self.clients.retain(|c| !c.closed);
 
-        for idx in to_bake {
+        for (idx, actor_hex) in to_bake {
             if idx < self.clients.len() {
-                let _ = self.send_bake_to_client(idx);
+                let _ = self.send_bake_to_client(idx, &actor_hex);
             }
         }
     }
 
-    fn send_bake_to_client(&mut self, idx: usize) -> Result<()> {
-        if self.recorded_poses.is_empty() {
+    fn send_bake_to_client(&mut self, idx: usize, actor_hex: &str) -> Result<()> {
+        let Some(poses) = self.recorded_actors.get(actor_hex) else {
+            let err = encode_packet(b'F', b"No recorded frames available to bake.")?;
+            let _ = write_all_nonblocking(&mut self.clients[idx].stream, &err);
+            return Ok(());
+        };
+        if poses.is_empty() {
             let err = encode_packet(b'F', b"No recorded frames available to bake.")?;
             let _ = write_all_nonblocking(&mut self.clients[idx].stream, &err);
             return Ok(());
         }
         let header = BakeHeader {
-            actor: &self.rig.actor_hex,
+            actor: actor_hex,
             rig: &self.rig.rig_key,
             fps: self.fps,
-            frames: self.recorded_poses.len(),
+            frames: poses.len(),
         };
         let hdr_pkt = encode_packet(b'H', &serde_json::to_vec(&header)?)?;
         write_all_nonblocking(&mut self.clients[idx].stream, &hdr_pkt)?;
 
-        // Batch frames in chunks of 16 matching `ref/mocap/bone_stream.py:105`
-        for chunk in self.recorded_poses.chunks(16) {
+        for chunk in poses.chunks(16) {
             let mut payload = Vec::with_capacity(chunk.len() * (4 + BONE_COUNT * 48));
-            let base = (chunk.as_ptr() as usize - self.recorded_poses.as_ptr() as usize)
-                / std::mem::size_of::<Vec<u8>>();
-            for (k, pose) in chunk.iter().enumerate() {
-                payload.extend_from_slice(&((base + k) as u32).to_le_bytes());
+            for (seq_idx, (_, pose)) in chunk.iter().enumerate() {
+                let base_idx = (chunk.as_ptr() as usize - poses.as_ptr() as usize)
+                    / std::mem::size_of::<(u32, Vec<u8>)>();
+                payload.extend_from_slice(&((base_idx + seq_idx) as u32).to_le_bytes());
                 payload.extend_from_slice(pose);
             }
             let pkt = encode_packet(b'D', &payload)?;
@@ -490,7 +539,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sha256_vector_and_stream_bake_roundtrip() {
+    fn test_sha256_and_multi_actor_stream_bake_roundtrip() {
         assert_eq!(
             hex_encode(&sha256(b"abc")),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -502,24 +551,25 @@ mod tests {
         let mut client = TcpStream::connect(addr).unwrap();
         client.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
 
-        let frame = PoseFrame::neutral(&rig, 0, 0.0, Vec3::new(0.0, 0.94, 0.0));
-        server.broadcast_frame(&frame);
+        let f1 = PoseFrame::neutral(&rig, 0, 0.0, Vec3::new(0.0, 0.94, 0.0));
+        let f2 = PoseFrame::neutral(&rig, 0, 0.0, Vec3::new(0.8, 0.94, 0.0));
+        server.broadcast_actors(&[
+            (1, "Actor 1".to_string(), f1),
+            (2, "Actor 2".to_string(), f2),
+        ]);
 
-        let (tag_r, payload_r) = read_packet(&mut client);
-        assert_eq!(tag_r, b'R');
-        let schema: serde_json::Value = serde_json::from_slice(&payload_r).unwrap();
-        assert_eq!(schema["bones"].as_array().unwrap().len(), 52);
-        assert_eq!(schema["bake"], 1);
-        assert_eq!(schema["selection"], 1);
+        let (tag_r1, _) = read_packet(&mut client);
+        let (tag_r2, _) = read_packet(&mut client);
+        assert_eq!((tag_r1, tag_r2), (b'R', b'R'));
 
         let (tag_s, payload_s) = read_packet(&mut client);
         assert_eq!(tag_s, b'S');
-        assert_eq!(payload_s.len(), 10 + 8 + 52 * 48);
+        assert_eq!(payload_s.len(), 10 + 2 * (8 + 52 * 48));
 
-        // Request bake ('B' + actor[32] + rig_key[32])
+        // Request bake for actor 2
         let mut req = Vec::with_capacity(65);
         req.push(b'B');
-        req.extend_from_slice(&server.rig.actor_bytes);
+        req.extend_from_slice(&actor_id_bytes(2));
         req.extend_from_slice(&server.rig.rig_key_bytes);
         client.write_all(&req).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(15));

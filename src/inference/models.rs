@@ -26,6 +26,7 @@ fn shared_ort_env() -> Result<&'static ort::environment::Environment> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionBackend {
+    Auto,
     Cpu,
     Cuda,
     DirectMl,
@@ -34,6 +35,7 @@ pub enum ExecutionBackend {
 impl ExecutionBackend {
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Self::Auto,
             "cuda" | "gpu" | "tensorrt" => Self::Cuda,
             "directml" | "dml" => Self::DirectMl,
             _ => Self::Cpu,
@@ -222,12 +224,32 @@ pub fn build_ort_session(path: &Path, backend: ExecutionBackend) -> Result<ort::
     let mut builder = ort::session::Session::builder(env)
         .context("Failed to create ONNX session builder")?;
     match backend {
+        ExecutionBackend::Auto => {
+            #[cfg(feature = "cuda")]
+            {
+                builder = match builder.with_execution_providers([ort::ep::CUDA::default().build()]) {
+                    Ok(b) => b,
+                    Err(_) => ort::session::Session::builder(env)?,
+                };
+            }
+            #[cfg(all(not(feature = "cuda"), feature = "directml"))]
+            {
+                builder = match builder.with_execution_providers([ort::ep::DirectML::default().build()]) {
+                    Ok(b) => b,
+                    Err(_) => ort::session::Session::builder(env)?,
+                };
+            }
+        }
         ExecutionBackend::Cuda => {
             #[cfg(feature = "cuda")]
             {
-                builder = builder
-                    .with_execution_providers([ort::ep::CUDA::default().build()])
-                    .unwrap_or_else(|b| b);
+                builder = match builder.with_execution_providers([ort::ep::CUDA::default().build()]) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        eprintln!("Warning: CUDA EP unavailable; falling back to CPU.");
+                        ort::session::Session::builder(env)?
+                    }
+                };
             }
             #[cfg(not(feature = "cuda"))]
             eprintln!("Warning: CUDA backend requested without 'cuda' feature enabled; using CPU.");
@@ -235,9 +257,13 @@ pub fn build_ort_session(path: &Path, backend: ExecutionBackend) -> Result<ort::
         ExecutionBackend::DirectMl => {
             #[cfg(feature = "directml")]
             {
-                builder = builder
-                    .with_execution_providers([ort::ep::DirectML::default().build()])
-                    .unwrap_or_else(|b| b);
+                builder = match builder.with_execution_providers([ort::ep::DirectML::default().build()]) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        eprintln!("Warning: DirectML EP unavailable; falling back to CPU.");
+                        ort::session::Session::builder(env)?
+                    }
+                };
             }
             #[cfg(not(feature = "directml"))]
             eprintln!("Warning: DirectML backend requested without 'directml' feature enabled; using CPU.");
@@ -421,6 +447,79 @@ pub fn nms_boxes(boxes: &mut [BoundingBox], iou_thresh: f32) -> Vec<usize> {
         }
     }
     keep
+}
+
+/// Generates a deterministic 32-byte actor ID (`64` hex chars) for Blender BoneStream.
+pub fn actor_id_bytes(track_id: u64) -> [u8; 32] {
+    let s = format!("KINARA_TRACK_{track_id:019}");
+    let mut out = [b'0'; 32];
+    let bytes = s.as_bytes();
+    let n = bytes.len().min(32);
+    out[..n].copy_from_slice(&bytes[..n]);
+    out
+}
+
+/// Lightweight IoU multi-person track ID associator.
+#[derive(Debug, Clone, Default)]
+pub struct IoUTracker {
+    next_id: u64,
+    tracks: Vec<(u64, BoundingBox, usize)>, // (id, last_bbox, missed_frames)
+}
+
+impl IoUTracker {
+    pub fn assign(&mut self, detections: &[BoundingBox]) -> Vec<u64> {
+        let mut assigned = vec![0u64; detections.len()];
+        let mut used_tracks = vec![false; self.tracks.len()];
+
+        for (d_idx, det) in detections.iter().enumerate() {
+            let mut best_t = None;
+            let mut best_iou = 0.25_f32;
+            for (t_idx, (_, tb, _)) in self.tracks.iter().enumerate() {
+                if used_tracks[t_idx] {
+                    continue;
+                }
+                let iou = box_iou(det, tb);
+                if iou > best_iou {
+                    best_iou = iou;
+                    best_t = Some(t_idx);
+                }
+            }
+            if let Some(t_idx) = best_t {
+                used_tracks[t_idx] = true;
+                self.tracks[t_idx].1 = *det;
+                self.tracks[t_idx].2 = 0;
+                assigned[d_idx] = self.tracks[t_idx].0;
+            } else {
+                self.next_id += 1;
+                let id = self.next_id;
+                self.tracks.push((id, *det, 0));
+                used_tracks.push(true);
+                assigned[d_idx] = id;
+            }
+        }
+
+        for (t_idx, used) in used_tracks.iter().enumerate() {
+            if !used {
+                self.tracks[t_idx].2 += 1;
+            }
+        }
+        self.tracks.retain(|t| t.2 <= 15);
+        assigned
+    }
+}
+
+fn box_iou(a: &BoundingBox, b: &BoundingBox) -> f32 {
+    let ix1 = a.x.max(b.x);
+    let iy1 = a.y.max(b.y);
+    let ix2 = (a.x + a.width).min(b.x + b.width);
+    let iy2 = (a.y + a.height).min(b.y + b.height);
+    let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
+    let union = a.width * a.height + b.width * b.height - inter;
+    if union > 1e-6 {
+        inter / union
+    } else {
+        0.0
+    }
 }
 
 /// Decodes SimCC (`simcc_x: [K, W_bins]`, `simcc_y: [K, H_bins]`) back to image pixel coordinates.

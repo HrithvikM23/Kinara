@@ -8,10 +8,11 @@ use std::path::Path;
 
 use crate::inference::models::{
     build_ort_session, decode_simcc_2d, ensure_model, letterbox_rgb_hwc, nms_boxes,
-    top_left_letterbox_rgb, ExecutionBackend, ModelId,
+    top_left_letterbox_rgb, ExecutionBackend, IoUTracker, ModelId,
 };
 use crate::skeleton::{BoundingBox, MixamoRig, Point, PoseFrame};
 use crate::solver::{apply_hand_landmarks, PoseRetargeter, SolveContext};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum YoloxVariant {
@@ -54,7 +55,12 @@ impl YoloxDetector {
         })
     }
 
-    pub fn detect_best_person(&mut self, img: &RgbImage, score_thresh: f32) -> Result<Option<BoundingBox>> {
+    pub fn detect_people(
+        &mut self,
+        img: &RgbImage,
+        score_thresh: f32,
+        max_people: usize,
+    ) -> Result<Vec<BoundingBox>> {
         let (hwc, scale) = top_left_letterbox_rgb(img, self.input_w, self.input_h, [114.0, 114.0, 114.0]);
         let mut nchw = vec![0.0_f32; 3 * self.input_h * self.input_w];
         let plane = self.input_h * self.input_w;
@@ -128,7 +134,7 @@ impl YoloxDetector {
 
         let img_w = img.width() as f32;
         let img_h = img.height() as f32;
-        Ok(candidates
+        let mut valid: Vec<BoundingBox> = candidates
             .into_iter()
             .filter_map(|mut b| {
                 b.x = b.x.clamp(0.0, img_w);
@@ -137,7 +143,14 @@ impl YoloxDetector {
                 b.height = b.height.clamp(0.0, img_h - b.y);
                 (b.width >= 16.0 && b.height >= 16.0).then_some(b)
             })
-            .max_by(|a, b| (a.score * a.width * a.height).total_cmp(&(b.score * b.width * b.height))))
+            .collect();
+        valid.sort_by(|a, b| (b.score * b.width * b.height).total_cmp(&(a.score * a.width * a.height)));
+        valid.truncate(max_people);
+        Ok(valid)
+    }
+
+    pub fn detect_best_person(&mut self, img: &RgbImage, score_thresh: f32) -> Result<Option<BoundingBox>> {
+        Ok(self.detect_people(img, score_thresh, 1)?.into_iter().next())
     }
 }
 
@@ -148,8 +161,9 @@ pub struct RtmposePipeline {
     pose_h: usize,
     is_wholebody: bool,
     hand_session: Option<Session>,
-    retargeter: PoseRetargeter,
-    last_good_coco: Option<[Point; 17]>,
+    tracker: IoUTracker,
+    retargeters: HashMap<u64, PoseRetargeter>,
+    last_good_coco: HashMap<u64, [Point; 17]>,
 }
 
 impl RtmposePipeline {
@@ -184,8 +198,9 @@ impl RtmposePipeline {
             pose_h,
             is_wholebody: wholebody,
             hand_session,
-            retargeter: PoseRetargeter::new(),
-            last_good_coco: None,
+            tracker: IoUTracker::default(),
+            retargeters: HashMap::new(),
+            last_good_coco: HashMap::new(),
         })
     }
 
@@ -198,120 +213,140 @@ impl RtmposePipeline {
         body_ik: bool,
         hand_ik: bool,
     ) -> Result<PoseFrame> {
+        let people = self.infer_people(img, rig, frame_index, timestamp, body_ik, hand_ik, 1)?;
+        Ok(people
+            .into_iter()
+            .next()
+            .map(|(_, p)| p)
+            .unwrap_or_else(|| PoseFrame::neutral(rig, frame_index, timestamp, Vec3::new(0.0, 0.94, 0.0))))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn infer_people(
+        &mut self,
+        img: &RgbImage,
+        rig: &MixamoRig,
+        frame_index: usize,
+        timestamp: f64,
+        body_ik: bool,
+        hand_ik: bool,
+        max_people: usize,
+    ) -> Result<Vec<(u64, PoseFrame)>> {
         let (img_w, img_h) = (img.width() as f32, img.height() as f32);
-        let bbox = match self.detector.detect_best_person(img, 0.35)? {
-            Some(b) => b,
-            None => BoundingBox {
+        let mut detections = self.detector.detect_people(img, 0.35, max_people)?;
+        if detections.is_empty() {
+            detections.push(BoundingBox {
                 x: 0.0,
                 y: 0.0,
                 width: img_w,
                 height: img_h,
                 score: 0.2,
-            },
-        };
-
-        // Top-down crop padded by 1.25x aspect-preserving
-        let cx = bbox.x + bbox.width * 0.5;
-        let cy = bbox.y + bbox.height * 0.5;
-        let aspect = self.pose_w as f32 / self.pose_h as f32;
-        let (crop_w, crop_h) = if bbox.width / bbox.height.max(1.0) > aspect {
-            let w = bbox.width * 1.25;
-            (w, w / aspect)
-        } else {
-            let h = bbox.height * 1.25;
-            (h * aspect, h)
-        };
-        let crop_x = cx - crop_w * 0.5;
-        let crop_y = cy - crop_h * 0.5;
-
-        let nchw = prepare_imagenet_crop_nchw(img, crop_x, crop_y, crop_w, crop_h, self.pose_w, self.pose_h);
-        let input = ort::value::Tensor::from_array(([1, 3, self.pose_h, self.pose_w], nchw))?;
-        let outputs = self.pose_session.run(ort::inputs![input])?;
-        let (sx_shape, sx_data) = outputs[0].try_extract_tensor::<f32>()?;
-        let (sy_shape, sy_data) = outputs[1].try_extract_tensor::<f32>()?;
-        let kpts_count = sx_shape[1] as usize;
-        let bins_x = sx_shape[2] as usize;
-        let bins_y = sy_shape[2] as usize;
-        let kpts = decode_simcc_2d(
-            sx_data,
-            sy_data,
-            kpts_count,
-            [bins_x, bins_y],
-            [crop_x, crop_y, crop_w, crop_h],
-            [self.pose_w, self.pose_h],
-        );
-
-        let mut coco: [Point; 17] = std::array::from_fn(|i| kpts[i]);
-        let avg_conf = coco.iter().map(|p| p.confidence).sum::<f32>() / 17.0;
-        if avg_conf < 0.08 {
-            if let Some(prev) = self.last_good_coco {
-                coco = prev;
-            }
-        } else {
-            self.last_good_coco = Some(coco);
+            });
         }
+        let track_ids = self.tracker.assign(&detections);
+        let mut results = Vec::with_capacity(detections.len());
 
-        let feet6: Option<[Point; 6]> = if self.is_wholebody && kpts.len() >= 23 {
-            Some(std::array::from_fn(|i| kpts[17 + i]))
-        } else {
-            None
-        };
+        for (bbox, track_id) in detections.into_iter().zip(track_ids) {
+            let cx = bbox.x + bbox.width * 0.5;
+            let cy = bbox.y + bbox.height * 0.5;
+            let aspect = self.pose_w as f32 / self.pose_h as f32;
+            let (crop_w, crop_h) = if bbox.width / bbox.height.max(1.0) > aspect {
+                let w = bbox.width * 1.25;
+                (w, w / aspect)
+            } else {
+                let h = bbox.height * 1.25;
+                (h * aspect, h)
+            };
+            let crop_x = cx - crop_w * 0.5;
+            let crop_y = cy - crop_h * 0.5;
 
-        let mut pose = self.retargeter.retarget_coco_2d(
-            &coco,
-            feet6.as_ref(),
-            rig,
-            SolveContext {
-                img_size: [img_w, img_h],
-                frame_index,
-                timestamp,
-                body_ik,
-            },
-        );
+            let nchw = prepare_imagenet_crop_nchw(img, crop_x, crop_y, crop_w, crop_h, self.pose_w, self.pose_h);
+            let input = ort::value::Tensor::from_array(([1, 3, self.pose_h, self.pose_w], nchw))?;
+            let outputs = self.pose_session.run(ort::inputs![input])?;
+            let (sx_shape, sx_data) = outputs[0].try_extract_tensor::<f32>()?;
+            let (sy_shape, sy_data) = outputs[1].try_extract_tensor::<f32>()?;
+            let kpts = decode_simcc_2d(
+                sx_data,
+                sy_data,
+                sx_shape[1] as usize,
+                [sx_shape[2] as usize, sy_shape[2] as usize],
+                [crop_x, crop_y, crop_w, crop_h],
+                [self.pose_w, self.pose_h],
+            );
 
-        if hand_ik {
-            if self.is_wholebody && kpts.len() >= 133 {
-                let left_h: [Point; 21] = std::array::from_fn(|i| kpts[91 + i]);
-                let right_h: [Point; 21] = std::array::from_fn(|i| kpts[112 + i]);
-                apply_hand_2d_lifted(&left_h, false, rig, &mut pose);
-                apply_hand_2d_lifted(&right_h, true, rig, &mut pose);
-            } else if let Some(ref mut hand_sess) = self.hand_session {
-                for &(is_right, elbow_idx, wrist_idx) in &[(false, 7usize, 9usize), (true, 8usize, 10usize)] {
-                    let elbow = coco[elbow_idx];
-                    let wrist = coco[wrist_idx];
-                    if wrist.confidence < 0.15 {
-                        continue;
-                    }
-                    let delta = Vec2::new(wrist.x - elbow.x, wrist.y - elbow.y);
-                    let len = delta.length().max(24.0);
-                    let h_center = Vec2::new(wrist.x, wrist.y) + delta.normalize_or_zero() * (len * 0.35);
-                    let h_side = (len * 1.4).clamp(48.0, img_w.max(img_h));
-                    let hx = h_center.x - h_side * 0.5;
-                    let hy = h_center.y - h_side * 0.5;
-                    let h_nchw = prepare_imagenet_crop_nchw(img, hx, hy, h_side, h_side, 256, 256);
-                    let h_in = ort::value::Tensor::from_array(([1, 3, 256, 256], h_nchw))?;
-                    let h_out = hand_sess.run(ort::inputs![h_in])?;
-                    let (hsx_s, hsx) = h_out[0].try_extract_tensor::<f32>()?;
-                    let (hsy_s, hsy) = h_out[1].try_extract_tensor::<f32>()?;
-                    let h_pts = decode_simcc_2d(
-                        hsx,
-                        hsy,
-                        hsx_s[1] as usize,
-                        [hsx_s[2] as usize, hsy_s[2] as usize],
-                        [hx, hy, h_side, h_side],
-                        [256, 256],
-                    );
-                    if h_pts.len() >= 21 {
-                        let arr: [Point; 21] = std::array::from_fn(|i| h_pts[i]);
-                        apply_hand_2d_lifted(&arr, is_right, rig, &mut pose);
+            let mut coco: [Point; 17] = std::array::from_fn(|i| kpts[i]);
+            let avg_conf = coco.iter().map(|p| p.confidence).sum::<f32>() / 17.0;
+            if avg_conf < 0.08 {
+                if let Some(&prev) = self.last_good_coco.get(&track_id) {
+                    coco = prev;
+                }
+            } else {
+                self.last_good_coco.insert(track_id, coco);
+            }
+
+            let feet6: Option<[Point; 6]> = if self.is_wholebody && kpts.len() >= 23 {
+                Some(std::array::from_fn(|i| kpts[17 + i]))
+            } else {
+                None
+            };
+
+            let retargeter = self.retargeters.entry(track_id).or_default();
+            let mut pose = retargeter.retarget_coco_2d(
+                &coco,
+                feet6.as_ref(),
+                rig,
+                SolveContext {
+                    img_size: [img_w, img_h],
+                    frame_index,
+                    timestamp,
+                    body_ik,
+                },
+            );
+
+            if hand_ik {
+                if self.is_wholebody && kpts.len() >= 133 {
+                    let left_h: [Point; 21] = std::array::from_fn(|i| kpts[91 + i]);
+                    let right_h: [Point; 21] = std::array::from_fn(|i| kpts[112 + i]);
+                    apply_hand_2d_lifted(&left_h, false, rig, &mut pose);
+                    apply_hand_2d_lifted(&right_h, true, rig, &mut pose);
+                } else if let Some(ref mut hand_sess) = self.hand_session {
+                    for &(is_right, elbow_idx, wrist_idx) in &[(false, 7usize, 9usize), (true, 8usize, 10usize)] {
+                        let elbow = coco[elbow_idx];
+                        let wrist = coco[wrist_idx];
+                        if wrist.confidence < 0.15 {
+                            continue;
+                        }
+                        let delta = Vec2::new(wrist.x - elbow.x, wrist.y - elbow.y);
+                        let len = delta.length().max(24.0);
+                        let h_center = Vec2::new(wrist.x, wrist.y) + delta.normalize_or_zero() * (len * 0.35);
+                        let h_side = (len * 1.4).clamp(48.0, img_w.max(img_h));
+                        let hx = h_center.x - h_side * 0.5;
+                        let hy = h_center.y - h_side * 0.5;
+                        let h_nchw = prepare_imagenet_crop_nchw(img, hx, hy, h_side, h_side, 256, 256);
+                        let h_in = ort::value::Tensor::from_array(([1, 3, 256, 256], h_nchw))?;
+                        let h_out = hand_sess.run(ort::inputs![h_in])?;
+                        let (hsx_s, hsx) = h_out[0].try_extract_tensor::<f32>()?;
+                        let (hsy_s, hsy) = h_out[1].try_extract_tensor::<f32>()?;
+                        let h_pts = decode_simcc_2d(
+                            hsx,
+                            hsy,
+                            hsx_s[1] as usize,
+                            [hsx_s[2] as usize, hsy_s[2] as usize],
+                            [hx, hy, h_side, h_side],
+                            [256, 256],
+                        );
+                        if h_pts.len() >= 21 {
+                            let arr: [Point; 21] = std::array::from_fn(|i| h_pts[i]);
+                            apply_hand_2d_lifted(&arr, is_right, rig, &mut pose);
+                        }
                     }
                 }
             }
+            results.push((track_id, pose));
         }
 
-        // Preserve non-zero raw crop letterbox helper ref cleanly
         let _ = (letterbox_rgb_hwc, Vec3::ZERO);
-        Ok(pose)
+        Ok(results)
     }
 }
 

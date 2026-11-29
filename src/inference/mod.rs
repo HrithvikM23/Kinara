@@ -127,4 +127,24 @@ impl MotionInferenceSession {
             Self::Hmr(h) => h.infer_frame(img, rig, frame_index, timestamp),
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn infer_people(
+        &mut self,
+        img: &RgbImage,
+        rig: &MixamoRig,
+        frame_index: usize,
+        timestamp: f64,
+        body_ik: bool,
+        hand_ik: bool,
+        max_people: usize,
+    ) -> Result<Vec<(u64, PoseFrame)>> {
+        match self {
+            Self::Rtmpose(p) => p.infer_people(img, rig, frame_index, timestamp, body_ik, hand_ik, max_people),
+            Self::MediaPipe(m) => {
+                Ok(vec![(1, m.process_frame(img, rig, frame_index, timestamp, body_ik, hand_ik)?)])
+            }
+            Self::Hmr(h) => Ok(vec![(1, h.infer_frame(img, rig, frame_index, timestamp)?)]),
+        }
+    }
 }
