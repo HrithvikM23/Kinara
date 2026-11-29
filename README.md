@@ -179,7 +179,6 @@ Kinara/
  │    ├── tracking/           # Multi-person tracking, IoU, and HSV torso profiling
  │    ├── video/              # FFmpeg video decoding, webcam capture, and timeline editor
  │    ├── config.rs           # Pipeline configuration & CLI argument serialization
- │    ├── gui.rs              # Immediate-mode GUI application context & state management
  │    ├── skeleton.rs         # 60-joint armature hierarchy, COCO-17 indices & Point geometry
  │    ├── lib.rs              # Subsystem re-exports and API definitions
  │    └── main.rs             # CLI binary entrypoint & pipeline execution runner

@@ -269,7 +269,24 @@ For direct drag-and-drop into Blender (`File -> Import -> FBX (.fbx)`), Kinara g
 
 ---
 
-### 5. Distance-Invariant Torso Metric Scale Normalization
+### 5. Method C: Real-Time Live DCC Streaming & Viewport Add-on (`kinara_stream`)
+
+For zero-latency live puppeteering and preview in Blender 4.x+, Kinara provides a dedicated streaming server and companion add-on:
+
+1. **TCP Streaming Server (`src/network/mod.rs`)**:
+   - `BlenderStreamServer` listens on loopback TCP port `49168`.
+   - On handshake, broadcasts a `StreamRigSchema` describing the 60-joint armature topology.
+   - Pushes binary motion frames containing `StreamBoneRecord` packets (position, orientation quaternion, and confidence per bone).
+
+2. **Blender Companion Add-on (`blender_addon/kinara_stream/`)**:
+   - **`rig.py`**: Auto-detects compatible 60-joint armatures or spawns a canonical Kinara rig into a managed collection.
+   - **`stream.py`**: Non-blocking modal receiver updating bone pose matrices in the 3D viewport in real time.
+   - **`bake.py` (`BakeJob`)**: Non-destructively accumulates live streaming transforms into standard Blender `Action` keyframe curves on the NLA track, eliminating manual keying.
+   - **`ui.py`**: Integrated 3D Viewport sidebar panel with live connection status, stream telemetry, and bake triggers.
+
+---
+
+### 6. Distance-Invariant Torso Metric Scale Normalization
 
 A critical problem in single-camera markerless capture is that character scale changes as the actor approaches or walks away from the camera. Kinara solves this with zero-lag scale normalization:
 
@@ -291,7 +308,7 @@ A critical problem in single-camera markerless capture is that character scale c
 
 ---
 
-### 6. Ground Plane Alignment (Z = 0)
+### 7. Ground Plane Alignment (Z = 0)
 
 To ensure character feet contact the floor naturally without floating or penetrating the ground:
 

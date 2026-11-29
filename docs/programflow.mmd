@@ -65,12 +65,13 @@ flowchart TD
     subgraph EXPORT ["8. Motion Export & Engine Interoperability"]
         GROUND_ALIGN --> EXP_ROUTER{"Export Targets"}
         
-        EXP_ROUTER -->|Native Blender Pipeline| EXP_JSON["Kinara Motion JSON (kinara-motion-json-v1)<br/>(Joint Trajectories + Skeleton Metadata + Rest Offsets)"]
-        EXP_JSON --> BLENDER_PY["Blender Python Importer (import_kinara_motion.py)<br/>(Armature Generation, Rest Bone Rigging, Animation Baking)"]
+        EXP_ROUTER -->|Native Blender JSON| EXP_JSON["Kinara Motion JSON (kinara-motion-json-v1)<br/>(Joint Trajectories + Skeleton Metadata + Rest Offsets)"]
+        EXP_JSON --> BLENDER_PY["Blender Python Automation<br/>(Armature Generation, Rest Bone Rigging, Animation Baking)"]
         
-        EXP_ROUTER -->|Universal DCC / Game Engines| EXP_FBX["ASCII FBX 7.4 Document<br/>(Hierarchical LimbNodes, Bind Pose, Translation Curves)"]
+        EXP_ROUTER -->|Universal DCC / Game Engines| EXP_FBX["ASCII FBX 7.4.0 Document<br/>(Hierarchical LimbNodes, Bind Pose, Translation Curves)"]
         
-        EXP_ROUTER -->|Real-Time Network Stream| EXP_UDP["OSC / UDP Live Stream<br/>(Sub-10ms Low Latency Pose Stream for Unreal Engine)"]
+        EXP_ROUTER -->|Real-Time TCP Stream (Port 49168)| EXP_STREAM["BlenderStreamServer<br/>(Binary StreamBoneRecord Packets)"]
+        EXP_STREAM --> BLENDER_ADDON["Blender 4.x Addon (kinara_stream)<br/>(Receiver, RigTarget & BakeJob Action Keyframing)"]
     end
 
     %% Node Styling
@@ -91,6 +92,6 @@ flowchart TD
     class BODY_IK,B_LEN,B_HINGE,HAND_IK,H_TENDON,H_CLMAP,H_HINGE,H_LANE,ANAT_RIG ikStage;
     class FLT_SMOOTH,ROT_SLERP,FOOT_LOCK stabStage;
     class COORD_TRANS,SCALE_NORM,GROUND_ALIGN normStage;
-    class EXP_JSON,BLENDER_PY,EXP_FBX,EXP_UDP exportStage;
+    class EXP_JSON,BLENDER_PY,EXP_FBX,EXP_STREAM,BLENDER_ADDON exportStage;
     class TRACK_MGR,EXP_ROUTER decisionNode;
 ```
