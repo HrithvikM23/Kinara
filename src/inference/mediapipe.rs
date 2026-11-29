@@ -32,6 +32,113 @@ impl MediaPipePoseVariant {
     }
 }
 
+/// Standalone MediaPipe FaceDet + FaceMesh-478 tracker (usable on a dedicated closeup face camera).
+pub struct FaceMeshTracker {
+    face_det: Session,
+    face_anchors: Vec<(f32, f32)>,
+    face_mesh: Session,
+}
+
+impl FaceMeshTracker {
+    pub fn load(model_dir: &Path, backend: ExecutionBackend) -> Result<Self> {
+        let fd_path = ensure_model(model_dir, ModelId::MpFaceDet)?;
+        let fm_path = ensure_model(model_dir, ModelId::MpFaceMesh)?;
+        Ok(Self {
+            face_det: build_ort_session(&fd_path, backend)?,
+            face_anchors: generate_ssd_anchors(&[(16, 2), (8, 6)]),
+            face_mesh: build_ort_session(&fm_path, backend)?,
+        })
+    }
+
+    pub fn detect(
+        &mut self,
+        img: &RgbImage,
+        head_hint: Option<(f32, f32, f32)>,
+    ) -> Result<Option<FaceMeshResult>> {
+        let (img_w, img_h) = (img.width() as f32, img.height() as f32);
+        let (hwc, pad_x, pad_y, det_scale) = letterbox_rgb_hwc(img, 128, 128, [127.5, 127.5, 127.5]);
+        let mut nhwc = Vec::with_capacity(128 * 128 * 3);
+        for [r, g, b] in hwc {
+            nhwc.push(r / 127.5 - 1.0);
+            nhwc.push(g / 127.5 - 1.0);
+            nhwc.push(b / 127.5 - 1.0);
+        }
+        let fd_in = ort::value::Tensor::from_array(([1, 128, 128, 3], nhwc))?;
+        let fd_out = self.face_det.run(ort::inputs![fd_in])?;
+        let (s0, d0) = fd_out[0].try_extract_tensor::<f32>()?;
+        let (_s1, d1) = fd_out[1].try_extract_tensor::<f32>()?;
+        let (scores, regs) = if s0.last() == Some(&1) { (d0, d1) } else { (d1, d0) };
+
+        let max_dim = img_w.max(img_h);
+        let pad_px_x = pad_x / det_scale;
+        let pad_px_y = pad_y / det_scale;
+        let mut best: Option<(f32, f32, f32, f32)> = None;
+        for (i, &(ax, ay)) in self.face_anchors.iter().enumerate() {
+            let sc = sigmoid(scores[i]);
+            if sc < 0.35 || best.map(|b| b.0).unwrap_or(0.0) >= sc {
+                continue;
+            }
+            let r = &regs[i * 16..(i + 1) * 16];
+            let cx = (r[0] / 128.0 + ax) * max_dim - pad_px_x;
+            let cy = (r[1] / 128.0 + ay) * max_dim - pad_px_y;
+            let bw = (r[2] / 128.0) * max_dim;
+            let bh = (r[3] / 128.0) * max_dim;
+            best = Some((sc, cx, cy, bw.max(bh) * 1.5));
+        }
+
+        // For dedicated closeup face cameras with no body hint, fall back to a centered crop if detector misses
+        let closeup_fallback = head_hint.unwrap_or((img_w * 0.5, img_h * 0.5, img_w.min(img_h) * 0.9));
+        let candidates: Vec<(f32, f32, f32)> = best
+            .into_iter()
+            .map(|(_, cx, cy, side)| (cx, cy, side))
+            .chain(std::iter::once(closeup_fallback))
+            .collect();
+
+        for (fcx, fcy, fside) in candidates {
+            let crop = extract_rotated_crop_rgb(img, [fcx, fcy], [fside, fside], 0.0, [256, 256]);
+            let mut fm_buf = Vec::with_capacity(256 * 256 * 3);
+            for [r, g, b] in crop {
+                fm_buf.push(r / 255.0);
+                fm_buf.push(g / 255.0);
+                fm_buf.push(b / 255.0);
+            }
+            let fm_in = ort::value::Tensor::from_array(([1, 256, 256, 3], fm_buf))?;
+            let fm_out = self.face_mesh.run(ort::inputs![fm_in])?;
+
+            let mut lms_flat: Option<Vec<f32>> = None;
+            let mut face_conf = 0.0_f32;
+            for (_, v) in fm_out.iter() {
+                if let Ok((sh, d)) = v.try_extract_tensor::<f32>() {
+                    if d.len() >= 1404 {
+                        lms_flat = Some(d.to_vec());
+                    } else if sh.len() == 2 && d.len() == 1 {
+                        face_conf = d[0];
+                    }
+                }
+            }
+            if face_conf < 0.3 {
+                continue;
+            }
+            let Some(flat) = lms_flat else {
+                continue;
+            };
+            let n_pts = flat.len() / 3;
+            let pts: Vec<[f32; 3]> = (0..n_pts)
+                .map(|i| {
+                    [
+                        flat[i * 3] / 256.0,
+                        flat[i * 3 + 1] / 256.0,
+                        flat[i * 3 + 2] / 256.0,
+                    ]
+                })
+                .collect();
+            let shapes = compute_geometric_blendshapes(&pts);
+            return Ok(Some((pts, shapes)));
+        }
+        Ok(None)
+    }
+}
+
 pub struct MediaPipePipeline {
     person_det: Session,
     person_anchors: Vec<(f32, f32)>,
@@ -39,9 +146,7 @@ pub struct MediaPipePipeline {
     palm_det: Option<Session>,
     palm_anchors: Vec<(f32, f32)>,
     hand_landmarker: Option<Session>,
-    face_det: Option<Session>,
-    face_anchors: Vec<(f32, f32)>,
-    face_mesh: Option<Session>,
+    face_tracker: Option<FaceMeshTracker>,
     retargeter: PoseRetargeter,
     last_good_world: Option<[Point; 33]>,
 }
@@ -76,15 +181,10 @@ impl MediaPipePipeline {
             (None, None)
         };
 
-        let (face_det, face_mesh) = if enable_face {
-            let fd_path = ensure_model(model_dir, ModelId::MpFaceDet)?;
-            let fm_path = ensure_model(model_dir, ModelId::MpFaceMesh)?;
-            (
-                Some(build_ort_session(&fd_path, backend)?),
-                Some(build_ort_session(&fm_path, backend)?),
-            )
+        let face_tracker = if enable_face {
+            Some(FaceMeshTracker::load(model_dir, backend)?)
         } else {
-            (None, None)
+            None
         };
 
         Ok(Self {
@@ -94,9 +194,7 @@ impl MediaPipePipeline {
             palm_det,
             palm_anchors: generate_ssd_anchors(&[(24, 2), (12, 6)]),
             hand_landmarker,
-            face_det,
-            face_anchors: generate_ssd_anchors(&[(16, 2), (8, 6)]),
-            face_mesh,
+            face_tracker,
             retargeter: PoseRetargeter::new(),
             last_good_world: None,
         })
@@ -132,7 +230,7 @@ impl MediaPipePipeline {
             }
         }
 
-        if self.face_det.is_some() && self.face_mesh.is_some() {
+        if let Some(ref mut face_tracker) = self.face_tracker {
             let head_hint = screen_33.as_ref().map(|scr| {
                 let nose = Vec2::new(scr[0].x, scr[0].y);
                 let l_ear = Vec2::new(scr[7].x, scr[7].y);
@@ -140,7 +238,9 @@ impl MediaPipePipeline {
                 let span = (l_ear - r_ear).length().max((scr[11].x - scr[12].x).abs() * 0.65);
                 (nose.x, nose.y, (span * 1.8).clamp(48.0, img_w.max(img_h)))
             });
-            if let Some((lms, shapes)) = self.detect_face_mesh(img, img_w, img_h, head_hint)? {
+            if let Some((lms, shapes)) = face_tracker.detect(img, head_hint)? {
+                crate::solver::apply_head_from_facemesh(&lms, rig, &mut pose);
+                crate::solver::apply_face_bones_from_blendshapes(&shapes, rig, &mut pose);
                 pose.face_landmarks = Some(lms);
                 pose.face_blendshapes = Some(shapes);
             }
@@ -398,103 +498,10 @@ impl MediaPipePipeline {
         }
         Ok(results)
     }
-
-    fn detect_face_mesh(
-        &mut self,
-        img: &RgbImage,
-        img_w: f32,
-        img_h: f32,
-        head_hint: Option<(f32, f32, f32)>,
-    ) -> Result<Option<FaceMeshResult>> {
-        let Some(ref mut face_det) = self.face_det else {
-            return Ok(None);
-        };
-        let Some(ref mut face_mesh) = self.face_mesh else {
-            return Ok(None);
-        };
-
-        let (hwc, pad_x, pad_y, det_scale) = letterbox_rgb_hwc(img, 128, 128, [127.5, 127.5, 127.5]);
-        let mut nhwc = Vec::with_capacity(128 * 128 * 3);
-        for [r, g, b] in hwc {
-            nhwc.push(r / 127.5 - 1.0);
-            nhwc.push(g / 127.5 - 1.0);
-            nhwc.push(b / 127.5 - 1.0);
-        }
-        let fd_in = ort::value::Tensor::from_array(([1, 128, 128, 3], nhwc))?;
-        let fd_out = face_det.run(ort::inputs![fd_in])?;
-        let (s0, d0) = fd_out[0].try_extract_tensor::<f32>()?;
-        let (_s1, d1) = fd_out[1].try_extract_tensor::<f32>()?;
-        let (scores, regs) = if s0.last() == Some(&1) { (d0, d1) } else { (d1, d0) };
-
-        let max_dim = img_w.max(img_h);
-        let pad_px_x = pad_x / det_scale;
-        let pad_px_y = pad_y / det_scale;
-        let mut best: Option<(f32, f32, f32, f32)> = None;
-        for (i, &(ax, ay)) in self.face_anchors.iter().enumerate() {
-            let sc = sigmoid(scores[i]);
-            if sc < 0.35 || best.map(|b| b.0).unwrap_or(0.0) >= sc {
-                continue;
-            }
-            let r = &regs[i * 16..(i + 1) * 16];
-            let cx = (r[0] / 128.0 + ax) * max_dim - pad_px_x;
-            let cy = (r[1] / 128.0 + ay) * max_dim - pad_px_y;
-            let bw = (r[2] / 128.0) * max_dim;
-            let bh = (r[3] / 128.0) * max_dim;
-            best = Some((sc, cx, cy, bw.max(bh) * 1.5));
-        }
-
-        let candidates: Vec<(f32, f32, f32)> = best
-            .into_iter()
-            .map(|(_, cx, cy, side)| (cx, cy, side))
-            .chain(head_hint)
-            .collect();
-
-        for (fcx, fcy, fside) in candidates {
-            let crop = extract_rotated_crop_rgb(img, [fcx, fcy], [fside, fside], 0.0, [256, 256]);
-            let mut fm_buf = Vec::with_capacity(256 * 256 * 3);
-            for [r, g, b] in crop {
-                fm_buf.push(r / 255.0);
-                fm_buf.push(g / 255.0);
-                fm_buf.push(b / 255.0);
-            }
-            let fm_in = ort::value::Tensor::from_array(([1, 256, 256, 3], fm_buf))?;
-            let fm_out = face_mesh.run(ort::inputs![fm_in])?;
-
-            let mut lms_flat: Option<Vec<f32>> = None;
-            let mut face_conf = 0.0_f32;
-            for (_, v) in fm_out.iter() {
-                if let Ok((sh, d)) = v.try_extract_tensor::<f32>() {
-                    if d.len() >= 1404 {
-                        lms_flat = Some(d.to_vec());
-                    } else if sh.len() == 2 && d.len() == 1 {
-                        face_conf = d[0];
-                    }
-                }
-            }
-            if face_conf < 0.3 {
-                continue;
-            }
-            let Some(flat) = lms_flat else {
-                continue;
-            };
-            let n_pts = flat.len() / 3;
-            let pts: Vec<[f32; 3]> = (0..n_pts)
-                .map(|i| {
-                    [
-                        flat[i * 3] / 256.0,
-                        flat[i * 3 + 1] / 256.0,
-                        flat[i * 3 + 2] / 256.0,
-                    ]
-                })
-                .collect();
-            let shapes = compute_geometric_blendshapes(&pts);
-            return Ok(Some((pts, shapes)));
-        }
-        Ok(None)
-    }
 }
 
-fn compute_geometric_blendshapes(pts: &[[f32; 3]]) -> Vec<(String, f32)> {
+/// Computes 25 detailed ARKit-compatible facial blendshapes from FaceMesh-468/478 landmarks.
+pub fn compute_geometric_blendshapes(pts: &[[f32; 3]]) -> Vec<(String, f32)> {
     if pts.len() < 468 {
         return Vec::new();
     }
@@ -506,21 +513,112 @@ fn compute_geometric_blendshapes(pts: &[[f32; 3]]) -> Vec<(String, f32)> {
     };
     let face_h = dist(10, 152).max(1e-4);
     let eye_span = dist(33, 263).max(1e-4);
+    let l_eye_w = dist(33, 133).max(1e-4);
+    let r_eye_w = dist(362, 263).max(1e-4);
 
-    let jaw_open = ((dist(13, 14) / face_h - 0.02) / 0.22).clamp(0.0, 1.0);
-    let mouth_smile = ((dist(61, 291) / eye_span - 0.48) / 0.25).clamp(0.0, 1.0);
-    let l_eye_h = dist(159, 145) / dist(33, 133).max(1e-4);
-    let r_eye_h = dist(386, 374) / dist(362, 263).max(1e-4);
+    // Eyes: blink, wide, squint
+    let l_eye_h = (dist(159, 145) + dist(160, 144) + dist(158, 153)) / (3.0 * l_eye_w);
+    let r_eye_h = (dist(386, 374) + dist(385, 380) + dist(387, 373)) / (3.0 * r_eye_w);
     let eye_blink_left = (1.0 - (l_eye_h - 0.12) / 0.18).clamp(0.0, 1.0);
     let eye_blink_right = (1.0 - (r_eye_h - 0.12) / 0.18).clamp(0.0, 1.0);
-    let brow_up = (((dist(105, 159) + dist(334, 386)) * 0.5 / face_h - 0.09) / 0.06).clamp(0.0, 1.0);
+    let eye_wide_left = ((l_eye_h - 0.32) / 0.14).clamp(0.0, 1.0);
+    let eye_wide_right = ((r_eye_h - 0.32) / 0.14).clamp(0.0, 1.0);
+    let eye_squint_left = ((0.24 - l_eye_h) / 0.10).clamp(0.0, 1.0) * (1.0 - eye_blink_left * 0.5);
+    let eye_squint_right = ((0.24 - r_eye_h) / 0.10).clamp(0.0, 1.0) * (1.0 - eye_blink_right * 0.5);
+
+    // Iris gaze (landmarks 468 & 473 when 478-point model output is present)
+    let (look_in_l, look_out_l, look_up_l, look_down_l, look_in_r, look_out_r, look_up_r, look_down_r) =
+        if pts.len() >= 478 {
+            let l_cx = (pts[33][0] + pts[133][0]) * 0.5;
+            let l_cy = (pts[159][1] + pts[145][1]) * 0.5;
+            let l_dx = (pts[468][0] - l_cx) / l_eye_w;
+            let l_dy = (pts[468][1] - l_cy) / l_eye_w;
+
+            let r_cx = (pts[362][0] + pts[263][0]) * 0.5;
+            let r_cy = (pts[386][1] + pts[374][1]) * 0.5;
+            let r_dx = (pts[473][0] - r_cx) / r_eye_w;
+            let r_dy = (pts[473][1] - r_cy) / r_eye_w;
+
+            (
+                (-l_dx * 4.0).clamp(0.0, 1.0),
+                (l_dx * 4.0).clamp(0.0, 1.0),
+                (-l_dy * 5.0).clamp(0.0, 1.0),
+                (l_dy * 5.0).clamp(0.0, 1.0),
+                (r_dx * 4.0).clamp(0.0, 1.0),
+                (-r_dx * 4.0).clamp(0.0, 1.0),
+                (-r_dy * 5.0).clamp(0.0, 1.0),
+                (r_dy * 5.0).clamp(0.0, 1.0),
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        };
+
+    // Brows
+    let l_brow_h = dist(105, 159) / face_h;
+    let r_brow_h = dist(334, 386) / face_h;
+    let brow_inner_up = (((dist(107, 159) + dist(336, 386)) * 0.5 / face_h - 0.085) / 0.055).clamp(0.0, 1.0);
+    let brow_outer_up_l = ((l_brow_h - 0.09) / 0.055).clamp(0.0, 1.0);
+    let brow_outer_up_r = ((r_brow_h - 0.09) / 0.055).clamp(0.0, 1.0);
+    let brow_down_l = ((0.078 - l_brow_h) / 0.035).clamp(0.0, 1.0);
+    let brow_down_r = ((0.078 - r_brow_h) / 0.035).clamp(0.0, 1.0);
+
+    // Jaw & Mouth
+    let mouth_open_raw = dist(13, 14) / face_h;
+    let jaw_open = ((mouth_open_raw - 0.02) / 0.22).clamp(0.0, 1.0);
+    let mouth_w = dist(61, 291) / eye_span;
+    let mouth_smile_l = ((((pts[61][1] - pts[13][1]) / face_h) * -1.0 + 0.02) / 0.05)
+        .clamp(0.0, 1.0)
+        * ((mouth_w - 0.44) / 0.22).clamp(0.2, 1.0);
+    let mouth_smile_r = ((((pts[291][1] - pts[13][1]) / face_h) * -1.0 + 0.02) / 0.05)
+        .clamp(0.0, 1.0)
+        * ((mouth_w - 0.44) / 0.22).clamp(0.2, 1.0);
+    let mouth_frown_l = (((pts[61][1] - pts[13][1]) / face_h - 0.03) / 0.04).clamp(0.0, 1.0);
+    let mouth_frown_r = (((pts[291][1] - pts[13][1]) / face_h - 0.03) / 0.04).clamp(0.0, 1.0);
+    let mouth_pucker = ((0.46 - mouth_w) / 0.18).clamp(0.0, 1.0) * (1.0 - jaw_open * 0.5);
+    let mouth_funnel = ((0.50 - mouth_w) / 0.16).clamp(0.0, 1.0) * jaw_open;
+    let jaw_dx = (pts[152][0] - pts[1][0]) / eye_span;
+    let jaw_left = (jaw_dx / 0.18).clamp(0.0, 1.0);
+    let jaw_right = (-jaw_dx / 0.18).clamp(0.0, 1.0);
+
+    // Cheeks & Nose
+    let cheek_squint_l = ((0.22 - dist(205, 145) / face_h) / 0.06).clamp(0.0, 1.0);
+    let cheek_squint_r = ((0.22 - dist(425, 374) / face_h) / 0.06).clamp(0.0, 1.0);
+    let nose_sneer_l = ((0.16 - dist(98, 133) / face_h) / 0.04).clamp(0.0, 1.0);
+    let nose_sneer_r = ((0.16 - dist(327, 362) / face_h) / 0.04).clamp(0.0, 1.0);
 
     vec![
-        ("jawOpen".to_string(), jaw_open),
-        ("mouthSmile".to_string(), mouth_smile),
         ("eyeBlinkLeft".to_string(), eye_blink_left),
         ("eyeBlinkRight".to_string(), eye_blink_right),
-        ("browInnerUp".to_string(), brow_up),
+        ("eyeWideLeft".to_string(), eye_wide_left),
+        ("eyeWideRight".to_string(), eye_wide_right),
+        ("eyeSquintLeft".to_string(), eye_squint_left),
+        ("eyeSquintRight".to_string(), eye_squint_right),
+        ("eyeLookInLeft".to_string(), look_in_l),
+        ("eyeLookOutLeft".to_string(), look_out_l),
+        ("eyeLookUpLeft".to_string(), look_up_l),
+        ("eyeLookDownLeft".to_string(), look_down_l),
+        ("eyeLookInRight".to_string(), look_in_r),
+        ("eyeLookOutRight".to_string(), look_out_r),
+        ("eyeLookUpRight".to_string(), look_up_r),
+        ("eyeLookDownRight".to_string(), look_down_r),
+        ("browInnerUp".to_string(), brow_inner_up),
+        ("browOuterUpLeft".to_string(), brow_outer_up_l),
+        ("browOuterUpRight".to_string(), brow_outer_up_r),
+        ("browDownLeft".to_string(), brow_down_l),
+        ("browDownRight".to_string(), brow_down_r),
+        ("jawOpen".to_string(), jaw_open),
+        ("jawLeft".to_string(), jaw_left),
+        ("jawRight".to_string(), jaw_right),
+        ("mouthSmileLeft".to_string(), mouth_smile_l),
+        ("mouthSmileRight".to_string(), mouth_smile_r),
+        ("mouthFrownLeft".to_string(), mouth_frown_l),
+        ("mouthFrownRight".to_string(), mouth_frown_r),
+        ("mouthPucker".to_string(), mouth_pucker),
+        ("mouthFunnel".to_string(), mouth_funnel),
+        ("cheekSquintLeft".to_string(), cheek_squint_l),
+        ("cheekSquintRight".to_string(), cheek_squint_r),
+        ("noseSneerLeft".to_string(), nose_sneer_l),
+        ("noseSneerRight".to_string(), nose_sneer_r),
     ]
 }
 

@@ -148,10 +148,6 @@ impl YoloxDetector {
         valid.truncate(max_people);
         Ok(valid)
     }
-
-    pub fn detect_best_person(&mut self, img: &RgbImage, score_thresh: f32) -> Result<Option<BoundingBox>> {
-        Ok(self.detect_people(img, score_thresh, 1)?.into_iter().next())
-    }
 }
 
 pub struct RtmposePipeline {
@@ -297,11 +293,17 @@ impl RtmposePipeline {
             } else {
                 None
             };
+            let face68: Option<[Point; 68]> = if self.is_wholebody && kpts.len() >= 91 {
+                Some(std::array::from_fn(|i| kpts[23 + i]))
+            } else {
+                None
+            };
 
             let retargeter = self.retargeters.entry(track_id).or_default();
             let mut pose = retargeter.retarget_coco_2d(
                 &coco,
                 feet6.as_ref(),
+                face68.as_ref(),
                 rig,
                 SolveContext {
                     img_size: [img_w, img_h],

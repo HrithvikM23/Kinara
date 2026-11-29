@@ -6,17 +6,18 @@ use glam::{Mat3, Vec3};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use kinara::config::PipelineConfig;
 use kinara::export::bvh::export_to_bvh;
 use kinara::export::canonical::CanonicalClip;
 use kinara::export::fbx::{export_to_fbx_with_options, FbxExportOptions, RestPose};
 use kinara::inference::hmr::{fetch_hmr_weights, HmrModel};
-use kinara::inference::mediapipe::MediaPipePoseVariant;
+use kinara::inference::mediapipe::{FaceMeshTracker, MediaPipePoseVariant};
 use kinara::inference::models::{ensure_model, ExecutionBackend, ModelId};
 use kinara::inference::{InferenceBackendKind, InferenceOptions, MotionInferenceSession};
 use kinara::network::{BlenderStreamServer, BLENDER_STREAM_PORT};
 use kinara::skeleton::{MixamoRig, PoseFrame, BONE_COUNT};
-use kinara::solver::{apply_offline_foot_contacts, LiveFootLock, PoseTemporalFilter};
+use kinara::solver::{
+    apply_face_bones_from_blendshapes, apply_offline_foot_contacts, LiveFootLock, PoseTemporalFilter,
+};
 use kinara::ui::launch_desktop_ui;
 use kinara::video::VideoInputSource;
 
@@ -48,6 +49,10 @@ struct BackendArgs {
     /// Enable MediaPipe 478-point FaceMesh & blendshapes
     #[arg(long, default_value_t = false)]
     mediapipe_face: bool,
+
+    /// Optional dedicated closeup face camera/video/image source (runs FaceMesh-478 while `--input` tracks body + head)
+    #[arg(long)]
+    face_input: Option<String>,
 
     /// Default HMR checkpoint/model when `--backend hmr` is selected
     #[arg(long)]
@@ -195,25 +200,37 @@ fn run_pipeline(
     let rig = MixamoRig::default();
     let is_synthetic = input_source.starts_with("synthetic:");
     let mut video = VideoInputSource::open(input_source, Some(fps))?;
+    let mut face_video = match args.face_input.as_deref() {
+        Some(src) => Some(VideoInputSource::open(src, Some(fps))?),
+        None => None,
+    };
 
+    // When a dedicated closeup face camera is provided, the body camera tracks body + head while ignoring face mesh
+    let body_mediapipe_face = args.mediapipe_face && face_video.is_none();
     let backend_kind = InferenceBackendKind::parse(
         &args.backend,
         &args.mediapipe_pose,
         !args.no_mediapipe_hand,
-        args.mediapipe_face,
+        body_mediapipe_face,
         args.hmr_model.as_deref(),
     )?;
 
+    let exec_backend = ExecutionBackend::parse(&args.device);
     let mut session = if is_synthetic {
         None
     } else {
         Some(MotionInferenceSession::open(&InferenceOptions {
             model_dir: args.model_dir.clone(),
-            execution: ExecutionBackend::parse(&args.device),
+            execution: exec_backend,
             kind: backend_kind,
             body_ik: !args.no_body_ik,
             hand_ik: !args.no_hand_ik,
         })?)
+    };
+    let mut face_tracker = if face_video.is_some() && !is_synthetic {
+        Some(FaceMeshTracker::load(&args.model_dir, exec_backend)?)
+    } else {
+        None
     };
 
    let mut filters: HashMap<u64, PoseTemporalFilter> = HashMap::new();
@@ -239,6 +256,20 @@ fn run_pipeline(
         } else {
             vec![(1, synthetic_oscillating_frame(&rig, frame_index, timestamp))]
         };
+
+        if let Some(ref mut fv) = face_video {
+            if let Some(face_rgb) = fv.read_frame()? {
+                if let Some(ref mut ft) = face_tracker {
+                    if let Some((lms, shapes)) = ft.detect(&face_rgb, None)? {
+                        if let Some((_, primary)) = people.first_mut() {
+                            apply_face_bones_from_blendshapes(&shapes, &rig, primary);
+                            primary.face_landmarks = Some(lms);
+                            primary.face_blendshapes = Some(shapes);
+                        }
+                    }
+                }
+            }
+        }
 
         for (tid, pose) in &mut people {
             filters
@@ -424,12 +455,10 @@ fn main() -> Result<()> {
             launch_desktop_ui()?;
         }
         Commands::Info => {
-            let cfg = PipelineConfig::default();
             let rig = MixamoRig::default();
             println!(
                 "Kinara MoCap Engine | Bones: {BONE_COUNT} (Mixamo/SMPL-X, Y-up meters, Binary FBX 7.4 & BVH)"
             );
-            println!("Default config: {:?}", cfg);
             println!("Rig scale: {:.3}, Bones: {}", rig.scale, rig.names.join(", "));
         }
     }
@@ -454,6 +483,7 @@ mod tests {
             mediapipe_pose: "full".to_string(),
             no_mediapipe_hand: false,
             mediapipe_face: false,
+            face_input: None,
             hmr_model: None,
             device: "cpu".to_string(),
             model_dir: dir.clone(),

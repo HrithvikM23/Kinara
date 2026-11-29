@@ -1,0 +1,421 @@
+//! Anatomical 3D head & neck orientation solver for 2D keypoints (COCO-17 / WholeBody-133)
+//! and 3D MediaPipe FaceMesh-478 landmarks.
+
+use glam::{DMat3, DQuat, DVec2, DVec3, EulerRot, Mat3};
+
+use crate::skeleton::{fit_frame, unit_dvec3, MixamoRig, Point, PoseFrame};
+
+/// Anatomical cervical/head ROM limits relative to Spine2 (radians).
+const MAX_YAW_RAD: f64 = 80.0 * std::f64::consts::PI / 180.0;
+const MIN_PITCH_RAD: f64 = -55.0 * std::f64::consts::PI / 180.0; // look up
+const MAX_PITCH_RAD: f64 = 60.0 * std::f64::consts::PI / 180.0; // look down
+const MAX_ROLL_RAD: f64 = 40.0 * std::f64::consts::PI / 180.0;
+
+/// Clamps raw world head rotation against `r_thorax` (Spine2) and splits across Neck (45%) and Head (100%).
+pub fn clamp_head_and_split_neck(r_thorax: DMat3, r_head_raw: DMat3) -> (DMat3, DMat3) {
+    let r_rel = r_thorax.transpose() * r_head_raw;
+    let (yaw, pitch, roll) = r_rel.to_euler(EulerRot::YXZ);
+    let yaw = yaw.clamp(-MAX_YAW_RAD, MAX_YAW_RAD);
+    let pitch = pitch.clamp(MIN_PITCH_RAD, MAX_PITCH_RAD);
+    let roll = roll.clamp(-MAX_ROLL_RAD, MAX_ROLL_RAD);
+    let r_head_world = r_thorax * DMat3::from_euler(EulerRot::YXZ, yaw, pitch, roll);
+
+    let q_thorax = DQuat::from_mat3(&r_thorax);
+    let mut q_head = DQuat::from_mat3(&r_head_world);
+    if q_thorax.dot(q_head) < 0.0 {
+        q_head = -q_head;
+    }
+    let r_neck = DMat3::from_quat(q_thorax.slerp(q_head, 0.45));
+    (r_neck, r_head_world)
+}
+
+/// Recovers 3D `(Neck, Head)` world rotations from 2D COCO-17 keypoints (+ optional 68 WholeBody face landmarks).
+pub fn solve_head_from_2d(
+    kpts17: &[Point; 17],
+    face68: Option<&[Point; 68]>,
+    r_thorax: DMat3,
+) -> (DMat3, DMat3) {
+    let nose = kpts17[0];
+    let l_eye = kpts17[1];
+    let r_eye = kpts17[2];
+    let l_ear = kpts17[3];
+    let r_ear = kpts17[4];
+
+    let sh_span = ((kpts17[5].x - kpts17[6].x).hypot(kpts17[5].y - kpts17[6].y) as f64).max(16.0);
+    let eyes_ok = l_eye.confidence > 0.15 && r_eye.confidence > 0.15;
+    let ears_ok = l_ear.confidence > 0.15 && r_ear.confidence > 0.15;
+
+    let (p_left, p_right) = if eyes_ok {
+        (DVec2::new(l_eye.x as f64, l_eye.y as f64), DVec2::new(r_eye.x as f64, r_eye.y as f64))
+    } else if ears_ok {
+        (DVec2::new(l_ear.x as f64, l_ear.y as f64), DVec2::new(r_ear.x as f64, r_ear.y as f64))
+    } else {
+        return clamp_head_and_split_neck(r_thorax, r_thorax);
+    };
+
+    let eye_vec_img = p_left - p_right;
+    let raw_span = eye_vec_img.length();
+    if raw_span < 2.0 && nose.confidence <= 0.15 {
+        return clamp_head_and_split_neck(r_thorax, r_thorax);
+    }
+
+    // 1. Roll relative to thorax frontal plane
+    let eye_vec_yup = DVec3::new(eye_vec_img.x, -eye_vec_img.y, 0.0);
+    let roll = if raw_span >= 4.0 {
+        let lx = eye_vec_yup.dot(r_thorax * DVec3::X);
+        let ly = eye_vec_yup.dot(r_thorax * DVec3::Y);
+        ly.atan2(lx)
+    } else {
+        0.0
+    };
+
+    let eye_mid = (p_left + p_right) * 0.5;
+    let eye_dir = if raw_span >= 2.0 {
+        eye_vec_img / raw_span
+    } else {
+        let tx = r_thorax * DVec3::X;
+        DVec2::new(tx.x, -tx.y).normalize_or_zero()
+    };
+    let down_dir = DVec2::new(-eye_dir.y, eye_dir.x);
+
+    // Floor inter-ocular distance with shoulder-derived scale so profile views don't blow up yaw
+    let iod = raw_span.max(sh_span * (if eyes_ok { 0.18 } else { 0.35 }));
+    let nose_2d = DVec2::new(nose.x as f64, nose.y as f64);
+    let nose_off = nose_2d - eye_mid;
+
+    // 2. Yaw from horizontal nose asymmetry relative to eye midpoint
+    let yaw = if nose.confidence > 0.15 {
+        let asym = nose_off.dot(eye_dir) / iod;
+        (asym / 0.85).clamp(-1.0, 1.0).asin()
+    } else {
+        0.0
+    };
+
+    // 3. Pitch from vertical nose offset relative to eye-chin (or 1.6 * IOD) face height
+    let pitch = if nose.confidence > 0.15 {
+        let chin_opt = face68.and_then(|f| {
+            let c = f[8];
+            (c.confidence > 0.15).then(|| DVec2::new(c.x as f64, c.y as f64))
+        });
+        let vert_ratio = if let Some(chin) = chin_opt {
+            let face_vec = chin - eye_mid;
+            let face_h = face_vec.length().max(iod * 1.2);
+            let face_down = face_vec / face_h;
+            (nose_off.dot(face_down) / face_h) - 0.32
+        } else {
+            let face_h = 1.6 * iod;
+            (nose_off.dot(down_dir) / face_h) - 0.18
+        };
+        vert_ratio.clamp(-0.85, 0.85).asin()
+    } else {
+        0.0
+    };
+
+    let r_head_rel = DMat3::from_euler(EulerRot::YXZ, yaw, pitch, roll);
+    clamp_head_and_split_neck(r_thorax, r_thorax * r_head_rel)
+}
+
+/// Computes 3D head orientation from MediaPipe FaceMesh-478 landmarks and updates Neck (12) and Head (15).
+pub fn apply_head_from_facemesh(pts: &[[f32; 3]], rig: &MixamoRig, frame: &mut PoseFrame) {
+    if pts.len() < 468 {
+        return;
+    }
+    let to_yup = |idx: usize| -> DVec3 {
+        let p = pts[idx];
+        DVec3::new(p[0] as f64, -(p[1] as f64), -(p[2] as f64))
+    };
+
+    let head_left_raw = to_yup(234) - to_yup(454);
+    let head_up_raw = to_yup(10) - to_yup(152);
+    if head_left_raw.length() < 1e-4 || head_up_raw.length() < 1e-4 {
+        return;
+    }
+
+    let head_left = unit_dvec3(head_left_raw, DVec3::X);
+    let head_up_approx = unit_dvec3(head_up_raw, DVec3::Y);
+    let head_fwd = unit_dvec3(head_left.cross(head_up_approx), DVec3::Z);
+    let head_up = unit_dvec3(head_fwd.cross(head_left), DVec3::Y);
+
+    let r_head_raw = fit_frame(
+        &[DVec3::X, DVec3::Y, DVec3::Z],
+        &[head_left, head_up, head_fwd],
+    );
+
+    let r_thorax = dmat3_from_mat3(frame.world_rotations[9]);
+    let (r_neck, r_head) = clamp_head_and_split_neck(r_thorax, r_head_raw);
+
+    frame.local_rotations[12] = (r_thorax.transpose() * r_neck).as_mat3();
+    frame.local_rotations[15] = (r_neck.transpose() * r_head).as_mat3();
+    frame.update_fk(rig);
+}
+
+/// Drives the 100 standard face bones (`52..152`) from geometric facial blendshapes and updates FK.
+pub fn apply_face_bones_from_blendshapes(
+    shapes: &[(String, f32)],
+    rig: &MixamoRig,
+    frame: &mut PoseFrame,
+) {
+    if shapes.is_empty() {
+        return;
+    }
+    let get = |name: &str| -> f32 {
+        shapes
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clamp(0.0, 1.0))
+            .unwrap_or(0.0)
+    };
+    let rot_deg = |yaw_deg: f32, pitch_deg: f32, roll_deg: f32| -> Mat3 {
+        Mat3::from_euler(
+            EulerRot::YXZ,
+            yaw_deg.to_radians(),
+            pitch_deg.to_radians(),
+            roll_deg.to_radians(),
+        )
+    };
+
+    let jaw_open = get("jawOpen");
+    let jaw_lat = get("jawLeft") - get("jawRight");
+    let smile_l = get("mouthSmileLeft");
+    let smile_r = get("mouthSmileRight");
+    let frown_l = get("mouthFrownLeft");
+    let frown_r = get("mouthFrownRight");
+    let pucker = get("mouthPucker");
+    let funnel = get("mouthFunnel");
+    let brow_in = get("browInnerUp");
+    let brow_out_l = get("browOuterUpLeft");
+    let brow_out_r = get("browOuterUpRight");
+    let brow_dn_l = get("browDownLeft");
+    let brow_dn_r = get("browDownRight");
+    let cheek_l = get("cheekSquintLeft");
+    let cheek_r = get("cheekSquintRight");
+    let sneer_l = get("noseSneerLeft");
+    let sneer_r = get("noseSneerRight");
+    let squint_l = get("eyeSquintLeft");
+    let squint_r = get("eyeSquintRight");
+
+    // 52..58: Jaw & Chin
+    frame.local_rotations[52] = rot_deg(jaw_lat * 8.0, jaw_open * 28.0, 0.0);
+    frame.local_rotations[53] = rot_deg(jaw_lat * 3.0, -pucker * 6.0 + jaw_open * 4.0, 0.0);
+    frame.local_rotations[54] = rot_deg(jaw_lat * 3.0, -pucker * 5.0 + smile_l * 3.0, 0.0);
+    frame.local_rotations[55] = rot_deg(jaw_lat * 3.0, -pucker * 5.0 + smile_r * 3.0, 0.0);
+    frame.local_rotations[56] = rot_deg(jaw_lat * 4.0, jaw_open * 6.0, 0.0);
+    frame.local_rotations[57] = rot_deg(jaw_lat * 4.0, jaw_open * 6.0, 0.0);
+
+    // 58..60: Eyes (gaze)
+    frame.local_rotations[58] = rot_deg(
+        (get("eyeLookOutLeft") - get("eyeLookInLeft")) * 25.0,
+        (get("eyeLookDownLeft") - get("eyeLookUpLeft")) * 22.0,
+        0.0,
+    );
+    frame.local_rotations[59] = rot_deg(
+        (get("eyeLookInRight") - get("eyeLookOutRight")) * 25.0,
+        (get("eyeLookDownRight") - get("eyeLookUpRight")) * 22.0,
+        0.0,
+    );
+
+    // 60..76: Upper & Lower Eyelids (8 per eye: inner/mid/outer/corner)
+    for (base, blink, wide, squint) in [
+        (60usize, get("eyeBlinkLeft"), get("eyeWideLeft"), squint_l),
+        (68usize, get("eyeBlinkRight"), get("eyeWideRight"), squint_r),
+    ] {
+        let up_pitch = blink * 38.0 + squint * 10.0 - wide * 18.0;
+        let lo_pitch = -(blink * 10.0 + squint * 16.0 - wide * 6.0);
+        for (i, w) in [0.75_f32, 1.0, 0.75, 0.45].into_iter().enumerate() {
+            frame.local_rotations[base + i] = rot_deg(0.0, up_pitch * w, 0.0);
+            frame.local_rotations[base + 4 + i] = rot_deg(0.0, lo_pitch * w, 0.0);
+        }
+    }
+
+    // 76..90: Eyebrows (5 main + 2 ridge per side)
+    for (base, sign, out_up, dn) in [
+        (76usize, 1.0_f32, brow_out_l, brow_dn_l),
+        (83usize, -1.0_f32, brow_out_r, brow_dn_r),
+    ] {
+        for (i, &(w_in, w_out)) in [
+            (1.0_f32, 0.0),
+            (0.75, 0.25),
+            (0.45, 0.65),
+            (0.15, 0.90),
+            (0.0, 1.0),
+            (0.8, 0.1),
+            (0.1, 0.8),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let pitch = -(brow_in * w_in + out_up * w_out) * 18.0 + dn * 15.0;
+            let roll = sign * (brow_in * w_in - out_up * w_out) * 8.0;
+            frame.local_rotations[base + i] = rot_deg(0.0, pitch, roll);
+        }
+    }
+
+    // 90..102: Nose & Nasolabial
+    let sneer_avg = 0.5 * (sneer_l + sneer_r);
+    frame.local_rotations[90] = rot_deg(0.0, -sneer_avg * 4.0, 0.0);
+    frame.local_rotations[91] = rot_deg(0.0, -sneer_avg * 6.0, 0.0);
+    frame.local_rotations[92] = rot_deg(0.0, -sneer_avg * 8.0, 0.0);
+    frame.local_rotations[93] = rot_deg(0.0, -funnel * 6.0, 0.0);
+    frame.local_rotations[94] = rot_deg(sneer_l * 4.0, -sneer_l * 8.0, 0.0);
+    frame.local_rotations[95] = rot_deg(-sneer_r * 4.0, -sneer_r * 8.0, 0.0);
+    frame.local_rotations[96] = rot_deg(sneer_l * 10.0, -sneer_l * 14.0, 0.0);
+    frame.local_rotations[97] = rot_deg(-sneer_r * 10.0, -sneer_r * 14.0, 0.0);
+    frame.local_rotations[98] = rot_deg(sneer_l * 8.0, -sneer_l * 10.0, 0.0);
+    frame.local_rotations[99] = rot_deg(-sneer_r * 8.0, -sneer_r * 10.0, 0.0);
+    frame.local_rotations[100] = rot_deg(smile_l * 8.0, -(smile_l + sneer_l) * 10.0, 0.0);
+    frame.local_rotations[101] = rot_deg(-smile_r * 8.0, -(smile_r + sneer_r) * 10.0, 0.0);
+
+    // 102..114: Cheeks (6 per side: upper, mid, lower, puff, cheekbone, hollow)
+    for (base, sign, ch, sm) in [(102usize, 1.0_f32, cheek_l, smile_l), (108usize, -1.0_f32, cheek_r, smile_r)] {
+        frame.local_rotations[base] = rot_deg(0.0, -ch * 16.0, 0.0);
+        frame.local_rotations[base + 1] = rot_deg(sign * sm * 6.0, -(ch * 12.0 + sm * 8.0), 0.0);
+        frame.local_rotations[base + 2] = rot_deg(sign * sm * 8.0, -sm * 10.0, 0.0);
+        frame.local_rotations[base + 3] = rot_deg(sign * pucker * 8.0, 0.0, 0.0);
+        frame.local_rotations[base + 4] = rot_deg(0.0, -ch * 12.0, 0.0);
+        frame.local_rotations[base + 5] = rot_deg(sign * sm * 5.0, pucker * 6.0, 0.0);
+    }
+
+    // 114..124: Upper Lip & Philtrum
+    frame.local_rotations[114] = rot_deg(0.0, -funnel * 18.0 - sneer_avg * 10.0, 0.0);
+    frame.local_rotations[115] = rot_deg(smile_l * 4.0, -funnel * 15.0 - smile_l * 6.0, 0.0);
+    frame.local_rotations[116] = rot_deg(smile_l * 7.0, -funnel * 12.0 - smile_l * 9.0, 0.0);
+    frame.local_rotations[117] = rot_deg(smile_l * 10.0, -funnel * 10.0 - smile_l * 12.0, 0.0);
+    frame.local_rotations[118] = rot_deg(-smile_r * 4.0, -funnel * 15.0 - smile_r * 6.0, 0.0);
+    frame.local_rotations[119] = rot_deg(-smile_r * 7.0, -funnel * 12.0 - smile_r * 9.0, 0.0);
+    frame.local_rotations[120] = rot_deg(-smile_r * 10.0, -funnel * 10.0 - smile_r * 12.0, 0.0);
+    frame.local_rotations[121] = rot_deg(0.0, -sneer_l * 10.0 - pucker * 8.0, 0.0);
+    frame.local_rotations[122] = rot_deg(0.0, -sneer_r * 10.0 - pucker * 8.0, 0.0);
+    frame.local_rotations[123] = rot_deg(0.0, -funnel * 14.0 - pucker * 6.0, 0.0);
+
+    // 124..135: Lower Lip (parented to Jaw 52) & Mouth Corners / Dimples
+    frame.local_rotations[124] = rot_deg(0.0, funnel * 18.0 + pucker * 12.0, 0.0);
+    frame.local_rotations[125] = rot_deg(smile_l * 4.0, funnel * 15.0 + pucker * 10.0, 0.0);
+    frame.local_rotations[126] = rot_deg(smile_l * 6.0, funnel * 12.0 + pucker * 9.0, 0.0);
+    frame.local_rotations[127] = rot_deg(smile_l * 8.0, funnel * 10.0 + pucker * 8.0, 0.0);
+    frame.local_rotations[128] = rot_deg(-smile_r * 4.0, funnel * 15.0 + pucker * 10.0, 0.0);
+    frame.local_rotations[129] = rot_deg(-smile_r * 6.0, funnel * 12.0 + pucker * 9.0, 0.0);
+    frame.local_rotations[130] = rot_deg(-smile_r * 8.0, funnel * 10.0 + pucker * 8.0, 0.0);
+    frame.local_rotations[131] = rot_deg(smile_l * 15.0 - pucker * 20.0, frown_l * 18.0 - smile_l * 20.0, 0.0);
+    frame.local_rotations[132] = rot_deg(-smile_r * 15.0 + pucker * 20.0, frown_r * 18.0 - smile_r * 20.0, 0.0);
+    frame.local_rotations[133] = rot_deg(smile_l * 10.0, -smile_l * 10.0, 0.0);
+    frame.local_rotations[134] = rot_deg(-smile_r * 10.0, -smile_r * 10.0, 0.0);
+
+    // 135..152: Squint, Forehead, Masseter, Temples & Jawline
+    frame.local_rotations[135] = rot_deg(0.0, -squint_l * 12.0, 0.0);
+    frame.local_rotations[136] = rot_deg(0.0, -(squint_l + cheek_l) * 8.0, 0.0);
+    frame.local_rotations[137] = rot_deg(0.0, -squint_r * 12.0, 0.0);
+    frame.local_rotations[138] = rot_deg(0.0, -(squint_r + cheek_r) * 8.0, 0.0);
+    frame.local_rotations[139] = rot_deg(0.0, -brow_in * 10.0, 0.0);
+    frame.local_rotations[140] = rot_deg(0.0, -brow_in * 10.0 + brow_dn_l * 8.0, 0.0);
+    frame.local_rotations[141] = rot_deg(0.0, -(brow_in + brow_out_l) * 5.0 + brow_dn_l * 7.0, 0.0);
+    frame.local_rotations[142] = rot_deg(0.0, -brow_out_l * 10.0 + brow_dn_l * 6.0, 0.0);
+    frame.local_rotations[143] = rot_deg(0.0, -brow_in * 10.0 + brow_dn_r * 8.0, 0.0);
+    frame.local_rotations[144] = rot_deg(0.0, -(brow_in + brow_out_r) * 5.0 + brow_dn_r * 7.0, 0.0);
+    frame.local_rotations[145] = rot_deg(0.0, -brow_out_r * 10.0 + brow_dn_r * 6.0, 0.0);
+    frame.local_rotations[146] = rot_deg(0.0, jaw_open * 8.0, 0.0);
+    frame.local_rotations[147] = rot_deg(0.0, jaw_open * 8.0, 0.0);
+    frame.local_rotations[148] = rot_deg(0.0, -brow_out_l * 4.0, 0.0);
+    frame.local_rotations[149] = rot_deg(0.0, -brow_out_r * 4.0, 0.0);
+    frame.local_rotations[150] = rot_deg(jaw_lat * 3.0, jaw_open * 5.0, 0.0);
+    frame.local_rotations[151] = rot_deg(jaw_lat * 3.0, jaw_open * 5.0, 0.0);
+
+    frame.update_fk(rig);
+}
+
+#[inline]
+fn dmat3_from_mat3(m: Mat3) -> DMat3 {
+    DMat3::from_cols(
+        m.x_axis.as_dvec3(),
+        m.y_axis.as_dvec3(),
+        m.z_axis.as_dvec3(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn neutral_coco_face() -> [Point; 17] {
+        let mut k = [Point::new(320.0, 200.0, 0.0, 0.95); 17];
+        k[0] = Point::new(320.0, 108.0, 0.0, 0.95); // Nose
+        k[1] = Point::new(340.0, 95.0, 0.0, 0.95);  // LeftEye (+x on screen)
+        k[2] = Point::new(300.0, 95.0, 0.0, 0.95);  // RightEye
+        k[3] = Point::new(365.0, 100.0, 0.0, 0.95); // LeftEar
+        k[4] = Point::new(275.0, 100.0, 0.0, 0.95); // RightEar
+        k[5] = Point::new(400.0, 180.0, 0.0, 0.95); // L shoulder
+        k[6] = Point::new(240.0, 180.0, 0.0, 0.95); // R shoulder
+        k
+    }
+
+    #[test]
+    fn test_solve_head_from_2d_yaw_pitch_roll() {
+        let mut k = neutral_coco_face();
+        // Turn head left (+x nose offset -> positive yaw around +Y)
+        k[0].x = 345.0;
+        let (_neck, head_yaw) = solve_head_from_2d(&k, None, DMat3::IDENTITY);
+        let (yaw, _, _) = head_yaw.to_euler(EulerRot::YXZ);
+        assert!(yaw > 0.3, "expected positive yaw, got {yaw}");
+
+        // Look down (+y nose offset -> positive pitch around +X)
+        let mut k_pitch = neutral_coco_face();
+        k_pitch[0].y = 135.0;
+        let (_, head_pitch) = solve_head_from_2d(&k_pitch, None, DMat3::IDENTITY);
+        let (_, pitch, _) = head_pitch.to_euler(EulerRot::YXZ);
+        assert!(pitch > 0.2, "expected positive pitch down, got {pitch}");
+
+        // Tilt head left (LeftEye higher -> smaller y -> positive roll around +Z)
+        let mut k_roll = neutral_coco_face();
+        k_roll[1].y = 80.0;
+        k_roll[2].y = 110.0;
+        let (_, head_roll) = solve_head_from_2d(&k_roll, None, DMat3::IDENTITY);
+        let (_, _, roll) = head_roll.to_euler(EulerRot::YXZ);
+        assert!(roll > 0.4, "expected positive roll, got {roll}");
+    }
+
+    #[test]
+    fn test_rom_clamping_blocks_180_spin() {
+        let extreme = DMat3::from_euler(EulerRot::YXZ, 2.8, 2.0, 1.5);
+        let (_neck, head) = clamp_head_and_split_neck(DMat3::IDENTITY, extreme);
+        let (yaw, pitch, roll) = head.to_euler(EulerRot::YXZ);
+        assert!(yaw.abs() <= MAX_YAW_RAD + 1e-4);
+        assert!(pitch >= MIN_PITCH_RAD - 1e-4 && pitch <= MAX_PITCH_RAD + 1e-4);
+        assert!(roll.abs() <= MAX_ROLL_RAD + 1e-4);
+    }
+
+    #[test]
+    fn test_apply_head_from_facemesh_updates_neck_and_head() {
+        let rig = MixamoRig::default();
+        let mut frame = PoseFrame::neutral(&rig, 0, 0.0, glam::Vec3::new(0.0, 0.94, 0.0));
+        let mut pts = vec![[0.5_f32, 0.5, 0.0]; 478];
+        // Yawed left ~30 deg in 256-normalized crop (Y-down, Z-into-screen)
+        pts[234] = [0.75, 0.5, 0.15];
+        pts[454] = [0.25, 0.5, -0.15];
+        pts[10] = [0.5, 0.2, 0.0];
+        pts[152] = [0.5, 0.8, 0.0];
+
+        apply_head_from_facemesh(&pts, &rig, &mut frame);
+        let head_fwd = frame.world_rotations[15] * glam::Vec3::Z;
+        assert!(head_fwd.x > 0.3, "expected head_fwd.x > 0.3, got {:?}", head_fwd);
+        assert!((frame.world_rotations[15].determinant() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_apply_face_bones_from_blendshapes_drives_jaw_and_eyelids() {
+        let rig = MixamoRig::default();
+        let mut frame = PoseFrame::neutral(&rig, 0, 0.0, glam::Vec3::new(0.0, 0.94, 0.0));
+        let shapes = vec![
+            ("jawOpen".to_string(), 0.8),
+            ("eyeBlinkLeft".to_string(), 1.0),
+            ("mouthSmileRight".to_string(), 0.7),
+        ];
+        apply_face_bones_from_blendshapes(&shapes, &rig, &mut frame);
+        // Jaw (52), LeftUpperLidMid (61), RightLipCorner (132) should all rotate
+        assert!(!frame.local_rotations[52].abs_diff_eq(Mat3::IDENTITY, 1e-2));
+        assert!(!frame.local_rotations[61].abs_diff_eq(Mat3::IDENTITY, 1e-2));
+        assert!(!frame.local_rotations[132].abs_diff_eq(Mat3::IDENTITY, 1e-2));
+        for j in 52..crate::skeleton::BONE_COUNT {
+            assert!((frame.world_rotations[j].determinant() - 1.0).abs() < 1e-4);
+            assert!(frame.world_positions[j].is_finite());
+        }
+    }
+}

@@ -7,7 +7,8 @@ use glam::{DMat3, DVec3, Mat3, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
 pub const BODY_BONE_COUNT: usize = 22;
-pub const BONE_COUNT: usize = 52;
+pub const FACE_BONE_COUNT: usize = 100;
+pub const BONE_COUNT: usize = 152;
 pub const FBX_TIME_UNIT: i64 = 46_186_158_000;
 
 /// Proper right-handed basis rotation converting Y-up `(x, y, z)` to Blender Z-up `(x, -z, y)`.
@@ -61,6 +62,119 @@ pub const SPINE_PROFILE: [(usize, usize, f64); 5] = [
     (6, 9, -0.149),
     (9, 12, -0.122),
     (12, 15, 0.175),
+];
+
+/// Standard 100-bone detailed facial rig `(name, parent_index, head_local_offset, tip_delta)` in meters at `scale = 1.0`.
+pub const FACE_BONE_DEFS: [(&str, i32, [f64; 3], [f64; 3]); FACE_BONE_COUNT] = [
+    // 52..58: Jaw & Chin (6)
+    ("Jaw", 15, [0.0, 0.025, 0.020], [0.0, -0.055, 0.065]),
+    ("Chin", 52, [0.0, -0.028, 0.088], [0.0, -0.012, 0.015]),
+    ("LeftChin", 52, [0.018, -0.024, 0.082], [0.006, -0.010, 0.012]),
+    ("RightChin", 52, [-0.018, -0.024, 0.082], [-0.006, -0.010, 0.012]),
+    ("JawLeft", 52, [0.042, -0.005, 0.045], [0.008, -0.010, 0.012]),
+    ("JawRight", 52, [-0.042, -0.005, 0.045], [-0.008, -0.010, 0.012]),
+    // 58..60: Eyes (2)
+    ("LeftEye", 15, [0.032, 0.075, 0.080], [0.0, 0.0, 0.025]),
+    ("RightEye", 15, [-0.032, 0.075, 0.080], [0.0, 0.0, 0.025]),
+    // 60..76: Upper & Lower Eyelids (16)
+    ("LeftUpperLidInner", 15, [0.020, 0.083, 0.086], [0.0, -0.006, 0.012]),
+    ("LeftUpperLidMid", 15, [0.032, 0.085, 0.088], [0.0, -0.006, 0.012]),
+    ("LeftUpperLidOuter", 15, [0.044, 0.083, 0.084], [0.0, -0.006, 0.012]),
+    ("LeftUpperLidCorner", 15, [0.049, 0.079, 0.079], [0.0, -0.004, 0.010]),
+    ("LeftLowerLidInner", 15, [0.020, 0.068, 0.085], [0.0, 0.005, 0.012]),
+    ("LeftLowerLidMid", 15, [0.032, 0.067, 0.087], [0.0, 0.005, 0.012]),
+    ("LeftLowerLidOuter", 15, [0.044, 0.069, 0.083], [0.0, 0.005, 0.012]),
+    ("LeftLowerLidCorner", 15, [0.049, 0.073, 0.079], [0.0, 0.004, 0.010]),
+    ("RightUpperLidInner", 15, [-0.020, 0.083, 0.086], [0.0, -0.006, 0.012]),
+    ("RightUpperLidMid", 15, [-0.032, 0.085, 0.088], [0.0, -0.006, 0.012]),
+    ("RightUpperLidOuter", 15, [-0.044, 0.083, 0.084], [0.0, -0.006, 0.012]),
+    ("RightUpperLidCorner", 15, [-0.049, 0.079, 0.079], [0.0, -0.004, 0.010]),
+    ("RightLowerLidInner", 15, [-0.020, 0.068, 0.085], [0.0, 0.005, 0.012]),
+    ("RightLowerLidMid", 15, [-0.032, 0.067, 0.087], [0.0, 0.005, 0.012]),
+    ("RightLowerLidOuter", 15, [-0.044, 0.069, 0.083], [0.0, 0.005, 0.012]),
+    ("RightLowerLidCorner", 15, [-0.049, 0.073, 0.079], [0.0, 0.004, 0.010]),
+    // 76..90: Eyebrows & Brow Ridge (14)
+    ("LeftBrowInner", 15, [0.014, 0.098, 0.092], [0.008, 0.0, 0.008]),
+    ("LeftBrowMidInner", 15, [0.023, 0.101, 0.091], [0.008, 0.0, 0.008]),
+    ("LeftBrowMid", 15, [0.032, 0.102, 0.089], [0.008, 0.0, 0.008]),
+    ("LeftBrowMidOuter", 15, [0.041, 0.100, 0.085], [0.008, 0.0, 0.008]),
+    ("LeftBrowOuter", 15, [0.050, 0.096, 0.080], [0.008, 0.0, 0.008]),
+    ("LeftBrowRidgeInner", 15, [0.018, 0.092, 0.090], [0.006, 0.0, 0.008]),
+    ("LeftBrowRidgeOuter", 15, [0.044, 0.091, 0.083], [0.006, 0.0, 0.008]),
+    ("RightBrowInner", 15, [-0.014, 0.098, 0.092], [-0.008, 0.0, 0.008]),
+    ("RightBrowMidInner", 15, [-0.023, 0.101, 0.091], [-0.008, 0.0, 0.008]),
+    ("RightBrowMid", 15, [-0.032, 0.102, 0.089], [-0.008, 0.0, 0.008]),
+    ("RightBrowMidOuter", 15, [-0.041, 0.100, 0.085], [-0.008, 0.0, 0.008]),
+    ("RightBrowOuter", 15, [-0.050, 0.096, 0.080], [-0.008, 0.0, 0.008]),
+    ("RightBrowRidgeInner", 15, [-0.018, 0.092, 0.090], [-0.006, 0.0, 0.008]),
+    ("RightBrowRidgeOuter", 15, [-0.044, 0.091, 0.083], [-0.006, 0.0, 0.008]),
+    // 90..101: Nose & Nasolabial (11)
+    ("NoseUpperBridge", 15, [0.0, 0.084, 0.096], [0.0, -0.010, 0.010]),
+    ("NoseBridge", 15, [0.0, 0.068, 0.103], [0.0, -0.012, 0.012]),
+    ("NoseTip", 15, [0.0, 0.048, 0.115], [0.0, 0.0, 0.012]),
+    ("NoseBase", 15, [0.0, 0.038, 0.102], [0.0, 0.0, 0.012]),
+    ("LeftNoseSide", 15, [0.011, 0.060, 0.100], [0.005, 0.0, 0.008]),
+    ("RightNoseSide", 15, [-0.011, 0.060, 0.100], [-0.005, 0.0, 0.008]),
+    ("LeftNostril", 15, [0.014, 0.042, 0.104], [0.006, 0.004, 0.008]),
+    ("RightNostril", 15, [-0.014, 0.042, 0.104], [-0.006, 0.004, 0.008]),
+    ("LeftNostrilWing", 15, [0.019, 0.044, 0.099], [0.006, 0.003, 0.008]),
+    ("RightNostrilWing", 15, [-0.019, 0.044, 0.099], [-0.006, 0.003, 0.008]),
+    ("LeftNasolabial", 15, [0.026, 0.034, 0.094], [0.008, 0.005, 0.010]),
+    // 101..113: Cheeks & Nasolabial Right (12)
+    ("RightNasolabial", 15, [-0.026, 0.034, 0.094], [-0.008, 0.005, 0.010]),
+    ("LeftCheekUpper", 15, [0.040, 0.056, 0.086], [0.0, 0.008, 0.014]),
+    ("LeftCheekMid", 15, [0.046, 0.042, 0.082], [0.0, 0.008, 0.014]),
+    ("LeftCheekLower", 15, [0.042, 0.024, 0.078], [0.0, 0.008, 0.014]),
+    ("LeftCheekPuff", 15, [0.048, 0.028, 0.084], [0.010, 0.0, 0.012]),
+    ("LeftCheekBone", 15, [0.052, 0.058, 0.076], [0.006, 0.006, 0.010]),
+    ("LeftCheekHollow", 15, [0.048, 0.018, 0.070], [0.006, 0.0, 0.010]),
+    ("RightCheekUpper", 15, [-0.040, 0.056, 0.086], [0.0, 0.008, 0.014]),
+    ("RightCheekMid", 15, [-0.046, 0.042, 0.082], [0.0, 0.008, 0.014]),
+    ("RightCheekLower", 15, [-0.042, 0.024, 0.078], [0.0, 0.008, 0.014]),
+    ("RightCheekPuff", 15, [-0.048, 0.028, 0.084], [-0.010, 0.0, 0.012]),
+    ("RightCheekBone", 15, [-0.052, 0.058, 0.076], [-0.006, 0.006, 0.010]),
+    // 113..124: Upper Lip, Philtrum & RightCheekHollow (11)
+    ("RightCheekHollow", 15, [-0.048, 0.018, 0.070], [-0.006, 0.0, 0.010]),
+    ("UpperLipCenter", 15, [0.0, 0.024, 0.104], [0.0, 0.0, 0.014]),
+    ("UpperLipLeftInner", 15, [0.008, 0.023, 0.103], [0.0, 0.0, 0.014]),
+    ("UpperLipLeftMid", 15, [0.015, 0.022, 0.101], [0.0, 0.0, 0.014]),
+    ("UpperLipLeftOuter", 15, [0.022, 0.020, 0.097], [0.0, 0.0, 0.014]),
+    ("UpperLipRightInner", 15, [-0.008, 0.023, 0.103], [0.0, 0.0, 0.014]),
+    ("UpperLipRightMid", 15, [-0.015, 0.022, 0.101], [0.0, 0.0, 0.014]),
+    ("UpperLipRightOuter", 15, [-0.022, 0.020, 0.097], [0.0, 0.0, 0.014]),
+    ("LeftPhiltrum", 15, [0.008, 0.032, 0.102], [0.0, 0.005, 0.010]),
+    ("RightPhiltrum", 15, [-0.008, 0.032, 0.102], [0.0, 0.005, 0.010]),
+    ("UpperLipCupid", 15, [0.0, 0.028, 0.104], [0.0, 0.004, 0.010]),
+    // 124..135: Lower Lip (on Jaw 52) & Mouth Corners (on Head 15) (11)
+    ("LowerLipCenter", 52, [0.0, 0.012, 0.100], [0.0, 0.0, 0.014]),
+    ("LowerLipLeftInner", 52, [0.008, 0.013, 0.099], [0.0, 0.0, 0.014]),
+    ("LowerLipLeftMid", 52, [0.015, 0.014, 0.097], [0.0, 0.0, 0.014]),
+    ("LowerLipLeftOuter", 52, [0.022, 0.015, 0.094], [0.0, 0.0, 0.014]),
+    ("LowerLipRightInner", 52, [-0.008, 0.013, 0.099], [0.0, 0.0, 0.014]),
+    ("LowerLipRightMid", 52, [-0.015, 0.014, 0.097], [0.0, 0.0, 0.014]),
+    ("LowerLipRightOuter", 52, [-0.022, 0.015, 0.094], [0.0, 0.0, 0.014]),
+    ("LeftLipCorner", 15, [0.027, 0.018, 0.094], [0.010, 0.0, 0.010]),
+    ("RightLipCorner", 15, [-0.027, 0.018, 0.094], [-0.010, 0.0, 0.010]),
+    ("LeftDimple", 15, [0.034, 0.020, 0.088], [0.008, 0.0, 0.008]),
+    ("RightDimple", 15, [-0.034, 0.020, 0.088], [-0.008, 0.0, 0.008]),
+    // 135..152: Squint, Forehead, Masseter, Temples & Jawline (17)
+    ("LeftEyeSquintInner", 15, [0.020, 0.064, 0.088], [0.0, 0.006, 0.010]),
+    ("LeftEyeSquintOuter", 15, [0.048, 0.072, 0.080], [0.0, 0.006, 0.010]),
+    ("RightEyeSquintInner", 15, [-0.020, 0.064, 0.088], [0.0, 0.006, 0.010]),
+    ("RightEyeSquintOuter", 15, [-0.048, 0.072, 0.080], [0.0, 0.006, 0.010]),
+    ("ForeheadCenter", 15, [0.0, 0.118, 0.088], [0.0, 0.010, 0.010]),
+    ("LeftForeheadInner", 15, [0.018, 0.116, 0.086], [0.0, 0.010, 0.010]),
+    ("LeftForeheadMid", 15, [0.029, 0.114, 0.082], [0.0, 0.010, 0.010]),
+    ("LeftForeheadOuter", 15, [0.040, 0.112, 0.078], [0.0, 0.010, 0.010]),
+    ("RightForeheadInner", 15, [-0.018, 0.116, 0.086], [0.0, 0.010, 0.010]),
+    ("RightForeheadMid", 15, [-0.029, 0.114, 0.082], [0.0, 0.010, 0.010]),
+    ("RightForeheadOuter", 15, [-0.040, 0.112, 0.078], [0.0, 0.010, 0.010]),
+    ("LeftMasseter", 15, [0.056, 0.032, 0.055], [0.008, 0.0, 0.010]),
+    ("RightMasseter", 15, [-0.056, 0.032, 0.055], [-0.008, 0.0, 0.010]),
+    ("LeftTemple", 15, [0.058, 0.088, 0.062], [0.006, 0.006, 0.008]),
+    ("RightTemple", 15, [-0.058, 0.088, 0.062], [-0.006, 0.006, 0.008]),
+    ("LeftJawline", 52, [0.048, -0.012, 0.058], [0.006, -0.006, 0.008]),
+    ("RightJawline", 52, [-0.048, -0.012, 0.058], [-0.006, -0.006, 0.008]),
 ];
 
 pub const TRUNK_POSE_JOINTS: [usize; 8] = [0, 3, 6, 9, 12, 13, 14, 15];
@@ -293,9 +407,17 @@ impl MixamoRig {
         ends_d[10] = DVec3::new(0.0, 0.0, 0.075 * scale);
         ends_d[11] = DVec3::new(0.0, 0.0, 0.075 * scale);
 
+        for (name, parent, off, tip) in FACE_BONE_DEFS {
+            let index = names_vec.len();
+            names_vec.push(name.to_string());
+            parents_vec.push(parent);
+            positions.push(target[15] + DVec3::from_array(off) * scale);
+            ends_d[index] = DVec3::from_array(tip) * scale;
+        }
+
         Self {
-            names: names_vec.try_into().expect("52 bone names"),
-            parents: parents_vec.try_into().expect("52 parent indices"),
+            names: names_vec.try_into().expect("152 bone names"),
+            parents: parents_vec.try_into().expect("152 parent indices"),
             rest: std::array::from_fn(|i| positions[i].as_vec3()),
             ends: std::array::from_fn(|i| ends_d[i].as_vec3()),
             alignment: std::array::from_fn(|i| alignment[i].as_mat3()),
@@ -554,6 +676,8 @@ mod tests {
         assert_eq!(rig.names[21], "RightHand");
         assert_eq!(rig.names[22], "LeftHandThumb1");
         assert_eq!(rig.names[51], "RightHandPinky3");
+        assert_eq!(rig.names[52], "Jaw");
+        assert_eq!(rig.names[151], "RightJawline");
         for j in 1..BONE_COUNT {
             assert!(rig.parents[j] >= 0 && (rig.parents[j] as usize) < j);
         }

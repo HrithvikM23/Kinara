@@ -702,7 +702,8 @@ mod tests {
         assert!(bytes.ends_with(&FBX_FOOTER_UUID_2));
         assert!(bytes.windows(15).any(|w| w == b"KinaraAnimation"));
         assert!(bytes.windows(16).any(|w| w == b"LeftToeBase_end\0"));
-        assert!(bytes.windows(9).any(|w| w == b"Head_end\0"));
+        assert!(bytes.windows(4).any(|w| w == b"Jaw\0"));
+        assert!(bytes.windows(9).any(|w| w == b"Chin_end\0"));
         let _ = std::fs::remove_file(&path);
     }
 }

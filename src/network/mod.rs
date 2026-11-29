@@ -200,10 +200,6 @@ impl BlenderStreamServer {
         }
     }
 
-    pub fn broadcast_frame(&mut self, frame: &PoseFrame) {
-        self.broadcast_actors(&[(1, "Kinara Actor".to_string(), frame.clone())]);
-    }
-
     pub fn broadcast_actors(&mut self, actors: &[(u64, String, PoseFrame)]) {
         let capped = &actors[..actors.len().min(MAX_ACTORS)];
         for (track_id, _, frame) in capped {
@@ -569,7 +565,7 @@ mod tests {
 
         let (tag_s, payload_s) = read_packet(&mut client);
         assert_eq!(tag_s, b'S');
-        assert_eq!(payload_s.len(), 10 + 2 * (8 + 52 * 48));
+        assert_eq!(payload_s.len(), 10 + 2 * (8 + BONE_COUNT * 48));
 
         // Request bake for actor 2
         let mut req = Vec::with_capacity(65);

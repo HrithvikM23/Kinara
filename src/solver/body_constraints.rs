@@ -8,6 +8,7 @@ use crate::skeleton::{
     align_dmat3, fit_frame, perpendicular_dvec3, unit_dvec3, MixamoRig, Point, PoseFrame,
     BODY_BONE_COUNT, BONE_COUNT, HINGES,
 };
+use crate::solver::head_solver::{clamp_head_and_split_neck, solve_head_from_2d};
 
 #[derive(Debug, Clone)]
 struct HingeHistory {
@@ -79,9 +80,27 @@ impl HingeSolver {
             let high = (a + b) * 0.03;
             let t = ((observed_height - low) / (high - low).max(1e-9)).clamp(0.0, 1.0);
             let mut weight = t * t * (3.0 - 2.0 * t);
+
+            // Anatomical pole-vector prior: knees bend forward (+Z in pelvis), elbows backward/outward (-Z ±X in thorax)
+            let pole_prior = if upper < 3 {
+                unit_dvec3(rotations[0] * DVec3::Z, DVec3::Z)
+            } else {
+                let lat_x = if upper == 16 { 0.35 } else { -0.35 };
+                unit_dvec3(
+                    rotations[9] * DVec3::new(lat_x, 0.0, -1.0).normalize(),
+                    DVec3::NEG_Z,
+                )
+            };
+            if (-candidate.cross(direction)).dot(pole_prior) < 0.0 {
+                weight = 0.0;
+            }
             if candidate.dot(hint) < 0.0 && observed_height < high {
                 weight = 0.0;
             }
+            if (-hint.cross(direction)).dot(pole_prior) < 0.0 {
+                hint = unit_dvec3(pole_prior.cross(direction), hint);
+            }
+
             let mut normal = perpendicular_dvec3((1.0 - weight) * hint + weight * candidate, u_obs, hint);
 
             if let Some(ref prev) = prev_opt {
@@ -96,21 +115,34 @@ impl HingeSolver {
                 }
             }
 
-            // Anatomical knee flexion limit (<= 160 deg extension guard matching anatomical_ik.py)
-            let max_reach = (a + b - 1e-7).min(if upper < 3 {
-                let max_cos = 160.0_f64.to_radians().cos();
-                (a * a + b * b - 2.0 * a * b * max_cos).sqrt()
+            // Clamp flexion angle: knees [2°, 150°], elbows [5°, 155°]
+            let (min_flex, max_flex) = if upper < 3 {
+                (2.0_f64.to_radians(), 150.0_f64.to_radians())
             } else {
-                a + b - 1e-7
-            });
-            let distance = delta.length().clamp((a - b).abs() + 1e-7, max_reach);
-            let normal = perpendicular_dvec3(normal, direction, hint);
+                (5.0_f64.to_radians(), 155.0_f64.to_radians())
+            };
+            let min_reach = (a * a + b * b + 2.0 * a * b * max_flex.cos())
+                .max(0.0)
+                .sqrt()
+                .max((a - b).abs() + 1e-7);
+            let max_reach = (a * a + b * b + 2.0 * a * b * min_flex.cos())
+                .max(0.0)
+                .sqrt()
+                .min(a + b - 1e-7);
+            let distance = delta.length().clamp(min_reach, max_reach);
+
+            let mut normal = perpendicular_dvec3(normal, direction, hint);
+            if (-normal.cross(direction)).dot(pole_prior) < 0.0 {
+                normal = unit_dvec3(pole_prior.cross(direction), normal);
+            }
+
             let cosine = ((a * a + distance * distance - b * b) / (2.0 * a * distance)).clamp(-1.0, 1.0);
             let u = direction * cosine
                 - normal.cross(direction) * (1.0 - cosine * cosine).max(0.0).sqrt();
             let angle = ((distance * distance - a * a - b * b) / (2.0 * a * b))
                 .clamp(-1.0, 1.0)
-                .acos();
+                .acos()
+                .clamp(min_flex, max_flex);
             let v = u * angle.cos() + normal.cross(u) * angle.sin();
 
             self.state.insert(
@@ -122,12 +154,29 @@ impl HingeSolver {
                 },
             );
 
-            for &(j, dir_j, ref_j) in &[(upper, u, u0), (middle, v, l0)] {
-                let normal_j = unit_dvec3(normal - dir_j * normal.dot(dir_j), normal);
-                let rest_n = unit_dvec3(normal0 - ref_j * normal0.dot(ref_j), normal0);
-                let now = DMat3::from_cols(dir_j, normal_j, dir_j.cross(normal_j));
-                let before = DMat3::from_cols(ref_j, rest_n, ref_j.cross(rest_n));
-                rotations[j] = now * before.transpose();
+            // Swing-twist preservation: apply minimal shortest-arc rotation instead of overwriting parent twist
+            let old_upper_dir = rotations[upper] * u0;
+            rotations[upper] = align_dmat3(old_upper_dir, u) * rotations[upper];
+
+            let old_mid_rot = rotations[middle];
+            let old_mid_dir = old_mid_rot * l0;
+            rotations[middle] = align_dmat3(old_mid_dir, v) * old_mid_rot;
+
+            // Propagate delta rotation to distal end-effector (foot/toe or hand/fingers)
+            let delta_mid = rotations[middle] * old_mid_rot.transpose();
+            rotations[end] = delta_mid * rotations[end];
+            if end == 7 {
+                rotations[10] = delta_mid * rotations[10];
+            } else if end == 8 {
+                rotations[11] = delta_mid * rotations[11];
+            } else if end == 20 {
+                for f in 22..37 {
+                    rotations[f] = delta_mid * rotations[f];
+                }
+            } else if end == 21 {
+                for f in 37..52 {
+                    rotations[f] = delta_mid * rotations[f];
+                }
             }
         }
 
@@ -246,7 +295,11 @@ impl PoseRetargeter {
             let nose = pts33[0];
             let face_fwd = unit_dvec3(nose - ear_mid, DVec3::Z);
             let face_left = unit_dvec3(pts33[7] - pts33[8], DVec3::X);
-            Some((face_left, unit_dvec3(face_fwd.cross(face_left), DVec3::Y), face_fwd))
+            Some(HeadTarget::Basis(
+                face_left,
+                unit_dvec3(face_fwd.cross(face_left), DVec3::Y),
+                face_fwd,
+            ))
         };
         let conf = world_33[11..29]
             .iter()
@@ -256,11 +309,12 @@ impl PoseRetargeter {
         self.solve_from_joints_22(&joints, head_look, root_pos, rig, conf, ctx)
     }
 
-    /// Lifts 2D COCO-17 keypoints (+ optional WholeBody 6 foot keypoints) into Y-up 3D meters and solves the rig.
+    /// Lifts 2D COCO-17 keypoints (+ optional WholeBody 6 foot / 68 face keypoints) into Y-up 3D meters and solves the rig.
     pub fn retarget_coco_2d(
         &mut self,
         kpts17: &[Point; 17],
         feet6: Option<&[Point; 6]>,
+        face68: Option<&[Point; 68]>,
         rig: &MixamoRig,
         ctx: SolveContext,
     ) -> PoseFrame {
@@ -321,7 +375,6 @@ impl PoseRetargeter {
         joints[9] = joints[0].lerp(sh_mid, 0.92);
         joints[12] = sh_mid + DVec3::new(0.0, 0.07, 0.0);
         let nose = lift(&kpts17[0]);
-        let ear_mid = (lift(&kpts17[3]) + lift(&kpts17[4])) * 0.5;
         joints[15] = DVec3::new(nose.x, nose.y + 0.02, joints[12].z + 0.03);
         joints[13] = sh_mid.lerp(sh_l, 0.35);
         joints[14] = sh_mid.lerp(sh_r, 0.35);
@@ -332,22 +385,15 @@ impl PoseRetargeter {
         joints[20] = solve_depth_child(joints[18], lift(&kpts17[9]), (rig.rest[20] - rig.rest[18]).length() as f64, 0.35);
         joints[21] = solve_depth_child(joints[19], lift(&kpts17[10]), (rig.rest[21] - rig.rest[19]).length() as f64, 0.35);
 
-        let head_look = {
-            let l_ear = lift(&kpts17[3]);
-            let r_ear = lift(&kpts17[4]);
-            let left = unit_dvec3(l_ear - r_ear, DVec3::X);
-            let fwd_raw = DVec3::new(nose.x - ear_mid.x, nose.y - ear_mid.y, 0.14);
-            let fwd = unit_dvec3(fwd_raw, DVec3::Z);
-            Some((left, unit_dvec3(fwd.cross(left), DVec3::Y), fwd))
-        };
+        let head_target = Some(HeadTarget::Keypoints2d { kpts17, face68 });
         let conf = kpts17.iter().map(|p| p.confidence).sum::<f32>() / 17.0;
-        self.solve_from_joints_22(&joints, head_look, root_pos, rig, conf, ctx)
+        self.solve_from_joints_22(&joints, head_target, root_pos, rig, conf, ctx)
     }
 
     fn solve_from_joints_22(
         &mut self,
         pts: &[DVec3; BODY_BONE_COUNT],
-        head_look: Option<(DVec3, DVec3, DVec3)>,
+        head_target: Option<HeadTarget<'_>>,
         root_pos: Vec3,
         rig: &MixamoRig,
         confidence: f32,
@@ -387,21 +433,26 @@ impl PoseRetargeter {
         world_rot[9] = r_thorax;
 
         // 3. Neck & Head
-        if let Some((hl, hu, hf)) = head_look {
-            let r_head = fit_frame(&[DVec3::X, DVec3::Y, DVec3::Z], &[hl, hu, hf]);
-            let mut q_head = DQuat::from_mat3(&r_head);
-            if q_thorax.dot(q_head) < 0.0 {
-                q_head = -q_head;
+        match head_target {
+            Some(HeadTarget::Basis(hl, hu, hf)) => {
+                let r_head_raw = fit_frame(&[DVec3::X, DVec3::Y, DVec3::Z], &[hl, hu, hf]);
+                let (r_neck, r_head) = clamp_head_and_split_neck(r_thorax, r_head_raw);
+                world_rot[12] = r_neck;
+                world_rot[15] = r_head;
             }
-            world_rot[12] = DMat3::from_quat(q_thorax.slerp(q_head, 0.45));
-            world_rot[15] = r_head;
-        } else {
-            let neck_r = align_dmat3(
-                (rig.rest[15] - rig.rest[12]).as_dvec3(),
-                pts[15] - pts[12],
-            ) * r_thorax;
-            world_rot[12] = neck_r;
-            world_rot[15] = neck_r;
+            Some(HeadTarget::Keypoints2d { kpts17, face68 }) => {
+                let (r_neck, r_head) = solve_head_from_2d(kpts17, face68, r_thorax);
+                world_rot[12] = r_neck;
+                world_rot[15] = r_head;
+            }
+            None => {
+                let neck_r = align_dmat3(
+                    (rig.rest[15] - rig.rest[12]).as_dvec3(),
+                    pts[15] - pts[12],
+                ) * r_thorax;
+                world_rot[12] = neck_r;
+                world_rot[15] = neck_r;
+            }
         }
 
         // 4. Collars + Limbs
@@ -460,6 +511,15 @@ impl PoseRetargeter {
     }
 }
 
+/// Internal head orientation target passed to `solve_from_joints_22`.
+enum HeadTarget<'a> {
+    Basis(DVec3, DVec3, DVec3),
+    Keypoints2d {
+        kpts17: &'a [Point; 17],
+        face68: Option<&'a [Point; 68]>,
+    },
+}
+
 /// Estimates missing z-depth along a rigid 3D bone given 2D projection and anatomical bias `z_sign`.
 fn solve_depth_child(parent_3d: DVec3, raw_child: DVec3, seg_len: f64, z_bias: f64) -> DVec3 {
     let dx = raw_child.x - parent_3d.x;
@@ -512,6 +572,7 @@ mod tests {
         let pose = retargeter.retarget_coco_2d(
             &coco,
             None,
+            None,
             &rig,
             SolveContext {
                 img_size: [640.0, 480.0],
@@ -526,5 +587,47 @@ mod tests {
         }
         // Left hand should extend to +X side of pelvis
         assert!(pose.world_positions[20].x > pose.world_positions[21].x);
+    }
+
+    #[test]
+    fn test_hinge_solver_prevents_backward_knee_and_preserves_foot_orientation() {
+        let rig = MixamoRig::default();
+        let mut solver = HingeSolver::default();
+        let mut frame = PoseFrame::neutral(&rig, 0, 0.0, Vec3::new(0.0, 0.94, 0.0));
+
+        // Simulate a 2D-lifted observation where the left knee (4) is erroneously pushed -Z (backward)
+        let mut obs: [Vec3; BODY_BONE_COUNT] = std::array::from_fn(|i| frame.world_positions[i]);
+        obs[4].z -= 0.25;
+        obs[4].y += 0.05;
+        obs[7].y += 0.12;
+
+        let pre_foot_local = frame.local_rotations[7];
+        solver.constrain_hinges(&rig, Some(&obs), &mut frame, false);
+
+        // Knee must bend forward (+Z in pelvis space), never backward (-Z)
+        let knee_pos = frame.world_positions[4];
+        let hip_pos = frame.world_positions[1];
+        let ankle_pos = frame.world_positions[7];
+        let mid_line = (hip_pos + ankle_pos) * 0.5;
+        assert!(
+            knee_pos.z >= mid_line.z - 1e-3,
+            "knee bent backward: knee={:?}, mid_line={:?}",
+            knee_pos,
+            mid_line
+        );
+
+        // Knee flexion angle must be >= 2 degrees (never hyperextended/straight singularity)
+        let thigh = (knee_pos - hip_pos).normalize();
+        let shin = (ankle_pos - knee_pos).normalize();
+        let flex_deg = thigh.dot(shin).clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(
+            (1.9..=150.1).contains(&flex_deg),
+            "knee flexion out of [2, 150] deg: {flex_deg}"
+        );
+
+        // Foot local rotation relative to shin should be preserved by delta_mid propagation
+        let dot_err = (frame.local_rotations[7].x_axis - pre_foot_local.x_axis).length()
+            + (frame.local_rotations[7].y_axis - pre_foot_local.y_axis).length();
+        assert!(dot_err < 1e-4, "ankle counter-rotated: err={dot_err}");
     }
 }
