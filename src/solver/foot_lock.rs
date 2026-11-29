@@ -1,228 +1,320 @@
-//! Foot contact detection and planted foot stabilization.
-//! Prevents foot sliding, skating, and ground penetration artifacts by clamping
-//! ground-contact joint velocities to zero during contact phases.
-//! Direct translation of `utils/motion_cleanup.py:_lock_planted_feet`.
+//! Causal live foot contact pinning and two-bone leg IK (`ref/mocap/pear/foot_lock.py`).
 
-use glam::Vec3;
-use serde::{Deserialize, Serialize};
+use glam::{DMat3, DQuat, DVec3, Mat3};
 
-/// 3D coordinates and contact states for the actor's feet.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct FootContacts {
-    pub left_ankle: Vec3,
-    pub right_ankle: Vec3,
-    pub left_toe: Vec3,
-    pub right_toe: Vec3,
-    pub left_planted: bool,
-    pub right_planted: bool,
-}
+use crate::skeleton::{align_dmat3, unit_dvec3, MixamoRig, PoseFrame};
 
-impl FootContacts {
-    pub fn new(left_ankle: Vec3, right_ankle: Vec3, left_toe: Vec3, right_toe: Vec3) -> Self {
-        Self {
-            left_ankle,
-            right_ankle,
-            left_toe,
-            right_toe,
-            left_planted: false,
-            right_planted: false,
-        }
-    }
-}
-
-/// Dynamic stabilizer that detects when feet touch the floor plane
-/// and clamps horizontal $(x, y)$ coordinates to eliminate skating.
 #[derive(Debug, Clone)]
-pub struct FootLockStabilizer {
-    pub velocity_threshold: f32,
-    pub max_lift: f32,
-    pub ground_z: Option<f32>,
-    prev_left_ankle: Option<Vec3>,
-    prev_right_ankle: Option<Vec3>,
-    locked_left_ankle: Option<Vec3>,
-    locked_right_ankle: Option<Vec3>,
-    locked_left_toe: Option<Vec3>,
-    locked_right_toe: Option<Vec3>,
+struct ContactState {
+    locked: bool,
+    candidate: f64,
+    age: f64,
+    offset: DVec3,
+    offset_v: DVec3,
+    anchor: DVec3,
+    has_anchor: bool,
+    input: Option<DVec3>,
+    speed: f64,
+    strength: f64,
+    strength_v: f64,
 }
 
-impl FootLockStabilizer {
-    /// Creates a new FootLockStabilizer.
-    ///
-    /// * `velocity_threshold` - Maximum velocity in units/sec below which a foot is considered planted (typically ~8.0).
-    /// * `max_lift` - Maximum altitude above ground $Z=0$ to engage locking (typically ~16.0).
-    pub fn new(velocity_threshold: f32, max_lift: f32) -> Self {
+impl Default for ContactState {
+    fn default() -> Self {
         Self {
-            velocity_threshold,
-            max_lift,
-            ground_z: Some(0.0),
-            prev_left_ankle: None,
-            prev_right_ankle: None,
-            locked_left_ankle: None,
-            locked_right_ankle: None,
-            locked_left_toe: None,
-            locked_right_toe: None,
+            locked: false,
+            candidate: 0.0,
+            age: 1.0,
+            offset: DVec3::ZERO,
+            offset_v: DVec3::ZERO,
+            anchor: DVec3::ZERO,
+            has_anchor: false,
+            input: None,
+            speed: 0.0,
+            strength: 0.0,
+            strength_v: 0.0,
+        }
+    }
+}
+
+impl ContactState {
+    fn update(&mut self, p: DVec3, dt: f64, enabled: bool) -> DVec3 {
+        let velocity = self.input.map(|prev| (p - prev) / dt).unwrap_or(DVec3::ZERO);
+        self.input = Some(p);
+        self.speed += (1.0 - (-dt / 0.045).exp()) * (velocity.length() - self.speed);
+
+        self.candidate = if enabled && p.y > -0.06 && p.y < 0.045 && self.speed < 0.18 {
+            self.candidate + dt
+        } else {
+            0.0
+        };
+
+        let mut locked = self.locked;
+        if !locked && self.candidate >= 0.075 {
+            locked = true;
+        }
+        if locked
+            && (!enabled
+                || p.y > 0.065
+                || self.speed > 0.30
+                || (self.has_anchor && (p - self.anchor).length() > 0.12))
+        {
+            locked = false;
+        }
+
+        let (base, base_v) = if self.locked {
+            (self.anchor, DVec3::ZERO)
+        } else {
+            (p, velocity)
+        };
+        let duration = 0.16;
+        self.age += dt;
+        let t = (self.age / duration).min(1.0);
+        let h0 = 2.0 * t * t * t - 3.0 * t * t + 1.0;
+        let h1 = t * t * t - 2.0 * t * t + t;
+        let value = base + h0 * self.offset + h1 * duration * self.offset_v;
+        let cur_vel = base_v
+            + (6.0 * t * t - 6.0 * t) / duration * self.offset
+            + (3.0 * t * t - 4.0 * t + 1.0) * self.offset_v;
+
+        if locked != self.locked {
+            self.locked = locked;
+            if locked {
+                self.anchor = DVec3::new(p.x, 0.0, p.z);
+                self.has_anchor = true;
+            }
+            let (new_base, new_base_v) = if locked {
+                (self.anchor, DVec3::ZERO)
+            } else {
+                (p, velocity)
+            };
+            self.offset = value - new_base;
+            self.offset_v = cur_vel - new_base_v;
+            self.age = 0.0;
+        }
+
+        let goal = if locked { 1.0 } else { 0.0 };
+        let omega = 24.0;
+        let decay = (-omega * dt).exp();
+        let x = self.strength - goal;
+        let v = self.strength_v;
+        self.strength = goal + (x + (v + omega * x) * dt) * decay;
+        self.strength_v = (v - omega * (v + omega * x) * dt) * decay;
+        value
+    }
+}
+
+/// Causal bipedal foot-contact locker and two-bone leg IK solver in meters.
+#[derive(Debug, Clone)]
+pub struct LiveFootLock {
+    last_time: Option<f64>,
+    feet: [ContactState; 2],
+    shift: f64,
+    shift_v: f64,
+    poles: [Option<DVec3>; 2],
+    corrections: [[DMat3; 2]; 2],
+}
+
+impl Default for LiveFootLock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveFootLock {
+    pub fn new() -> Self {
+        Self {
+            last_time: None,
+            feet: [ContactState::default(), ContactState::default()],
+            shift: 0.0,
+            shift_v: 0.0,
+            poles: [None, None],
+            corrections: [[DMat3::IDENTITY; 2]; 2],
         }
     }
 
-    /// Sets explicit ground height altitude.
-    pub fn with_ground_height(mut self, ground_z: f32) -> Self {
-        self.ground_z = Some(ground_z);
-        self
-    }
-
-    /// Resets historical state.
     pub fn reset(&mut self) {
-        self.prev_left_ankle = None;
-        self.prev_right_ankle = None;
-        self.locked_left_ankle = None;
-        self.locked_right_ankle = None;
-        self.locked_left_toe = None;
-        self.locked_right_toe = None;
+        *self = Self::new();
     }
 
-    /// Detects foot floor impact and locks $(x, y)$ horizontal coordinates of planted feet.
-    pub fn lock_planted_feet(&mut self, feet: &mut FootContacts, dt: f32) {
-        let dt = if dt <= 1e-6 { 1.0 / 30.0 } else { dt };
-        let ground_z = self.ground_z.unwrap_or(0.0);
-
-        // --- Left Foot Processing ---
-        let left_near_ground = (feet.left_ankle.z - ground_z).abs() <= self.max_lift
-            || (feet.left_toe.z - ground_z).abs() <= self.max_lift;
-
-        let left_speed = if let Some(prev) = self.prev_left_ankle {
-            (feet.left_ankle - prev).length() / dt
-        } else {
-            0.0
-        };
-
-        if left_near_ground && (left_speed <= self.velocity_threshold || self.locked_left_ankle.is_some()) {
-            if let (Some(locked_ankle), Some(locked_toe)) = (self.locked_left_ankle, self.locked_left_toe) {
-                // Keep horizontal (x, y) fixed to the anchor while preserving vertical z
-                feet.left_ankle.x = locked_ankle.x;
-                feet.left_ankle.y = locked_ankle.y;
-                feet.left_toe.x = locked_toe.x;
-                feet.left_toe.y = locked_toe.y;
-            } else {
-                self.locked_left_ankle = Some(feet.left_ankle);
-                self.locked_left_toe = Some(feet.left_toe);
-            }
-            feet.left_planted = true;
-        } else {
-            self.locked_left_ankle = None;
-            self.locked_left_toe = None;
-            feet.left_planted = false;
+    fn smooth_correction(&mut self, side: usize, bone: usize, target: DMat3, dt: f64) -> DMat3 {
+        let prev = self.corrections[side][bone];
+        let mut q = DQuat::from_mat3(&(target * prev.transpose())).normalize();
+        if q.w < 0.0 {
+            q = -q;
         }
-        self.prev_left_ankle = Some(feet.left_ankle);
+        let (axis, angle) = q.to_axis_angle();
+        let blend = 1.0 - (-dt / 0.05).exp();
+        let value = DMat3::from_axis_angle(axis, angle * blend) * prev;
+        self.corrections[side][bone] = value;
+        value
+    }
 
-        // --- Right Foot Processing ---
-        let right_near_ground = (feet.right_ankle.z - ground_z).abs() <= self.max_lift
-            || (feet.right_toe.z - ground_z).abs() <= self.max_lift;
-
-        let right_speed = if let Some(prev) = self.prev_right_ankle {
-            (feet.right_ankle - prev).length() / dt
-        } else {
-            0.0
-        };
-
-        if right_near_ground && (right_speed <= self.velocity_threshold || self.locked_right_ankle.is_some()) {
-            if let (Some(locked_ankle), Some(locked_toe)) = (self.locked_right_ankle, self.locked_right_toe) {
-                feet.right_ankle.x = locked_ankle.x;
-                feet.right_ankle.y = locked_ankle.y;
-                feet.right_toe.x = locked_toe.x;
-                feet.right_toe.y = locked_toe.y;
-            } else {
-                self.locked_right_ankle = Some(feet.right_ankle);
-                self.locked_right_toe = Some(feet.right_toe);
-            }
-            feet.right_planted = true;
-        } else {
-            self.locked_right_ankle = None;
-            self.locked_right_toe = None;
-            feet.right_planted = false;
+    pub fn apply(&mut self, frame: &mut PoseFrame, rig: &MixamoRig, enabled: bool) {
+        if !enabled {
+            self.reset();
+            return;
         }
-        self.prev_right_ankle = Some(feet.right_ankle);
-    }
+        let mut dt = self
+            .last_time
+            .map(|t| frame.timestamp - t)
+            .unwrap_or(1.0 / 30.0);
+        if self.last_time.is_some() && dt == 0.0 {
+            return;
+        }
+        if !(dt > 0.0 && dt <= 0.25) {
+            self.reset();
+            dt = 1.0 / 30.0;
+        }
+        self.last_time = Some(frame.timestamp);
 
-    /// Evaluates downward velocity and vertical altitude to stabilize feet positions.
-    /// Returns stabilized `(left_ankle, right_ankle, left_toe, right_toe)`.
-    pub fn update(
-        &mut self,
-        ankles: (Vec3, Vec3),
-        toes: (Vec3, Vec3),
-        dt: f32,
-    ) -> (Vec3, Vec3, Vec3, Vec3) {
-        let mut contacts = FootContacts::new(ankles.0, ankles.1, toes.0, toes.1);
-        self.lock_planted_feet(&mut contacts, dt);
-        (
-            contacts.left_ankle,
-            contacts.right_ankle,
-            contacts.left_toe,
-            contacts.right_toe,
-        )
+        let sole_offsets = rig.sole_offsets();
+        let leg_chains = [(1usize, 4usize, 7usize), (2usize, 5usize, 8usize)];
+
+        let sole_points: [DVec3; 2] = std::array::from_fn(|side| {
+            let ankle = leg_chains[side].2;
+            frame.world_positions[ankle].as_dvec3()
+                + to_dmat3(frame.world_rotations[ankle]) * sole_offsets[side].as_dvec3()
+        });
+        let targets: [DVec3; 2] =
+            std::array::from_fn(|side| self.feet[side].update(sole_points[side], dt, true));
+
+        let mut reach = [0.0_f64; 2];
+        let mut limit = 0.0_f64;
+        for (side, &(hip, knee, ankle)) in leg_chains.iter().enumerate() {
+            let a = frame.world_positions[hip].as_dvec3();
+            let b = frame.world_positions[knee].as_dvec3();
+            let c = frame.world_positions[ankle].as_dvec3();
+            let length = (b - a).length() + (c - b).length();
+            let maximum = (length - 1e-7).min((c - a).length());
+            reach[side] = maximum;
+            if self.feet[side].strength > 1e-4 {
+                let target_ankle =
+                    targets[side] - to_dmat3(frame.world_rotations[ankle]) * sole_offsets[side].as_dvec3();
+                let horiz = DVec3::new(target_ankle.x - a.x, 0.0, target_ankle.z - a.z).length();
+                if horiz < maximum {
+                    let drop = (target_ankle.y + (maximum * maximum - horiz * horiz).sqrt() - a.y)
+                        * self.feet[side].strength;
+                    limit = limit.min(drop);
+                }
+            }
+        }
+
+        let goal = limit.max(-0.04);
+        let omega = 12.0;
+        let decay = (-omega * dt).exp();
+        let x = self.shift - goal;
+        let v = self.shift_v;
+        self.shift = goal + (x + (v + omega * x) * dt) * decay;
+        self.shift_v = (v - omega * (v + omega * x) * dt) * decay;
+
+        frame.root_pos.y += self.shift as f32;
+        frame.update_fk(rig);
+
+        let mut world_rot = frame.world_rotations;
+        for (side, &(hip, knee, ankle)) in leg_chains.iter().enumerate() {
+            let inactive = !self.feet[side].locked
+                && self.feet[side].age >= 0.16
+                && self.feet[side].strength < 1e-4;
+            let a = frame.world_positions[hip].as_dvec3();
+            let b = frame.world_positions[knee].as_dvec3();
+            let c = frame.world_positions[ankle].as_dvec3();
+            let mut target =
+                targets[side] - to_dmat3(world_rot[ankle]) * sole_offsets[side].as_dvec3();
+            target.y += self.shift * (1.0 - self.feet[side].strength);
+
+            let l1 = (b - a).length();
+            let l2 = (c - b).length();
+            if l1.min(l2) < 1e-7
+                || reach[side] < (l1 - l2).abs() + 1e-7
+                || (target - a).length() < 1e-8
+            {
+                continue;
+            }
+            let axis = unit_dvec3(target - a, DVec3::NEG_Y);
+            let mut distance = (target - a)
+                .length()
+                .clamp((l1 - l2).abs() + 1e-7, reach[side]);
+            let cosine = ((l1 * l1 + l2 * l2 - reach[side] * reach[side]) / (2.0 * l1 * l2))
+                .clamp(-1.0, 1.0);
+            let flex = 180.0 - cosine.acos().to_degrees();
+            let mut observable = ((flex - 6.0) / 12.0).clamp(0.0, 1.0);
+            observable = observable * observable * (3.0 - 2.0 * observable);
+            distance = reach[side] + observable * (distance - reach[side]);
+
+            let mut knee_side = b - a - axis * (b - a).dot(axis);
+            if knee_side.length() < 0.001 {
+                let fallback = self.poles[side]
+                    .unwrap_or_else(|| to_dmat3(world_rot[hip]).z_axis);
+                knee_side = fallback - axis * fallback.dot(axis);
+            }
+            if knee_side.length() < 1e-8 {
+                let abs = axis.abs();
+                let basis = if abs.x <= abs.y && abs.x <= abs.z {
+                    DVec3::X
+                } else if abs.y <= abs.z {
+                    DVec3::Y
+                } else {
+                    DVec3::Z
+                };
+                knee_side = axis.cross(basis);
+            }
+            let pole = unit_dvec3(knee_side, DVec3::Z);
+            self.poles[side] = Some(pole);
+
+            let along = (l1 * l1 - l2 * l2 + distance * distance) / (2.0 * distance);
+            let h = (l1 * l1 - along * along).max(0.0).sqrt();
+            let new_b = a + axis * along + pole * h;
+            let new_c = a + axis * distance;
+
+            let desired = if inactive {
+                [DMat3::IDENTITY, DMat3::IDENTITY]
+            } else {
+                [
+                    align_dmat3(b - a, new_b - a),
+                    align_dmat3(c - b, new_c - new_b),
+                ]
+            };
+            let applied0 = self.smooth_correction(side, 0, desired[0], dt);
+            let applied1 = self.smooth_correction(side, 1, desired[1], dt);
+
+            world_rot[hip] = (applied0 * to_dmat3(world_rot[hip])).as_mat3();
+            world_rot[knee] = (applied1 * to_dmat3(world_rot[knee])).as_mat3();
+        }
+        frame.set_from_world_rotations(rig, &world_rot);
     }
+}
+
+#[inline]
+fn to_dmat3(m: Mat3) -> DMat3 {
+    DMat3::from_cols(
+        m.x_axis.as_dvec3(),
+        m.y_axis.as_dvec3(),
+        m.z_axis.as_dvec3(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::Vec3;
 
     #[test]
-    fn test_foot_lock_engages_near_ground() {
-        let mut stabilizer = FootLockStabilizer::new(10.0, 5.0).with_ground_height(0.0);
-
-        let dt = 1.0 / 30.0;
-        let mut feet1 = FootContacts::new(
-            Vec3::new(10.0, 20.0, 1.0),
-            Vec3::new(30.0, 20.0, 20.0), // high up
-            Vec3::new(10.0, 25.0, 0.5),
-            Vec3::new(30.0, 25.0, 19.5),
-        );
-
-        stabilizer.lock_planted_feet(&mut feet1, dt);
-        assert!(feet1.left_planted);
-        assert!(!feet1.right_planted);
-
-        // Next frame, slight horizontal drift on left foot while planted
-        let mut feet2 = FootContacts::new(
-            Vec3::new(10.5, 20.2, 1.0),
-            Vec3::new(30.0, 20.0, 20.0),
-            Vec3::new(10.5, 25.2, 0.5),
-            Vec3::new(30.0, 25.0, 19.5),
-        );
-
-        stabilizer.lock_planted_feet(&mut feet2, dt);
-        assert!(feet2.left_planted);
-        // Position should be clamped to original anchor (10.0, 20.0)
-        assert_eq!(feet2.left_ankle.x, 10.0);
-        assert_eq!(feet2.left_ankle.y, 20.0);
-        assert_eq!(feet2.left_toe.x, 10.0);
-        assert_eq!(feet2.left_toe.y, 25.0);
-    }
-
-    #[test]
-    fn test_foot_lock_releases_on_lift() {
-        let mut stabilizer = FootLockStabilizer::new(10.0, 5.0).with_ground_height(0.0);
-        let dt = 1.0 / 30.0;
-
-        let mut feet1 = FootContacts::new(
-            Vec3::new(10.0, 20.0, 1.0),
-            Vec3::new(30.0, 20.0, 1.0),
-            Vec3::new(10.0, 25.0, 0.5),
-            Vec3::new(30.0, 25.0, 0.5),
-        );
-        stabilizer.lock_planted_feet(&mut feet1, dt);
-        assert!(feet1.left_planted);
-
-        // Lift foot up above max_lift (5.0)
-        let mut feet2 = FootContacts::new(
-            Vec3::new(15.0, 25.0, 15.0),
-            Vec3::new(30.0, 20.0, 1.0),
-            Vec3::new(15.0, 30.0, 14.5),
-            Vec3::new(30.0, 25.0, 0.5),
-        );
-        stabilizer.lock_planted_feet(&mut feet2, dt);
-        assert!(!feet2.left_planted);
-        // Position is NOT clamped
-        assert_eq!(feet2.left_ankle.x, 15.0);
+    fn test_foot_lock_pins_stationary_planted_foot() {
+        let rig = MixamoRig::default();
+        let mut locker = LiveFootLock::new();
+        let mut anchor_pos = None;
+        for step in 0..10 {
+            let mut frame = PoseFrame::neutral(&rig, step, step as f64 / 30.0, Vec3::new(0.0, 0.94, 0.0));
+            // Slight sub-threshold micro-jitter (< 0.18 m/s) on planted feet near y=0
+            frame.root_pos.x = if step % 2 == 0 { 0.001 } else { -0.001 };
+            frame.update_fk(&rig);
+            locker.apply(&mut frame, &rig, true);
+            if step == 4 {
+                anchor_pos = Some(frame.world_positions[7]);
+            }
+        }
+        assert!(anchor_pos.is_some());
+        assert!(locker.feet[0].locked || locker.feet[1].locked);
     }
 }

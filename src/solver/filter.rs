@@ -1,80 +1,203 @@
-use glam::{Quat, Vec3};
-use std::f32::consts::PI;
+//! Causal adaptive SO(3) and vector temporal filtering (`ref/mocap/pear/temporal_filter.py`).
 
-/// Speed-adaptive low-pass filter (1€ Filter) for 3D landmarks.
-/// Eliminates high-frequency jitter during slow movements while
-/// preserving responsive, low-latency tracking during fast motions.
-#[derive(Debug, Clone)]
-pub struct OneEuroFilter {
-    min_cutoff: f32,
-    beta: f32,
-    d_cutoff: f32,
-    x_prev: Option<Vec3>,
-    dx_prev: Vec3,
+use glam::{DMat3, DQuat, DVec3, Mat3, Vec3};
+
+use crate::skeleton::{MixamoRig, PoseFrame, BONE_COUNT};
+
+#[inline]
+pub fn alpha(cutoff: f64, dt: f64) -> f64 {
+    1.0 / (1.0 + 1.0 / (std::f64::consts::TAU * cutoff * dt))
 }
 
-impl OneEuroFilter {
-    /// Initializes a new OneEuroFilter.
-    ///
-    /// * `min_cutoff` - Minimum cutoff frequency in Hz (typically 1.0). Lower values reduce jitter during slow movements.
-    /// * `beta` - Speed coefficient (typically 0.007). Higher values reduce lag during rapid movements.
-    /// * `d_cutoff` - Cutoff frequency for derivative filtering in Hz (typically 1.0).
-    pub fn new(min_cutoff: f32, beta: f32, d_cutoff: f32) -> Self {
+/// Maps UI/CLI smoothing strength (`1.0..=100.0`, default `50.0 -> 1.0`) to cutoff divisor.
+pub fn strength_scale(strength: f64) -> f64 {
+    let v = if strength.is_finite() {
+        strength.clamp(1.0, 100.0)
+    } else {
+        50.0
+    };
+    2.0_f64.powf((v - 50.0) / 25.0)
+}
+
+#[inline]
+fn mat3_log_rotvec(r: DMat3) -> DVec3 {
+    let mut q = DQuat::from_mat3(&r).normalize();
+    if q.w < 0.0 {
+        q = -q;
+    }
+    let (axis, angle) = q.to_axis_angle();
+    axis * angle
+}
+
+#[inline]
+fn rotvec_exp_mat3(rv: DVec3) -> DMat3 {
+    let angle = rv.length();
+    if angle < 1e-12 {
+        DMat3::IDENTITY
+    } else {
+        DMat3::from_axis_angle(rv / angle, angle)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AdaptiveVec3Filter {
+    pub min_cutoff: f64,
+    pub beta: f64,
+    pub max_cutoff: f64,
+    raw: Option<DVec3>,
+    value: DVec3,
+    derivative: DVec3,
+}
+
+impl AdaptiveVec3Filter {
+    pub fn new(min_cutoff: f64, beta: f64, max_cutoff: f64) -> Self {
         Self {
             min_cutoff,
             beta,
-            d_cutoff,
-            x_prev: None,
-            dx_prev: Vec3::ZERO,
+            max_cutoff,
+            raw: None,
+            value: DVec3::ZERO,
+            derivative: DVec3::ZERO,
         }
     }
 
-    /// Resets the internal temporal state of the filter.
     pub fn reset(&mut self) {
-        self.x_prev = None;
-        self.dx_prev = Vec3::ZERO;
+        self.raw = None;
+        self.derivative = DVec3::ZERO;
     }
 
-    /// Filters a 3D coordinate point given the elapsed time `dt` in seconds.
-    pub fn filter_point(&mut self, point: Vec3, dt: f32) -> Vec3 {
-        let dt = if dt <= 0.0 { 1.0 / 30.0 } else { dt };
-
-        let x_prev = match self.x_prev {
-            Some(prev) => prev,
-            None => {
-                self.x_prev = Some(point);
-                return point;
-            }
+    pub fn update(&mut self, value: DVec3, dt: f64) -> DVec3 {
+        if self.raw.is_some() && dt == 0.0 {
+            return self.value;
+        }
+        let Some(prev_raw) = self.raw else {
+            self.raw = Some(value);
+            self.value = value;
+            self.derivative = DVec3::ZERO;
+            return value;
         };
-
-        // Estimate derivative (velocity)
-        let dx = (point - x_prev) / dt;
-        let d_alpha = alpha(dt, self.d_cutoff);
-        let edx = self.dx_prev.lerp(dx, d_alpha);
-        self.dx_prev = edx;
-
-        // Adapt cutoff frequency according to speed
-        let speed = edx.length();
-        let cutoff = self.min_cutoff + self.beta * speed;
-        let x_alpha = alpha(dt, cutoff);
-
-        let filtered = x_prev.lerp(point, x_alpha);
-        self.x_prev = Some(filtered);
-        filtered
+        if !(dt > 0.0 && dt <= 0.25) {
+            self.raw = Some(value);
+            self.value = value;
+            self.derivative = DVec3::ZERO;
+            return value;
+        }
+        let delta = (value - prev_raw) / dt;
+        self.derivative += alpha(1.0, dt) * (delta - self.derivative);
+        let speed = self.derivative.length();
+        let cutoff = (self.min_cutoff + self.beta * speed).min(self.max_cutoff);
+        let a = alpha(cutoff, dt);
+        self.value += a * (value - self.value);
+        self.raw = Some(value);
+        self.value
     }
 }
 
-/// Computes the exponential smoothing factor alpha: alpha = 1 / (1 + tau / dt), where tau = 1 / (2 * pi * cutoff).
-#[inline]
-fn alpha(dt: f32, cutoff: f32) -> f32 {
-    let tau = 1.0 / (2.0 * PI * cutoff.max(1e-5));
-    1.0 / (1.0 + tau / dt)
+#[derive(Debug, Clone)]
+pub struct AdaptiveRotationFilter {
+    pub min_cutoff: f64,
+    pub beta: f64,
+    pub max_cutoff: f64,
+    raw: Option<[DMat3; BONE_COUNT]>,
+    value: [DMat3; BONE_COUNT],
+    derivative: [DVec3; BONE_COUNT],
 }
 
-/// Spherical linear interpolation filter for unit rotation quaternions on S^3.
-#[inline]
-pub fn quaternion_slerp(q0: Quat, q1: Quat, alpha: f32) -> Quat {
-    q0.slerp(q1, alpha.clamp(0.0, 1.0))
+impl AdaptiveRotationFilter {
+    pub fn new(min_cutoff: f64, beta: f64, max_cutoff: f64) -> Self {
+        Self {
+            min_cutoff,
+            beta,
+            max_cutoff,
+            raw: None,
+            value: [DMat3::IDENTITY; BONE_COUNT],
+            derivative: [DVec3::ZERO; BONE_COUNT],
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.raw = None;
+        self.derivative = [DVec3::ZERO; BONE_COUNT];
+    }
+
+    pub fn update(&mut self, rot: &[Mat3; BONE_COUNT], dt: f64) -> [Mat3; BONE_COUNT] {
+        if self.raw.is_some() && dt == 0.0 {
+            return self.value.map(|m| m.as_mat3());
+        }
+        let x: [DMat3; BONE_COUNT] = std::array::from_fn(|i| {
+            DMat3::from_cols(
+                rot[i].x_axis.as_dvec3(),
+                rot[i].y_axis.as_dvec3(),
+                rot[i].z_axis.as_dvec3(),
+            )
+        });
+        let Some(prev_raw) = self.raw else {
+            self.raw = Some(x);
+            self.value = x;
+            self.derivative = [DVec3::ZERO; BONE_COUNT];
+            return *rot;
+        };
+        if !(dt > 0.0 && dt <= 0.25) {
+            self.raw = Some(x);
+            self.value = x;
+            self.derivative = [DVec3::ZERO; BONE_COUNT];
+            return *rot;
+        }
+        let d_alpha = alpha(1.0, dt);
+        for j in 0..BONE_COUNT {
+            let delta = mat3_log_rotvec(x[j] * prev_raw[j].transpose()) / dt;
+            self.derivative[j] += d_alpha * (delta - self.derivative[j]);
+            let speed = self.derivative[j].length();
+            let cutoff = (self.min_cutoff + self.beta * speed).min(self.max_cutoff);
+            let a = alpha(cutoff, dt);
+            let residual = mat3_log_rotvec(self.value[j].transpose() * x[j]);
+            self.value[j] *= rotvec_exp_mat3(residual * a);
+        }
+        self.raw = Some(x);
+        self.value.map(|m| m.as_mat3())
+    }
+}
+
+/// Complete causal SO(3) + root filter (`ref/mocap/pear/temporal_filter.py`).
+#[derive(Debug, Clone)]
+pub struct PoseTemporalFilter {
+    rot_filter: AdaptiveRotationFilter,
+    root_filter: AdaptiveVec3Filter,
+    last_time: Option<f64>,
+}
+
+impl PoseTemporalFilter {
+    pub fn new(strength: f64) -> Self {
+        let scale = strength_scale(strength);
+        Self {
+            rot_filter: AdaptiveRotationFilter::new(1.2 / scale, 0.65 / scale, 8.0 / scale),
+            root_filter: AdaptiveVec3Filter::new(1.2 / scale, 4.0 / scale, 8.0 / scale),
+            last_time: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.rot_filter.reset();
+        self.root_filter.reset();
+        self.last_time = None;
+    }
+
+    pub fn apply(&mut self, frame: &mut PoseFrame, rig: &MixamoRig) {
+        let dt = self
+            .last_time
+            .map(|t| (frame.timestamp - t).max(0.0))
+            .unwrap_or(0.0);
+        self.last_time = Some(frame.timestamp);
+        let root_filtered = self.root_filter.update(frame.root_pos.as_dvec3(), dt);
+        let local_filtered = self.rot_filter.update(&frame.local_rotations, dt);
+        frame.root_pos = Vec3::new(
+            root_filtered.x as f32,
+            root_filtered.y as f32,
+            root_filtered.z as f32,
+        );
+        frame.local_rotations = local_filtered;
+        frame.update_fk(rig);
+    }
 }
 
 #[cfg(test)]
@@ -82,45 +205,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_one_euro_filter_initialization() {
-        let mut filter = OneEuroFilter::new(1.0, 0.007, 1.0);
-        let initial_point = Vec3::new(10.0, 20.0, 30.0);
-        let output = filter.filter_point(initial_point, 1.0 / 30.0);
-        assert_eq!(output, initial_point);
-    }
-
-    #[test]
-    fn test_one_euro_filter_jitter_smoothing() {
-        let mut filter = OneEuroFilter::new(1.0, 0.0, 1.0);
-        let dt = 1.0 / 30.0;
-        let base = Vec3::new(5.0, 5.0, 5.0);
-
-        filter.filter_point(base, dt);
-
-        // Add a small jitter spike
-        let jittered = base + Vec3::new(0.5, -0.5, 0.2);
-        let smoothed = filter.filter_point(jittered, dt);
-
-        // Smoothed point should be dampened significantly towards base
-        assert!(smoothed.distance(base) < jittered.distance(base));
-    }
-
-    #[test]
-    fn test_quaternion_slerp() {
-        let q_identity = Quat::IDENTITY;
-        let q_rot_y_90 = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
-
-        // Test alpha = 0.0 returns starting quaternion
-        let at_zero = quaternion_slerp(q_identity, q_rot_y_90, 0.0);
-        assert!((at_zero.dot(q_identity).abs() - 1.0).abs() < 1e-5);
-
-        // Test alpha = 1.0 returns target quaternion
-        let at_one = quaternion_slerp(q_identity, q_rot_y_90, 1.0);
-        assert!((at_one.dot(q_rot_y_90).abs() - 1.0).abs() < 1e-5);
-
-        // Test alpha = 0.5 produces 45 degree rotation
-        let at_half = quaternion_slerp(q_identity, q_rot_y_90, 0.5);
-        let expected_half = Quat::from_rotation_y(std::f32::consts::FRAC_PI_4);
-        assert!((at_half.dot(expected_half).abs() - 1.0).abs() < 1e-4);
+    fn test_so3_filter_converges_and_stays_orthonormal() {
+        let rig = MixamoRig::default();
+        let mut filter = PoseTemporalFilter::new(50.0);
+        let target = Mat3::from_rotation_x(0.8);
+        let mut last = PoseFrame::neutral(&rig, 0, 0.0, Vec3::new(0.0, 0.94, 0.0));
+        for step in 0..40 {
+            let mut f = PoseFrame::neutral(&rig, step, step as f64 / 30.0, Vec3::new(0.0, 0.94, 0.0));
+            let jitter = if step % 2 == 0 { 0.05 } else { -0.05 };
+            f.local_rotations[16] = target * Mat3::from_rotation_y(jitter);
+            f.update_fk(&rig);
+            filter.apply(&mut f, &rig);
+            assert!((f.local_rotations[16].determinant() - 1.0).abs() < 1e-5);
+            last = f;
+        }
+        assert!(last.local_rotations[16].abs_diff_eq(target, 0.1));
     }
 }
