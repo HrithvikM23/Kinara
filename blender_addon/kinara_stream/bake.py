@@ -1,4 +1,4 @@
-"""Keyframe baking subsystem for streaming Kinara armatures."""
+"""Offline Action keyframe baking for Kinara BoneStream."""
 from array import array
 import json
 import math
@@ -7,7 +7,7 @@ import time
 
 import bpy
 
-from .constants import MAX_BAKE_FRAMES, OWNER, PoseError, SKELETON
+from .constants import MAX_BAKE_FRAMES, OWNER, SKELETON
 from .rig import forget_rig
 
 
@@ -24,8 +24,10 @@ class BakeJob:
         for name in rig.names:
             bone = rig.object.pose.bones[name]
             mode = bone.rotation_mode
-            prop = {'QUATERNION': 'rotation_quaternion',
-                    'AXIS_ANGLE': 'rotation_axis_angle'}.get(mode, 'rotation_euler')
+            prop = {
+                'QUATERNION': 'rotation_quaternion',
+                'AXIS_ANGLE': 'rotation_axis_angle',
+            }.get(mode, 'rotation_euler')
             channels = [('location', 3), (prop, 3 if prop == 'rotation_euler' else 4), ('scale', 3)]
             fields = [(bone.path_from_id(path), index) for path, size in channels for index in range(size)]
             self.fields.append((mode, fields))
@@ -33,25 +35,18 @@ class BakeJob:
         self.times = array('f')
         self.interpolation = array('i')
         self.last_frame = -1
-        self.last_kept = -1
-        self.skipped = 0
         self.count = None
-        self.rate = 1.0
-        self.linear = 0
-        self.constant = 0
+        self.last_progress = time.monotonic()
         self.action = None
         self.slot = None
         self.bag = None
-        self.curves = iter(())
-        self.writing = False
+        self.curves = None
 
     def start(self, payload):
-        if self.count is not None:
-            raise ValueError('Duplicate bake header.')
         meta = json.loads(payload)
         fps, count = float(meta['fps']), int(meta['frames'])
-        if (str(meta['actor']).lower() != self.actor or meta['rig'] != self.key or
-                not math.isfinite(fps) or not 0 < fps <= 240 or not 1 <= count <= MAX_BAKE_FRAMES):
+        if (meta['actor'] != self.actor or meta['rig'] != self.key
+                or not math.isfinite(fps) or not 0 < fps <= 240 or not 1 <= count <= MAX_BAKE_FRAMES):
             raise ValueError('Unexpected bake source.')
         self.count = count
         self.rate = self.scene.render.fps / (self.scene.render.fps_base * fps)
@@ -67,18 +62,12 @@ class BakeJob:
             frame, = struct.unpack_from('<I', payload, offset)
             if not self.last_frame < frame < self.count:
                 raise ValueError('Unexpected bake frame number.')
-            self.last_frame = frame
-            try:
-                bases = self.rig.basis(payload, offset+4)
-            except PoseError:
-                self.skipped += 1
-                continue
-            if self.times and frame > self.last_kept + 1:
+            if self.times and frame > self.last_frame + 1:
                 self.interpolation[-1] = self.constant
-            self.last_kept = frame
+            self.last_frame = frame
             self.times.append(1 + frame * self.rate)
             self.interpolation.append(self.linear)
-            for i, basis in enumerate(bases):
+            for i, basis in enumerate(self.rig.basis(payload, offset + 4)):
                 location, rotation, scale = basis.decompose()
                 mode, _ = self.fields[i]
                 previous = self.previous[i]
@@ -98,14 +87,19 @@ class BakeJob:
         if not self.times:
             raise ValueError('There are no recorded frames to bake.')
         obj = self.rig.object
-        self.action = bpy.data.actions.new(f'{obj.name} Kinara Motion')
-        self.slot = self.action.slots.new('OBJECT', obj.name)
-        strip = self.action.layers.new('Motion').strips.new(type='KEYFRAME')
-        self.bag = strip.channelbag(self.slot, ensure=True)
-        self.curves = iter([(path, component, values)
-                            for (_, fields), tracks in zip(self.fields, self.tracks)
-                            for (path, component), values in zip(fields, tracks)])
-        self.writing = True
+        self.action = bpy.data.actions.new(f'{obj.name} Kinara')
+        if hasattr(self.action, 'slots') and hasattr(self.action, 'layers'):
+            self.slot = self.action.slots.new('OBJECT', obj.name)
+            strip = self.action.layers.new('Motion').strips.new(type='KEYFRAME')
+            self.bag = strip.channelbag(self.slot, ensure=True)
+        else:
+            self.slot = None
+            self.bag = self.action
+        self.curves = iter(
+            (path, component, values)
+            for (_, fields), tracks in zip(self.fields, self.tracks)
+            for (path, component), values in zip(fields, tracks)
+        )
 
     def write_curves(self, until):
         while time.perf_counter() < until:
@@ -135,16 +129,18 @@ class BakeJob:
                 for name, (mode, _) in zip(self.rig.names, self.fields)):
             raise ValueError('The rig changed during baking.')
         animation = obj.animation_data_create()
-        if animation.use_tweak_mode:
+        if getattr(animation, 'use_tweak_mode', False):
             raise ValueError('Exit NLA Tweak Mode before baking.')
-        previous, slot = animation.action, animation.action_slot
+        previous = animation.action
+        prev_slot = getattr(animation, 'action_slot', None)
         try:
             animation.action = self.action
-            animation.action_slot = self.slot
+            if self.slot is not None and hasattr(animation, 'action_slot'):
+                animation.action_slot = self.slot
         except (TypeError, RuntimeError):
             animation.action = previous
-            if previous is not None:
-                animation.action_slot = slot
+            if previous is not None and hasattr(animation, 'action_slot'):
+                animation.action_slot = prev_slot
             raise
         if previous is not None:
             previous.use_fake_user = True

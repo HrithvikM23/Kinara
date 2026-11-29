@@ -10,7 +10,6 @@ ACTOR_ID_BYTES = 32
 MAX_ACTORS = 128
 MAX_BAKE_FRAMES = 36000
 MAX_BAD_FRAMES = 60          # consecutive snapshots with an unusable pose before disconnecting
-BAKE_TIMEOUT = 15.0          # seconds without bake packets before a pending bake is abandoned
 COLLECTION = 'Kinara Stream'
 OWNER = 'kinara_bone_stream'
 SKELETON = 'kinara_stream_skeleton'

@@ -2,7 +2,6 @@
 import bpy
 from bpy.app.handlers import persistent
 
-from .constants import PORT
 from .rig import forget_rig
 from .stream import inactive_rigs, receiver, stop_timer, tick
 
@@ -18,7 +17,6 @@ def after_undo(_):
     receiver.generation += 1
     receiver.rigs.clear()
     receiver.view_layer = None
-    receiver.selected = None
 
 
 class KINARA_OT_StreamConnect(bpy.types.Operator):
@@ -43,6 +41,24 @@ class KINARA_OT_StreamDisconnect(bpy.types.Operator):
     def execute(self, context):
         stop_timer()
         receiver.close()
+        return {'FINISHED'}
+
+
+class KINARA_OT_StreamBake(bpy.types.Operator):
+    bl_idname = 'kinara_bone_stream.bake'
+    bl_label = 'Bake'
+    bl_description = 'Bake the recorded Kinara motion into keyframes and detach the live rig'
+
+    @classmethod
+    def poll(cls, context):
+        return receiver.bake_target(context) is not None
+
+    def execute(self, context):
+        try:
+            receiver.request_bake(context)
+        except (OSError, ValueError) as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
         return {'FINISHED'}
 
 
@@ -99,24 +115,6 @@ class KINARA_OT_StreamClean(bpy.types.Operator):
         return {'FINISHED'} if removed else {'CANCELLED'}
 
 
-class KINARA_OT_StreamBake(bpy.types.Operator):
-    bl_idname = 'kinara_bone_stream.bake'
-    bl_label = 'Bake'
-    bl_description = 'Bake all recorded motion to the selected streaming rig and detach it'
-
-    @classmethod
-    def poll(cls, context):
-        return receiver.bake_target(context) is not None
-
-    def execute(self, context):
-        try:
-            receiver.request_bake(context)
-        except Exception as error:
-            self.report({'WARNING'}, str(error))
-            return {'CANCELLED'}
-        return {'FINISHED'}
-
-
 class KINARA_PT_StreamPanel(bpy.types.Panel):
     bl_label = 'Kinara Motion Stream'
     bl_idname = 'KINARA_PT_stream_panel'
@@ -141,7 +139,7 @@ class KINARA_PT_StreamPanel(bpy.types.Panel):
 CLASSES = (
     KINARA_OT_StreamConnect,
     KINARA_OT_StreamDisconnect,
-    KINARA_OT_StreamClean,
     KINARA_OT_StreamBake,
+    KINARA_OT_StreamClean,
     KINARA_PT_StreamPanel,
 )

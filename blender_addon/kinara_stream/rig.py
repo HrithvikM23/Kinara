@@ -93,7 +93,8 @@ class RigTarget:
         collection = managed_collection(context.scene)
         obj = next((obj for obj in canonical_rigs(context.scene)
                     if obj[ACTOR] == actor and obj[SKELETON] == key), None)
-        if obj is not None:
+        is_new = obj is None
+        if not is_new:
             if context.view_layer.objects.get(obj.name) is None:
                 raise ValueError('The stream armature is excluded from this view layer.')
         else:
@@ -102,15 +103,13 @@ class RigTarget:
                 raise ValueError('Several existing armatures share this stream ID. Keep one before reconnecting.')
             obj = self.create_rig(context, collection, names, parents, binds, schema['name'])
             obj[OWNER], obj[ACTOR], obj[SKELETON] = True, actor, key
-            created = obj.data
-            if not isinstance(created, bpy.types.Armature):
-                raise ValueError('Stream object is not an armature.')
-            for index, name in enumerate(names):
-                created.bones[name][BONE_INDEX] = index
 
         armature = obj.data
         if not isinstance(armature, bpy.types.Armature):
             raise ValueError('Stream object is not an armature.')
+        if is_new:
+            for index, name in enumerate(names):
+                armature.bones[name][BONE_INDEX] = index
         indexed = {bone[BONE_INDEX]: bone for bone in armature.bones if BONE_INDEX in bone}
         ordered = [indexed.get(i) for i in range(len(names))]
         if (len(indexed) != sum(BONE_INDEX in bone for bone in armature.bones)
@@ -122,7 +121,7 @@ class RigTarget:
         self.bind_inverse = [
             (actual[parent].inverted() @ actual[index] if parent >= 0 else actual[index]).inverted()
             for index, parent in enumerate(parents)]
-        collection = managed_collection(context.scene)
+        collection = collection or managed_collection(context.scene)
         if collection is not None:
             collection[registry] = obj
 

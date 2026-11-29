@@ -9,8 +9,8 @@ import bpy
 
 from .bake import BakeJob
 from .constants import (
-    ACTOR, ACTOR_FRAME, ACTOR_ID_BYTES, BAKE_TIMEOUT, LIMIT, MAX_ACTORS,
-    MAX_BAD_FRAMES, PoseError, RECOVERABLE, SELECTION_COUNT, SNAPSHOT
+    ACTOR_FRAME, ACTOR_ID_BYTES, LIMIT, MAX_ACTORS, MAX_BAD_FRAMES, OWNER,
+    PoseError, RECOVERABLE, SELECTION_COUNT, SKELETON, SNAPSHOT,
 )
 from .rig import canonical_rigs, RigTarget, valid_actor_id
 
@@ -28,7 +28,6 @@ class Receiver:
         self.selected = None
         self.bake = None
         self.bake_pending = False
-        self.bake_activity = 0.0
         self.bake_status = ''
         self.detached = set()
         self.scene_id = self.target_layer = None
@@ -37,12 +36,6 @@ class Receiver:
         self.paused_for_context = False
         self.bad_frames = 0
         self.status = 'Disconnected'
-
-    def send(self, data):
-        sock = self.sock
-        if sock is None:
-            raise OSError('Stream disconnected.')
-        sock.sendall(data)
 
     def connect(self, port, context=None):
         self.close()
@@ -56,11 +49,11 @@ class Receiver:
         self.sock = sock
         if context is not None:
             self.scene_id, self.target_layer = context.scene.session_uid, context.view_layer.name
+            self.view_layer = context.view_layer
         self.status = 'Connected - waiting for people'
 
     def close(self, status='Disconnected'):
         self.generation += 1
-        self.bake_status = ''
         if self.bake is not None:
             self.stop_bake('Bake stopped because the stream disconnected.')
         self.bake_pending = False
@@ -100,10 +93,9 @@ class Receiver:
         if target is None:
             raise ValueError('Select an actively streaming armature in Object Mode.')
         job = BakeJob(context, *target)
-        self.send(b'B' + bytes.fromhex(job.actor) + bytes.fromhex(job.key))
+        self.sock.sendall(b'B' + bytes.fromhex(job.actor) + bytes.fromhex(job.key))
         self.bake = job
         self.bake_pending = True
-        self.bake_activity = time.monotonic()
         self.bake_status = 'Requesting recorded motion...'
 
     def stop_bake(self, message):
@@ -116,16 +108,15 @@ class Receiver:
         job = self.bake
         if kind in (ord('F'), ord('Z')):
             self.bake_pending = False
-        self.bake_activity = time.monotonic()
         if job is None:
             return
+        job.last_progress = time.monotonic()
         try:
             if kind == ord('H'):
                 job.start(payload)
             elif kind == ord('D'):
                 job.receive(payload)
-                skipped = f' ({job.skipped} skipped)' if job.skipped else ''
-                self.bake_status = f'Receiving motion - {len(job.times)} recorded frames{skipped}'
+                self.bake_status = f'Receiving motion - {len(job.times)} frames'
             elif kind == ord('Z'):
                 job.prepare_action()
                 self.bake_status = 'Writing Blender keyframes...'
@@ -135,17 +126,15 @@ class Receiver:
             self.stop_bake(str(error))
 
     def advance_bake(self, context):
-        if self.bake_pending and time.monotonic() - self.bake_activity > BAKE_TIMEOUT:
-            self.bake_pending = False
-            if self.bake is not None:
-                self.stop_bake('The app stopped sending bake frames. Try the bake again.')
-            return True
         job = self.bake
         if job is None:
             return False
         try:
             job.check_context(context)
-            if not job.writing:
+            if job.curves is None:
+                if time.monotonic() - job.last_progress > 15:
+                    self.stop_bake('Kinara stopped sending bake frames. Reconnect to retry.')
+                    return True
                 return False
             if not job.write_curves(time.perf_counter() + .008):
                 return True
@@ -158,14 +147,11 @@ class Receiver:
         if self.visible is not None:
             self.visible.discard(job.rig.object)
         self.bake = None
-        skipped = f', {job.skipped} skipped' if job.skipped else ''
-        message = f'Baked {len(job.times)} frames{skipped} - rig disconnected'
-        self.bake_status = message
+        self.bake_status = f'Baked {len(job.times)} frames - rig detached'
         try:
-            self.send(b'A' + bytes.fromhex(job.actor))
+            self.sock.sendall(b'A' + bytes.fromhex(job.actor))
         except OSError:
             self.close('Stream stopped after baking.')
-            self.bake_status = message
         return True
 
     def apply(self, context, payload):
@@ -185,6 +171,7 @@ class Receiver:
                 raise ValueError('Invalid pose size or slot.')
             entries[slot] = offset
             offset = end
+
         selected = None
         if offset < len(payload):
             total, = SELECTION_COUNT.unpack_from(payload, offset)
@@ -196,6 +183,7 @@ class Receiver:
 
         if selected is not None:
             self.detached.intersection_update(selected)
+
         visible = set()
         live = {}
         bad = False
@@ -214,6 +202,7 @@ class Receiver:
         self.bad_frames = self.bad_frames + 1 if bad else 0
         if self.bad_frames > MAX_BAD_FRAMES:
             raise ValueError('Too many invalid pose frames in a row.')
+
         self.rigs = live
         if self.visible != visible:
             for obj in canonical_rigs(context.scene):
@@ -250,11 +239,11 @@ class Receiver:
                 size, = struct.unpack_from('<I', self.data)
                 if not 2 <= size <= LIMIT:
                     raise ValueError('Invalid stream message size.')
-                if len(self.data) < size+4:
+                if len(self.data) < size + 4:
                     break
                 kind = self.data[4]
-                payload = bytes(self.data[5:size+4])
-                del self.data[:size+4]
+                payload = bytes(self.data[5:size + 4])
+                del self.data[:size + 4]
                 if kind == ord('R'):
                     schema = json.loads(payload)
                     slot = schema['slot']
@@ -264,11 +253,11 @@ class Receiver:
                         raise ValueError('Invalid stream rig declaration.')
                     schema['actor'] = schema['actor'].lower()
                     self.schemas[slot] = schema
-                    if schema.get('selection') == 1 and not self.selection_requested:
-                        self.send(b'V')
-                        self.selection_requested = True
                     self.rigs.pop(slot, None)
                     self.snapshot = None
+                    if schema.get('selection') == 1 and not self.selection_requested:
+                        self.sock.sendall(b'V')
+                        self.selection_requested = True
                 elif kind == ord('S'):
                     self.snapshot = payload
                 elif kind in (ord('H'), ord('D'), ord('Z'), ord('F')):
@@ -288,14 +277,13 @@ class Receiver:
             if context.mode != 'OBJECT':
                 self.rigs.clear()
                 self.sequence = -1
-                return False
+                return redraw
             if context.view_layer != self.view_layer:
                 self.view_layer = context.view_layer
                 self.rigs.clear()
                 self.sequence = -1
                 self.visible = None
-            updated = self.snapshot is not None and self.apply(context, self.snapshot)
-            return redraw or updated
+            return (self.snapshot is not None and self.apply(context, self.snapshot)) or redraw
         except RECOVERABLE as error:
             traceback.print_exc()
             self.close(str(error))
@@ -320,15 +308,20 @@ def stop_timer():
 
 def inactive_rigs(context):
     if receiver.sock is not None:
-        if (receiver.selected is None or receiver.visible is None
-                or not receiver.in_target(context)):
+        if (not receiver.in_target(context)
+                or (receiver.selected is None and not any(s.get('selection') == 1 for s in receiver.schemas.values()) and receiver.visible is None)):
             return None
-        selected, visible = receiver.selected, receiver.visible
+        if receiver.selected is not None:
+            active_ids = set(receiver.selected) - set(receiver.detached)
+            candidates = {obj for obj in canonical_rigs(context.scene)
+                          if obj[ACTOR].lower() not in active_ids and obj.library is None and len(obj.users_scene) == 1}
+        else:
+            visible = receiver.visible or ()
+            candidates = {obj for obj in canonical_rigs(context.scene)
+                          if obj not in visible and obj.library is None and len(obj.users_scene) == 1}
     else:
-        selected, visible = (), ()
-    candidates = {obj for obj in canonical_rigs(context.scene)
-                  if obj.get(ACTOR) not in selected and obj not in visible
-                  and obj.library is None and len(obj.users_scene) == 1}
+        candidates = {obj for obj in canonical_rigs(context.scene)
+                      if obj.library is None and len(obj.users_scene) == 1}
     users = bpy.data.user_map(subset=candidates) if candidates else {}
     return sorted((obj for obj in candidates if obj.override_library is None
                    and all(isinstance(user, (bpy.types.Collection, bpy.types.Scene))
