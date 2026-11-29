@@ -1,0 +1,361 @@
+//! YOLOX person detector + RTMPose / RTMW (WholeBody-133) ONNX inference backend.
+
+use anyhow::Result;
+use glam::{Vec2, Vec3};
+use image::RgbImage;
+use ort::session::Session;
+use std::path::Path;
+
+use crate::inference::models::{
+    build_ort_session, decode_simcc_2d, ensure_model, letterbox_rgb_hwc, nms_boxes,
+    top_left_letterbox_rgb, ExecutionBackend, ModelId,
+};
+use crate::skeleton::{BoundingBox, MixamoRig, Point, PoseFrame};
+use crate::solver::{apply_hand_landmarks, PoseRetargeter, SolveContext};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YoloxVariant {
+    TinyHumanArt,
+    Coco,
+}
+
+pub struct YoloxDetector {
+    session: Session,
+    input_w: usize,
+    input_h: usize,
+    is_nms_baked: bool,
+}
+
+impl YoloxDetector {
+    pub fn load(model_dir: &Path, backend: ExecutionBackend, variant: YoloxVariant) -> Result<Self> {
+        let id = match variant {
+            YoloxVariant::TinyHumanArt => ModelId::YoloxTinyHumanArt,
+            YoloxVariant::Coco => ModelId::YoloxCoco,
+        };
+        let path = ensure_model(model_dir, id)?;
+        let session = build_ort_session(&path, backend)?;
+
+        let mut input_h = 640;
+        let mut input_w = 640;
+        if let Some(inp) = session.inputs().first() {
+            if let ort::value::ValueType::Tensor { shape, .. } = inp.dtype() {
+                if shape.len() == 4 && shape[2] > 0 && shape[3] > 0 {
+                    input_h = shape[2] as usize;
+                    input_w = shape[3] as usize;
+                }
+            }
+        }
+        let is_nms_baked = session.outputs().len() >= 2;
+        Ok(Self {
+            session,
+            input_w,
+            input_h,
+            is_nms_baked,
+        })
+    }
+
+    pub fn detect_best_person(&mut self, img: &RgbImage, score_thresh: f32) -> Result<Option<BoundingBox>> {
+        let (hwc, scale) = top_left_letterbox_rgb(img, self.input_w, self.input_h, [114.0, 114.0, 114.0]);
+        let mut nchw = vec![0.0_f32; 3 * self.input_h * self.input_w];
+        let plane = self.input_h * self.input_w;
+        // MMDeploy / OpenCV YOLOX expects BGR [0..255] float32 NCHW
+        for (i, &[r, g, b]) in hwc.iter().enumerate() {
+            nchw[i] = b;
+            nchw[plane + i] = g;
+            nchw[2 * plane + i] = r;
+        }
+        let tensor = ort::value::Tensor::from_array(([1, 3, self.input_h, self.input_w], nchw))?;
+        let outputs = self.session.run(ort::inputs![tensor])?;
+
+        let mut candidates: Vec<BoundingBox> = Vec::new();
+        if self.is_nms_baked {
+            let (s_det, dets) = outputs[0].try_extract_tensor::<f32>()?;
+            let (_, labels) = outputs[1].try_extract_tensor::<i64>()?;
+            let count = if s_det.len() >= 2 { s_det[1] as usize } else { 0 };
+            for i in 0..count {
+                if labels.get(i).copied().unwrap_or(-1) != 0 {
+                    continue;
+                }
+                let base = i * 5;
+                let score = dets[base + 4];
+                if score < score_thresh {
+                    continue;
+                }
+                let x1 = dets[base] / scale;
+                let y1 = dets[base + 1] / scale;
+                let x2 = dets[base + 2] / scale;
+                let y2 = dets[base + 3] / scale;
+                candidates.push(BoundingBox::from_xyxy(x1, y1, x2, y2, score));
+            }
+        } else {
+            let (shape, data) = outputs[0].try_extract_tensor::<f32>()?;
+            let num_anchors = if shape.len() >= 2 { shape[1] as usize } else { 0 };
+            let stride = if shape.len() >= 3 { shape[2] as usize } else { 85 };
+            let mut grids: Vec<(f32, f32, f32)> = Vec::with_capacity(num_anchors);
+            for &s_val in &[8usize, 16, 32] {
+                let gw = self.input_w / s_val;
+                let gh = self.input_h / s_val;
+                for y in 0..gh {
+                    for x in 0..gw {
+                        grids.push((x as f32, y as f32, s_val as f32));
+                    }
+                }
+            }
+            let n = num_anchors.min(grids.len());
+            for i in 0..n {
+                let row = &data[i * stride..(i + 1) * stride];
+                let obj = row[4];
+                let person_score = obj * row[5]; // class 0 = person
+                if person_score < score_thresh {
+                    continue;
+                }
+                let (gx, gy, st) = grids[i];
+                let cx = (row[0] + gx) * st / scale;
+                let cy = (row[1] + gy) * st / scale;
+                let bw = row[2].exp() * st / scale;
+                let bh = row[3].exp() * st / scale;
+                candidates.push(BoundingBox::from_xyxy(
+                    cx - bw * 0.5,
+                    cy - bh * 0.5,
+                    cx + bw * 0.5,
+                    cy + bh * 0.5,
+                    person_score,
+                ));
+            }
+            let keep = nms_boxes(&mut candidates, 0.45);
+            candidates = keep.into_iter().map(|idx| candidates[idx]).collect();
+        }
+
+        let img_w = img.width() as f32;
+        let img_h = img.height() as f32;
+        Ok(candidates
+            .into_iter()
+            .filter_map(|mut b| {
+                b.x = b.x.clamp(0.0, img_w);
+                b.y = b.y.clamp(0.0, img_h);
+                b.width = b.width.clamp(0.0, img_w - b.x);
+                b.height = b.height.clamp(0.0, img_h - b.y);
+                (b.width >= 16.0 && b.height >= 16.0).then_some(b)
+            })
+            .max_by(|a, b| (a.score * a.width * a.height).total_cmp(&(b.score * b.width * b.height))))
+    }
+}
+
+pub struct RtmposePipeline {
+    detector: YoloxDetector,
+    pose_session: Session,
+    pose_w: usize,
+    pose_h: usize,
+    is_wholebody: bool,
+    hand_session: Option<Session>,
+    retargeter: PoseRetargeter,
+    last_good_coco: Option<[Point; 17]>,
+}
+
+impl RtmposePipeline {
+    pub fn load(
+        model_dir: &Path,
+        backend: ExecutionBackend,
+        detector_variant: YoloxVariant,
+        wholebody: bool,
+        hands: bool,
+    ) -> Result<Self> {
+        let detector = YoloxDetector::load(model_dir, backend, detector_variant)?;
+        let pose_id = if wholebody {
+            ModelId::RtmposeWholebody
+        } else {
+            ModelId::RtmposeBody
+        };
+        let pose_path = ensure_model(model_dir, pose_id)?;
+        let pose_session = build_ort_session(&pose_path, backend)?;
+        let (pose_w, pose_h) = (192usize, 256usize);
+
+        let hand_session = if !wholebody && hands {
+            let hand_path = ensure_model(model_dir, ModelId::RtmposeHand)?;
+            Some(build_ort_session(&hand_path, backend)?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            detector,
+            pose_session,
+            pose_w,
+            pose_h,
+            is_wholebody: wholebody,
+            hand_session,
+            retargeter: PoseRetargeter::new(),
+            last_good_coco: None,
+        })
+    }
+
+    pub fn process_frame(
+        &mut self,
+        img: &RgbImage,
+        rig: &MixamoRig,
+        frame_index: usize,
+        timestamp: f64,
+        body_ik: bool,
+        hand_ik: bool,
+    ) -> Result<PoseFrame> {
+        let (img_w, img_h) = (img.width() as f32, img.height() as f32);
+        let bbox = match self.detector.detect_best_person(img, 0.35)? {
+            Some(b) => b,
+            None => BoundingBox {
+                x: 0.0,
+                y: 0.0,
+                width: img_w,
+                height: img_h,
+                score: 0.2,
+            },
+        };
+
+        // Top-down crop padded by 1.25x aspect-preserving
+        let cx = bbox.x + bbox.width * 0.5;
+        let cy = bbox.y + bbox.height * 0.5;
+        let aspect = self.pose_w as f32 / self.pose_h as f32;
+        let (crop_w, crop_h) = if bbox.width / bbox.height.max(1.0) > aspect {
+            let w = bbox.width * 1.25;
+            (w, w / aspect)
+        } else {
+            let h = bbox.height * 1.25;
+            (h * aspect, h)
+        };
+        let crop_x = cx - crop_w * 0.5;
+        let crop_y = cy - crop_h * 0.5;
+
+        let nchw = prepare_imagenet_crop_nchw(img, crop_x, crop_y, crop_w, crop_h, self.pose_w, self.pose_h);
+        let input = ort::value::Tensor::from_array(([1, 3, self.pose_h, self.pose_w], nchw))?;
+        let outputs = self.pose_session.run(ort::inputs![input])?;
+        let (sx_shape, sx_data) = outputs[0].try_extract_tensor::<f32>()?;
+        let (sy_shape, sy_data) = outputs[1].try_extract_tensor::<f32>()?;
+        let kpts_count = sx_shape[1] as usize;
+        let bins_x = sx_shape[2] as usize;
+        let bins_y = sy_shape[2] as usize;
+        let kpts = decode_simcc_2d(
+            sx_data,
+            sy_data,
+            kpts_count,
+            [bins_x, bins_y],
+            [crop_x, crop_y, crop_w, crop_h],
+            [self.pose_w, self.pose_h],
+        );
+
+        let mut coco: [Point; 17] = std::array::from_fn(|i| kpts[i]);
+        let avg_conf = coco.iter().map(|p| p.confidence).sum::<f32>() / 17.0;
+        if avg_conf < 0.08 {
+            if let Some(prev) = self.last_good_coco {
+                coco = prev;
+            }
+        } else {
+            self.last_good_coco = Some(coco);
+        }
+
+        let feet6: Option<[Point; 6]> = if self.is_wholebody && kpts.len() >= 23 {
+            Some(std::array::from_fn(|i| kpts[17 + i]))
+        } else {
+            None
+        };
+
+        let mut pose = self.retargeter.retarget_coco_2d(
+            &coco,
+            feet6.as_ref(),
+            rig,
+            SolveContext {
+                img_size: [img_w, img_h],
+                frame_index,
+                timestamp,
+                body_ik,
+            },
+        );
+
+        if hand_ik {
+            if self.is_wholebody && kpts.len() >= 133 {
+                let left_h: [Point; 21] = std::array::from_fn(|i| kpts[91 + i]);
+                let right_h: [Point; 21] = std::array::from_fn(|i| kpts[112 + i]);
+                apply_hand_2d_lifted(&left_h, false, rig, &mut pose);
+                apply_hand_2d_lifted(&right_h, true, rig, &mut pose);
+            } else if let Some(ref mut hand_sess) = self.hand_session {
+                for &(is_right, elbow_idx, wrist_idx) in &[(false, 7usize, 9usize), (true, 8usize, 10usize)] {
+                    let elbow = coco[elbow_idx];
+                    let wrist = coco[wrist_idx];
+                    if wrist.confidence < 0.15 {
+                        continue;
+                    }
+                    let delta = Vec2::new(wrist.x - elbow.x, wrist.y - elbow.y);
+                    let len = delta.length().max(24.0);
+                    let h_center = Vec2::new(wrist.x, wrist.y) + delta.normalize_or_zero() * (len * 0.35);
+                    let h_side = (len * 1.4).clamp(48.0, img_w.max(img_h));
+                    let hx = h_center.x - h_side * 0.5;
+                    let hy = h_center.y - h_side * 0.5;
+                    let h_nchw = prepare_imagenet_crop_nchw(img, hx, hy, h_side, h_side, 256, 256);
+                    let h_in = ort::value::Tensor::from_array(([1, 3, 256, 256], h_nchw))?;
+                    let h_out = hand_sess.run(ort::inputs![h_in])?;
+                    let (hsx_s, hsx) = h_out[0].try_extract_tensor::<f32>()?;
+                    let (hsy_s, hsy) = h_out[1].try_extract_tensor::<f32>()?;
+                    let h_pts = decode_simcc_2d(
+                        hsx,
+                        hsy,
+                        hsx_s[1] as usize,
+                        [hsx_s[2] as usize, hsy_s[2] as usize],
+                        [hx, hy, h_side, h_side],
+                        [256, 256],
+                    );
+                    if h_pts.len() >= 21 {
+                        let arr: [Point; 21] = std::array::from_fn(|i| h_pts[i]);
+                        apply_hand_2d_lifted(&arr, is_right, rig, &mut pose);
+                    }
+                }
+            }
+        }
+
+        // Preserve non-zero raw crop letterbox helper ref cleanly
+        let _ = (letterbox_rgb_hwc, Vec3::ZERO);
+        Ok(pose)
+    }
+}
+
+fn prepare_imagenet_crop_nchw(
+    img: &RgbImage,
+    crop_x: f32,
+    crop_y: f32,
+    crop_w: f32,
+    crop_h: f32,
+    dst_w: usize,
+    dst_h: usize,
+) -> Vec<f32> {
+    const MEAN: [f32; 3] = [123.675, 116.28, 103.53];
+    const STD: [f32; 3] = [58.395, 57.12, 57.375];
+    let plane = dst_w * dst_h;
+    let mut nchw = vec![0.0_f32; 3 * plane];
+    for ty in 0..dst_h {
+        let sy = crop_y + ((ty as f32 + 0.5) / dst_h as f32) * crop_h;
+        for tx in 0..dst_w {
+            let sx = crop_x + ((tx as f32 + 0.5) / dst_w as f32) * crop_w;
+            let [r, g, b] = crate::inference::models::sample_rgb_bilinear(img, sx, sy);
+            let idx = ty * dst_w + tx;
+            nchw[idx] = (r - MEAN[0]) / STD[0];
+            nchw[plane + idx] = (g - MEAN[1]) / STD[1];
+            nchw[2 * plane + idx] = (b - MEAN[2]) / STD[2];
+        }
+    }
+    nchw
+}
+
+/// Converts 2D WholeBody/RTMPose-Hand pixel coordinates into Y-up local meter space around wrist and applies IK.
+fn apply_hand_2d_lifted(
+    pts_2d: &[Point; 21],
+    is_right: bool,
+    rig: &MixamoRig,
+    frame: &mut PoseFrame,
+) {
+    let px_palm = ((pts_2d[9].x - pts_2d[0].x).hypot(pts_2d[9].y - pts_2d[0].y)).max(6.0);
+    let meters_per_px = (0.095 * rig.scale) / px_palm;
+    let mut lifted = [Point::zero(); 21];
+    for i in 0..21 {
+        let dx = (pts_2d[i].x - pts_2d[0].x) * meters_per_px;
+        let dy = -(pts_2d[i].y - pts_2d[0].y) * meters_per_px;
+        lifted[i] = Point::new(dx, dy, 0.0, pts_2d[i].confidence);
+    }
+    apply_hand_landmarks(&lifted, is_right, rig, frame, 0.15);
+}

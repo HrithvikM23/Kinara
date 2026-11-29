@@ -1,0 +1,557 @@
+//! MediaPipe ONNX multi-model pipeline: BlazePose 3D (Lite/Full/Heavy), Palm/Hand 3D, and FaceMesh-478.
+
+use anyhow::Result;
+use glam::Vec2;
+use image::RgbImage;
+use ort::session::Session;
+use std::path::Path;
+
+use crate::inference::models::{
+    build_ort_session, ensure_model, extract_rotated_crop_rgb, generate_ssd_anchors,
+    letterbox_rgb_hwc, nms_boxes, sigmoid, ExecutionBackend, ModelId,
+};
+use crate::skeleton::{BoundingBox, MixamoRig, Point, PoseFrame};
+use crate::solver::{apply_hand_landmarks, PoseRetargeter, SolveContext};
+
+type FaceMeshResult = (Vec<[f32; 3]>, Vec<(String, f32)>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaPipePoseVariant {
+    Lite,
+    Full,
+    Heavy,
+}
+
+impl MediaPipePoseVariant {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "lite" | "fast" => Self::Lite,
+            "heavy" | "accurate" => Self::Heavy,
+            _ => Self::Full,
+        }
+    }
+}
+
+pub struct MediaPipePipeline {
+    person_det: Session,
+    person_anchors: Vec<(f32, f32)>,
+    pose_landmarker: Session,
+    palm_det: Option<Session>,
+    palm_anchors: Vec<(f32, f32)>,
+    hand_landmarker: Option<Session>,
+    face_det: Option<Session>,
+    face_anchors: Vec<(f32, f32)>,
+    face_mesh: Option<Session>,
+    retargeter: PoseRetargeter,
+    last_good_world: Option<[Point; 33]>,
+}
+
+impl MediaPipePipeline {
+    pub fn load(
+        model_dir: &Path,
+        backend: ExecutionBackend,
+        variant: MediaPipePoseVariant,
+        enable_hands: bool,
+        enable_face: bool,
+    ) -> Result<Self> {
+        let person_det_path = ensure_model(model_dir, ModelId::MpPersonDet)?;
+        let pose_id = match variant {
+            MediaPipePoseVariant::Lite => ModelId::MpPoseLite,
+            MediaPipePoseVariant::Full => ModelId::MpPoseFull,
+            MediaPipePoseVariant::Heavy => ModelId::MpPoseHeavy,
+        };
+        let pose_path = ensure_model(model_dir, pose_id)?;
+
+        let person_det = build_ort_session(&person_det_path, backend)?;
+        let pose_landmarker = build_ort_session(&pose_path, backend)?;
+
+        let (palm_det, hand_landmarker) = if enable_hands {
+            let p_path = ensure_model(model_dir, ModelId::MpPalmDet)?;
+            let h_path = ensure_model(model_dir, ModelId::MpHand)?;
+            (
+                Some(build_ort_session(&p_path, backend)?),
+                Some(build_ort_session(&h_path, backend)?),
+            )
+        } else {
+            (None, None)
+        };
+
+        let (face_det, face_mesh) = if enable_face {
+            let fd_path = ensure_model(model_dir, ModelId::MpFaceDet)?;
+            let fm_path = ensure_model(model_dir, ModelId::MpFaceMesh)?;
+            (
+                Some(build_ort_session(&fd_path, backend)?),
+                Some(build_ort_session(&fm_path, backend)?),
+            )
+        } else {
+            (None, None)
+        };
+
+        Ok(Self {
+            person_det,
+            person_anchors: generate_ssd_anchors(&[(28, 2), (14, 2), (7, 6)]),
+            pose_landmarker,
+            palm_det,
+            palm_anchors: generate_ssd_anchors(&[(24, 2), (12, 6)]),
+            hand_landmarker,
+            face_det,
+            face_anchors: generate_ssd_anchors(&[(16, 2), (8, 6)]),
+            face_mesh,
+            retargeter: PoseRetargeter::new(),
+            last_good_world: None,
+        })
+    }
+
+    pub fn process_frame(
+        &mut self,
+        img: &RgbImage,
+        rig: &MixamoRig,
+        frame_index: usize,
+        timestamp: f64,
+        body_ik: bool,
+        hand_ik: bool,
+    ) -> Result<PoseFrame> {
+        let (img_w, img_h) = (img.width() as f32, img.height() as f32);
+        let (world_33, screen_33) = self.detect_pose_33(img, img_w, img_h)?;
+
+        let mut pose = self.retargeter.retarget_mediapipe_33(
+            &world_33,
+            screen_33.as_ref(),
+            rig,
+            SolveContext {
+                img_size: [img_w, img_h],
+                frame_index,
+                timestamp,
+                body_ik,
+            },
+        );
+
+        if hand_ik && self.palm_det.is_some() && self.hand_landmarker.is_some() {
+            for (world_hand, is_right) in self.detect_hands_3d(img, img_w, img_h)? {
+                apply_hand_landmarks(&world_hand, is_right, rig, &mut pose, 0.4);
+            }
+        }
+
+        if self.face_det.is_some() && self.face_mesh.is_some() {
+            let head_hint = screen_33.as_ref().map(|scr| {
+                let nose = Vec2::new(scr[0].x, scr[0].y);
+                let l_ear = Vec2::new(scr[7].x, scr[7].y);
+                let r_ear = Vec2::new(scr[8].x, scr[8].y);
+                let span = (l_ear - r_ear).length().max((scr[11].x - scr[12].x).abs() * 0.65);
+                (nose.x, nose.y, (span * 1.8).clamp(48.0, img_w.max(img_h)))
+            });
+            if let Some((lms, shapes)) = self.detect_face_mesh(img, img_w, img_h, head_hint)? {
+                pose.face_landmarks = Some(lms);
+                pose.face_blendshapes = Some(shapes);
+            }
+        }
+
+        Ok(pose)
+    }
+
+    fn detect_pose_33(
+        &mut self,
+        img: &RgbImage,
+        img_w: f32,
+        img_h: f32,
+    ) -> Result<([Point; 33], Option<[Point; 33]>)> {
+        // 1. Run MPPersonDet (NCHW [1, 3, 224, 224], RGB [-1, 1])
+        let (hwc, pad_x, pad_y, det_scale) = letterbox_rgb_hwc(img, 224, 224, [127.5, 127.5, 127.5]);
+        let plane = 224 * 224;
+        let mut nchw = vec![0.0_f32; 3 * plane];
+        for (i, &[r, g, b]) in hwc.iter().enumerate() {
+            nchw[i] = (r / 255.0 - 0.5) * 2.0;
+            nchw[plane + i] = (g / 255.0 - 0.5) * 2.0;
+            nchw[2 * plane + i] = (b / 255.0 - 0.5) * 2.0;
+        }
+        let det_in = ort::value::Tensor::from_array(([1, 3, 224, 224], nchw))?;
+        let det_out = self.person_det.run(ort::inputs![det_in])?;
+        let (s0, d0) = det_out[0].try_extract_tensor::<f32>()?;
+        let (_s1, d1) = det_out[1].try_extract_tensor::<f32>()?;
+        let (scores, regs) = if s0.last() == Some(&1) { (d0, d1) } else { (d1, d0) };
+
+        let max_dim = img_w.max(img_h);
+        let pad_px_x = pad_x / det_scale;
+        let pad_px_y = pad_y / det_scale;
+
+        let mut best_det: Option<(f32, Vec2, Vec2)> = None;
+        for (i, &(ax, ay)) in self.person_anchors.iter().enumerate() {
+            let score = sigmoid(scores[i]);
+            if score < 0.45 {
+                continue;
+            }
+            if best_det.as_ref().map(|b| b.0).unwrap_or(0.0) >= score {
+                continue;
+            }
+            let r = &regs[i * 12..(i + 1) * 12];
+            let hip = Vec2::new(
+                (r[4] / 224.0 + ax) * max_dim - pad_px_x,
+                (r[5] / 224.0 + ay) * max_dim - pad_px_y,
+            );
+            let full = Vec2::new(
+                (r[6] / 224.0 + ax) * max_dim - pad_px_x,
+                (r[7] / 224.0 + ay) * max_dim - pad_px_y,
+            );
+            best_det = Some((score, hip, full));
+        }
+
+        let (center, full_dist, up_dir) = if let Some((_, hip, full)) = best_det {
+            let delta = full - hip;
+            let r = delta.length().max(img_h * 0.25);
+            (hip, r * 2.5, (delta / delta.length().max(1e-4)))
+        } else {
+            (
+                Vec2::new(img_w * 0.5, img_h * 0.5),
+                img_w.max(img_h),
+                Vec2::new(0.0, -1.0),
+            )
+        };
+
+        // angle_rad = PI/2 - atan2(-up_dir.y, up_dir.x) -> crop top aligns along up_dir
+        let angle_rad = std::f32::consts::FRAC_PI_2 - (-up_dir.y).atan2(up_dir.x);
+        let crop = extract_rotated_crop_rgb(
+            img,
+            [center.x, center.y],
+            [full_dist, full_dist],
+            -angle_rad,
+            [256, 256],
+        );
+        let mut nhwc = Vec::with_capacity(256 * 256 * 3);
+        for [r, g, b] in crop {
+            nhwc.push(r / 255.0);
+            nhwc.push(g / 255.0);
+            nhwc.push(b / 255.0);
+        }
+
+        let pose_in = ort::value::Tensor::from_array(([1, 256, 256, 3], nhwc))?;
+        let pose_out = self.pose_landmarker.run(ort::inputs![pose_in])?;
+
+        // Locate outputs robustly by element count: 195 = screen(39x5), 1 = conf, 117 = world(39x3)
+        let mut scr_raw: Option<Vec<f32>> = None;
+        let mut world_raw: Option<Vec<f32>> = None;
+        let mut conf = 0.0_f32;
+        for (_, v) in pose_out.iter() {
+            if let Ok((_s, data)) = v.try_extract_tensor::<f32>() {
+                match data.len() {
+                    195 => scr_raw = Some(data.to_vec()),
+                    117 => world_raw = Some(data.to_vec()),
+                    1 => conf = data[0],
+                    _ => {}
+                }
+            }
+        }
+
+        if conf < 0.35 || world_raw.is_none() {
+            if let Some(prev) = self.last_good_world {
+                return Ok((prev, None));
+            }
+        }
+
+        let right_axis = Vec2::new(-up_dir.y, up_dir.x);
+        let down_axis = Vec2::new(-up_dir.x, -up_dir.y);
+
+        let w_buf = world_raw.unwrap_or_else(|| vec![0.0; 117]);
+        let mut world_33 = [Point::zero(); 33];
+        let mut screen_33 = [Point::zero(); 33];
+        let scale_scr = full_dist / 256.0;
+
+        for k in 0..33 {
+            let wx = w_buf[k * 3];
+            let wy = w_buf[k * 3 + 1];
+            let wz = w_buf[k * 3 + 2];
+            let rx = right_axis.x * wx + down_axis.x * wy;
+            let ry = right_axis.y * wx + down_axis.y * wy;
+
+            let (sx, sy, sz, k_conf) = if let Some(ref sb) = scr_raw {
+                let lx = (sb[k * 5] - 128.0) * scale_scr;
+                let ly = (sb[k * 5 + 1] - 128.0) * scale_scr;
+                let px = center.x + right_axis.x * lx + down_axis.x * ly;
+                let py = center.y + right_axis.y * lx + down_axis.y * ly;
+                let vis = sigmoid(sb[k * 5 + 3]);
+                let pres = sigmoid(sb[k * 5 + 4]);
+                (px, py, sb[k * 5 + 2] * scale_scr, vis.min(pres))
+            } else {
+                (img_w * 0.5, img_h * 0.5, 0.0, conf)
+            };
+            world_33[k] = Point::new(rx, ry, wz, k_conf * conf.clamp(0.0, 1.0));
+            screen_33[k] = Point::new(sx, sy, sz, k_conf * conf.clamp(0.0, 1.0));
+        }
+
+        if conf >= 0.35 {
+            self.last_good_world = Some(world_33);
+        }
+        Ok((world_33, scr_raw.map(|_| screen_33)))
+    }
+
+    fn detect_hands_3d(
+        &mut self,
+        img: &RgbImage,
+        img_w: f32,
+        img_h: f32,
+    ) -> Result<Vec<([Point; 21], bool)>> {
+        let Some(ref mut palm_det) = self.palm_det else {
+            return Ok(Vec::new());
+        };
+        let Some(ref mut hand_lm) = self.hand_landmarker else {
+            return Ok(Vec::new());
+        };
+
+        let (hwc, pad_x, pad_y, det_scale) = letterbox_rgb_hwc(img, 192, 192, [0.0, 0.0, 0.0]);
+        let mut nhwc = Vec::with_capacity(192 * 192 * 3);
+        for [r, g, b] in hwc {
+            nhwc.push(r / 255.0);
+            nhwc.push(g / 255.0);
+            nhwc.push(b / 255.0);
+        }
+        let palm_in = ort::value::Tensor::from_array(([1, 192, 192, 3], nhwc))?;
+        let palm_out = palm_det.run(ort::inputs![palm_in])?;
+        let (s0, d0) = palm_out[0].try_extract_tensor::<f32>()?;
+        let (_s1, d1) = palm_out[1].try_extract_tensor::<f32>()?;
+        let (scores, regs) = if s0.last() == Some(&1) { (d0, d1) } else { (d1, d0) };
+
+        let max_dim = img_w.max(img_h);
+        let pad_px_x = pad_x / det_scale;
+        let pad_px_y = pad_y / det_scale;
+
+        let mut boxes = Vec::new();
+        let mut palms = Vec::new();
+        for (i, &(ax, ay)) in self.palm_anchors.iter().enumerate() {
+            let score = sigmoid(scores[i]);
+            if score < 0.5 {
+                continue;
+            }
+            let r = &regs[i * 18..(i + 1) * 18];
+            let cx = (r[0] / 192.0 + ax) * max_dim - pad_px_x;
+            let cy = (r[1] / 192.0 + ay) * max_dim - pad_px_y;
+            let bw = (r[2] / 192.0) * max_dim;
+            let bh = (r[3] / 192.0) * max_dim;
+            let p0 = Vec2::new(
+                (r[4] / 192.0 + ax) * max_dim - pad_px_x,
+                (r[5] / 192.0 + ay) * max_dim - pad_px_y,
+            ); // palm base
+            let p2 = Vec2::new(
+                (r[8] / 192.0 + ax) * max_dim - pad_px_x,
+                (r[9] / 192.0 + ay) * max_dim - pad_px_y,
+            ); // middle MCP
+            boxes.push(BoundingBox::from_xyxy(
+                cx - bw * 0.5,
+                cy - bh * 0.5,
+                cx + bw * 0.5,
+                cy + bh * 0.5,
+                score,
+            ));
+            palms.push((Vec2::new(cx, cy), bw.max(bh), p0, p2));
+        }
+
+        let keep = nms_boxes(&mut boxes, 0.3);
+        let mut results = Vec::new();
+        for idx in keep.into_iter().take(2) {
+            let (center, palm_sz, p0, p2) = palms[idx];
+            let delta = p2 - p0;
+            let up_dir = if delta.length() > 1e-3 {
+                delta / delta.length()
+            } else {
+                Vec2::new(0.0, -1.0)
+            };
+            let shift_center = center + up_dir * (palm_sz * 0.5);
+            let crop_side = (palm_sz * 2.6).max(48.0);
+            let angle_rad = std::f32::consts::FRAC_PI_2 - (-up_dir.y).atan2(up_dir.x);
+            let crop = extract_rotated_crop_rgb(
+                img,
+                [shift_center.x, shift_center.y],
+                [crop_side, crop_side],
+                -angle_rad,
+                [224, 224],
+            );
+            let mut h_in_buf = Vec::with_capacity(224 * 224 * 3);
+            for [r, g, b] in crop {
+                h_in_buf.push(r / 255.0);
+                h_in_buf.push(g / 255.0);
+                h_in_buf.push(b / 255.0);
+            }
+            let h_in = ort::value::Tensor::from_array(([1, 224, 224, 3], h_in_buf))?;
+            let h_out = hand_lm.run(ort::inputs![h_in])?;
+
+            // mp_hand_cv outputs: Identity(63 screen), Identity_1(1 conf), Identity_2(1 handedness), Identity_3(63 world)
+            let (_, conf_d) = h_out[1].try_extract_tensor::<f32>()?;
+            let (_, hand_d) = h_out[2].try_extract_tensor::<f32>()?;
+            let (_, w_d) = h_out[3].try_extract_tensor::<f32>()?;
+            let conf = conf_d[0];
+            if conf < 0.45 {
+                continue;
+            }
+            let is_right = hand_d[0] >= 0.5;
+            let right_axis = Vec2::new(-up_dir.y, up_dir.x);
+            let down_axis = Vec2::new(-up_dir.x, -up_dir.y);
+
+            let mut world_21 = [Point::zero(); 21];
+            for k in 0..21 {
+                let wx = w_d[k * 3];
+                let wy = w_d[k * 3 + 1];
+                let wz = w_d[k * 3 + 2];
+                // Flip from MediaPipe image(+x right, +y down, +z away) to Mixamo Y-up(+x, -y, -z)
+                let sx = right_axis.x * wx + down_axis.x * wy;
+                let sy = right_axis.y * wx + down_axis.y * wy;
+                world_21[k] = Point::new(sx, -sy, -wz, conf);
+            }
+            results.push((world_21, is_right));
+        }
+        Ok(results)
+    }
+
+    fn detect_face_mesh(
+        &mut self,
+        img: &RgbImage,
+        img_w: f32,
+        img_h: f32,
+        head_hint: Option<(f32, f32, f32)>,
+    ) -> Result<Option<FaceMeshResult>> {
+        let Some(ref mut face_det) = self.face_det else {
+            return Ok(None);
+        };
+        let Some(ref mut face_mesh) = self.face_mesh else {
+            return Ok(None);
+        };
+
+        let (hwc, pad_x, pad_y, det_scale) = letterbox_rgb_hwc(img, 128, 128, [127.5, 127.5, 127.5]);
+        let mut nhwc = Vec::with_capacity(128 * 128 * 3);
+        for [r, g, b] in hwc {
+            nhwc.push(r / 127.5 - 1.0);
+            nhwc.push(g / 127.5 - 1.0);
+            nhwc.push(b / 127.5 - 1.0);
+        }
+        let fd_in = ort::value::Tensor::from_array(([1, 128, 128, 3], nhwc))?;
+        let fd_out = face_det.run(ort::inputs![fd_in])?;
+        let (s0, d0) = fd_out[0].try_extract_tensor::<f32>()?;
+        let (_s1, d1) = fd_out[1].try_extract_tensor::<f32>()?;
+        let (scores, regs) = if s0.last() == Some(&1) { (d0, d1) } else { (d1, d0) };
+
+        let max_dim = img_w.max(img_h);
+        let pad_px_x = pad_x / det_scale;
+        let pad_px_y = pad_y / det_scale;
+        let mut best: Option<(f32, f32, f32, f32)> = None;
+        for (i, &(ax, ay)) in self.face_anchors.iter().enumerate() {
+            let sc = sigmoid(scores[i]);
+            if sc < 0.35 || best.map(|b| b.0).unwrap_or(0.0) >= sc {
+                continue;
+            }
+            let r = &regs[i * 16..(i + 1) * 16];
+            let cx = (r[0] / 128.0 + ax) * max_dim - pad_px_x;
+            let cy = (r[1] / 128.0 + ay) * max_dim - pad_px_y;
+            let bw = (r[2] / 128.0) * max_dim;
+            let bh = (r[3] / 128.0) * max_dim;
+            best = Some((sc, cx, cy, bw.max(bh) * 1.5));
+        }
+
+        let candidates: Vec<(f32, f32, f32)> = best
+            .into_iter()
+            .map(|(_, cx, cy, side)| (cx, cy, side))
+            .chain(head_hint)
+            .collect();
+
+        for (fcx, fcy, fside) in candidates {
+            let crop = extract_rotated_crop_rgb(img, [fcx, fcy], [fside, fside], 0.0, [256, 256]);
+            let mut fm_buf = Vec::with_capacity(256 * 256 * 3);
+            for [r, g, b] in crop {
+                fm_buf.push(r / 255.0);
+                fm_buf.push(g / 255.0);
+                fm_buf.push(b / 255.0);
+            }
+            let fm_in = ort::value::Tensor::from_array(([1, 256, 256, 3], fm_buf))?;
+            let fm_out = face_mesh.run(ort::inputs![fm_in])?;
+
+            let mut lms_flat: Option<Vec<f32>> = None;
+            let mut face_conf = 0.0_f32;
+            for (_, v) in fm_out.iter() {
+                if let Ok((sh, d)) = v.try_extract_tensor::<f32>() {
+                    if d.len() >= 1404 {
+                        lms_flat = Some(d.to_vec());
+                    } else if sh.len() == 2 && d.len() == 1 {
+                        face_conf = d[0];
+                    }
+                }
+            }
+            if face_conf < 0.3 {
+                continue;
+            }
+            let Some(flat) = lms_flat else {
+                continue;
+            };
+            let n_pts = flat.len() / 3;
+            let pts: Vec<[f32; 3]> = (0..n_pts)
+                .map(|i| {
+                    [
+                        flat[i * 3] / 256.0,
+                        flat[i * 3 + 1] / 256.0,
+                        flat[i * 3 + 2] / 256.0,
+                    ]
+                })
+                .collect();
+            let shapes = compute_geometric_blendshapes(&pts);
+            return Ok(Some((pts, shapes)));
+        }
+        Ok(None)
+    }
+}
+
+fn compute_geometric_blendshapes(pts: &[[f32; 3]]) -> Vec<(String, f32)> {
+    if pts.len() < 468 {
+        return Vec::new();
+    }
+    let dist = |a: usize, b: usize| -> f32 {
+        let dx = pts[a][0] - pts[b][0];
+        let dy = pts[a][1] - pts[b][1];
+        let dz = pts[a][2] - pts[b][2];
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    };
+    let face_h = dist(10, 152).max(1e-4);
+    let eye_span = dist(33, 263).max(1e-4);
+
+    let jaw_open = ((dist(13, 14) / face_h - 0.02) / 0.22).clamp(0.0, 1.0);
+    let mouth_smile = ((dist(61, 291) / eye_span - 0.48) / 0.25).clamp(0.0, 1.0);
+    let l_eye_h = dist(159, 145) / dist(33, 133).max(1e-4);
+    let r_eye_h = dist(386, 374) / dist(362, 263).max(1e-4);
+    let eye_blink_left = (1.0 - (l_eye_h - 0.12) / 0.18).clamp(0.0, 1.0);
+    let eye_blink_right = (1.0 - (r_eye_h - 0.12) / 0.18).clamp(0.0, 1.0);
+    let brow_up = (((dist(105, 159) + dist(334, 386)) * 0.5 / face_h - 0.09) / 0.06).clamp(0.0, 1.0);
+
+    vec![
+        ("jawOpen".to_string(), jaw_open),
+        ("mouthSmile".to_string(), mouth_smile),
+        ("eyeBlinkLeft".to_string(), eye_blink_left),
+        ("eyeBlinkRight".to_string(), eye_blink_right),
+        ("browInnerUp".to_string(), brow_up),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mediapipe_face_and_pose_real_sample() {
+        let model_dir = Path::new("models");
+        let img = image::open("ref/docs/samples/motion-capture.jpg")
+            .expect("open sample jpg")
+            .to_rgb8();
+        let mut pipe = MediaPipePipeline::load(
+            model_dir,
+            ExecutionBackend::Cpu,
+            MediaPipePoseVariant::Full,
+            true,
+            true,
+        )
+        .unwrap();
+        let rig = MixamoRig::default();
+        let pose = pipe.process_frame(&img, &rig, 0, 0.0, true, true).unwrap();
+        println!(
+            "MP real sample: conf={:.3}, root={:?}, face_pts={:?}, blendshapes={:?}",
+            pose.confidence,
+            pose.root_pos,
+            pose.face_landmarks.as_ref().map(|v| v.len()),
+            pose.face_blendshapes,
+        );
+        assert!(pose.confidence > 0.3);
+        assert_eq!(pose.face_landmarks.as_ref().map(|v| v.len()), Some(478));
+    }
+}

@@ -9,12 +9,17 @@ pub struct PipelineConfig {
     pub input_source: String,
     pub output_path: String,
     pub fps: f64,
+    pub model_dir: String,
     pub execution_backend: String,
+    pub inference_backend: String,
+    pub mediapipe_pose: String,
+    pub mediapipe_hand: bool,
+    pub mediapipe_face: bool,
+    pub hmr_model: String,
     pub body_ik_enabled: bool,
     pub hand_ik_enabled: bool,
     pub foot_lock_enabled: bool,
-    pub filter_min_cutoff: f32,
-    pub filter_beta: f32,
+    pub filter_strength: f64,
 }
 
 impl Default for PipelineConfig {
@@ -23,34 +28,27 @@ impl Default for PipelineConfig {
             input_source: "synthetic:30:640x480".to_string(),
             output_path: "output.fbx".to_string(),
             fps: 30.0,
-            execution_backend: "cpu".to_string(),
+            model_dir: "models".to_string(),
+            execution_backend: "cuda".to_string(),
+            inference_backend: "rtmpose".to_string(),
+            mediapipe_pose: "full".to_string(),
+            mediapipe_hand: true,
+            mediapipe_face: false,
+            hmr_model: "pear".to_string(),
             body_ik_enabled: true,
             hand_ik_enabled: true,
             foot_lock_enabled: true,
-            filter_min_cutoff: 1.0,
-            filter_beta: 0.007,
+            filter_strength: 50.0,
         }
     }
 }
 
 impl PipelineConfig {
-    /// Loads configuration from JSON file or returns production defaults.
     pub fn load_or_default(path: &Path) -> Self {
-        if path.exists() {
-            if let Ok(content) = std::fs::read_to_string(path) {
-                if let Ok(cfg) = serde_json::from_str(&content) {
-                    return cfg;
-                }
-            }
-        }
-        Self::default()
-    }
-
-    /// Persists configuration parameters to disk.
-    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        let serialized = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, serialized)?;
-        Ok(())
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|content| serde_json::from_str(&content).ok())
+            .unwrap_or_default()
     }
 }
 
@@ -59,10 +57,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_pipeline_config_serialization() {
-        let cfg = PipelineConfig::default();
-        let serialized = serde_json::to_string(&cfg).expect("Failed to serialize");
-        let deserialized: PipelineConfig = serde_json::from_str(&serialized).expect("Failed to deserialize");
-        assert_eq!(cfg, deserialized);
+    fn test_pipeline_config_serialization_and_load() {
+        let cfg = PipelineConfig {
+            fps: 60.0,
+            inference_backend: "mediapipe".to_string(),
+            ..Default::default()
+        };
+        let path = std::env::temp_dir().join("test_kinara_cfg_v2.json");
+        std::fs::write(&path, serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(PipelineConfig::load_or_default(&path), cfg);
+        let _ = std::fs::remove_file(path);
     }
 }
