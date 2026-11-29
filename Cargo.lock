@@ -1861,6 +1861,7 @@ dependencies = [
  "clap",
  "eframe",
  "ffmpeg-sidecar",
+ "flate2",
  "glam",
  "image",
  "ort",
