@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::path::Path;
 
-use crate::skeleton::{canonical_rest_22, MixamoRig, PoseFrame, BODY_BONE_COUNT, BONE_COUNT};
+use crate::skeleton::{MixamoRig, PoseFrame, BODY_BONE_COUNT, BONE_COUNT};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CanonicalFrame {
@@ -114,11 +114,6 @@ impl CanonicalClip {
         }
         Ok(clip)
     }
-}
-
-pub fn default_clip_from_frames(frames: &[PoseFrame], fps: f64, backend: &str) -> CanonicalClip {
-    let rig = MixamoRig::from_rest_22(&canonical_rest_22());
-    CanonicalClip::from_frames(&rig, frames, fps, backend)
 }
 
 #[cfg(test)]

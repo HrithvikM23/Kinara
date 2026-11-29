@@ -138,21 +138,8 @@ fn mat3_to_dmat3(m: glam::Mat3) -> DMat3 {
 /// Converts a proper 3x3 rotation matrix to extrinsic `xyz` (intrinsic `ZYX`) Euler radians
 /// matching `scipy.spatial.transform.Rotation.as_euler('xyz')`.
 pub fn mat3_to_euler_xyz_rad(m: DMat3) -> DVec3 {
-    let sy = (-m.x_axis.z).clamp(-1.0, 1.0);
-    let y = sy.asin();
-    let cy = y.cos();
-    if cy.abs() > 1e-6 {
-        let x = m.y_axis.z.atan2(m.z_axis.z);
-        let z = m.x_axis.y.atan2(m.x_axis.x);
-        DVec3::new(x, y, z)
-    } else {
-        let x = if m.x_axis.z < 0.0 {
-            m.y_axis.x.atan2(m.y_axis.y)
-        } else {
-            (-m.y_axis.x).atan2(m.y_axis.y)
-        };
-        DVec3::new(x, y, 0.0)
-    }
+    let (z, y, x) = m.to_euler(EulerRot::ZYX);
+    DVec3::new(x, y, z)
 }
 
 pub fn euler_xyz_rad_to_mat3(euler: DVec3) -> DMat3 {

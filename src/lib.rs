@@ -1,4 +1,3 @@
-pub mod config;
 pub mod export;
 pub mod inference;
 pub mod network;

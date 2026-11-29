@@ -112,22 +112,6 @@ impl MotionInferenceSession {
         }
     }
 
-    pub fn infer_frame(
-        &mut self,
-        img: &RgbImage,
-        rig: &MixamoRig,
-        frame_index: usize,
-        timestamp: f64,
-        body_ik: bool,
-        hand_ik: bool,
-    ) -> Result<PoseFrame> {
-        match self {
-            Self::Rtmpose(p) => p.process_frame(img, rig, frame_index, timestamp, body_ik, hand_ik),
-            Self::MediaPipe(m) => m.process_frame(img, rig, frame_index, timestamp, body_ik, hand_ik),
-            Self::Hmr(h) => h.infer_frame(img, rig, frame_index, timestamp),
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn infer_people(
         &mut self,

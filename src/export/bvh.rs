@@ -29,17 +29,6 @@ const ALL_ORDERS: [EulerOrder; 6] = [
 ];
 
 impl EulerOrder {
-    fn axes(self) -> [usize; 3] {
-        match self {
-            Self::XYZ => [0, 1, 2],
-            Self::XZY => [0, 2, 1],
-            Self::YXZ => [1, 0, 2],
-            Self::YZX => [1, 2, 0],
-            Self::ZXY => [2, 0, 1],
-            Self::ZYX => [2, 1, 0],
-        }
-    }
-
     fn channel_names(self) -> [&'static str; 3] {
         match self {
             Self::XYZ => ["Xrotation", "Yrotation", "Zrotation"],
@@ -65,23 +54,8 @@ impl EulerOrder {
 
 /// Extracts intrinsic Tait-Bryan Euler radians `(alpha, beta, gamma)` matching `scipy`'s uppercase order.
 pub fn mat3_to_intrinsic_euler(m: DMat3, order: EulerOrder) -> DVec3 {
-    let [i, j, k] = order.axes();
-    let even = (i == 0 && j == 1) || (i == 1 && j == 2) || (i == 2 && j == 0);
-    let sign = if even { 1.0 } else { -1.0 };
-
-    // Index helper: entry (row, col) on column-major DMat3
-    let elem = |r: usize, c: usize| -> f64 { m.col(c).to_array()[r] };
-
-    let b = (sign * elem(i, k)).clamp(-1.0, 1.0).asin();
-    let cb = b.cos();
-    if cb.abs() > 1e-6 {
-        let a = (-sign * elem(j, k)).atan2(elem(k, k));
-        let c = (-sign * elem(i, j)).atan2(elem(i, i));
-        DVec3::new(a, b, c)
-    } else {
-        let a = (sign * elem(j, i)).atan2(elem(j, j));
-        DVec3::new(a, b, 0.0)
-    }
+    let (a, b, c) = m.to_euler(order.glam_rot());
+    DVec3::new(a, b, c)
 }
 
 pub fn intrinsic_euler_to_mat3(e: DVec3, order: EulerOrder) -> DMat3 {
