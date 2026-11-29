@@ -9,7 +9,7 @@ import bpy
 from mathutils import Matrix
 
 from .constants import (
-    ACTOR, BONE_INDEX, COLLECTION, OWNER, PoseError, REGISTRY_PREFIX, SKELETON
+    ACTOR, BONE_INDEX, COLLECTION, MAX_BONES, OWNER, PoseError, REGISTRY_PREFIX, SKELETON
 )
 
 
@@ -66,7 +66,7 @@ def matrix(values):
 class RigTarget:
     def __init__(self, context, schema):
         bones = schema['bones']
-        if not 1 <= len(bones) <= 128:
+        if not 1 <= len(bones) <= MAX_BONES:
             raise ValueError('Unsupported skeleton description')
         names, parents, binds = [], [], []
         for index, bone in enumerate(bones):

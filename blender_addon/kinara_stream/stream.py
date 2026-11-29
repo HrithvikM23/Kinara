@@ -9,7 +9,7 @@ import bpy # type: ignore
 
 from .bake import BakeJob
 from .constants import (
-    ACTOR, ACTOR_FRAME, ACTOR_ID_BYTES, LIMIT, MAX_ACTORS, MAX_BAD_FRAMES, OWNER,
+    ACTOR, ACTOR_FRAME, ACTOR_ID_BYTES, LIMIT, MAX_ACTORS, MAX_BAD_FRAMES, MAX_BONES, OWNER,
     PoseError, RECOVERABLE, SELECTION_COUNT, SKELETON, SNAPSHOT,
 )
 from .rig import canonical_rigs, RigTarget, valid_actor_id
@@ -251,7 +251,7 @@ class Receiver:
                     slot = schema['slot']
                     if (schema['version'] != 2 or type(slot) is not int or not 1 <= slot <= MAX_ACTORS
                             or not valid_actor_id(schema['actor'])
-                            or not isinstance(schema['name'], str) or not 1 <= len(schema['bones']) <= 128):
+                            or not isinstance(schema['name'], str) or not 1 <= len(schema['bones']) <= MAX_BONES):
                         raise ValueError('Invalid stream rig declaration.')
                     schema['actor'] = schema['actor'].lower()
                     self.schemas[slot] = schema

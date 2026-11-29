@@ -8,6 +8,7 @@ ACTOR_FRAME = struct.Struct('<II')
 SELECTION_COUNT = struct.Struct('<H')
 ACTOR_ID_BYTES = 32
 MAX_ACTORS = 128
+MAX_BONES = 256
 MAX_BAKE_FRAMES = 36000
 MAX_BAD_FRAMES = 60          # consecutive snapshots with an unusable pose before disconnecting
 COLLECTION = 'Kinara Stream'
