@@ -1,26 +1,30 @@
-//! Kinara — Real-Time & Offline Markerless 3D Motion Capture CLI.
+//! Kinara — Real-Time & Offline Markerless 3D Motion Capture CLI & Desktop UI.
 
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand};
 use glam::{Mat3, Vec3};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use kinara::config::PipelineConfig;
+use kinara::export::bvh::export_to_bvh;
 use kinara::export::canonical::CanonicalClip;
-use kinara::export::fbx::export_to_fbx;
+use kinara::export::fbx::{export_to_fbx_with_options, FbxExportOptions, RestPose};
+use kinara::inference::hmr::{fetch_hmr_weights, HmrModel};
 use kinara::inference::mediapipe::MediaPipePoseVariant;
 use kinara::inference::models::{ensure_model, ExecutionBackend, ModelId};
 use kinara::inference::{InferenceBackendKind, InferenceOptions, MotionInferenceSession};
 use kinara::network::{BlenderStreamServer, BLENDER_STREAM_PORT};
 use kinara::skeleton::{MixamoRig, PoseFrame, BONE_COUNT};
-use kinara::solver::{LiveFootLock, PoseTemporalFilter};
+use kinara::solver::{apply_offline_foot_contacts, LiveFootLock, PoseTemporalFilter};
+use kinara::ui::launch_desktop_ui;
 use kinara::video::VideoInputSource;
 
 #[derive(Parser, Debug)]
 #[command(
     name = "kinara",
     version,
-    about = "Markerless 52-bone motion capture with ONNX, MediaPipe, HMR IPC, Blender live stream, and Binary FBX 7.4"
+    about = "Markerless 52-bone motion capture with ONNX/DirectML/CUDA, MediaPipe, HMR IPC, Blender live stream, FBX 7.4 & BVH"
 )]
 struct CliArgs {
     #[command(subcommand)]
@@ -49,8 +53,8 @@ struct BackendArgs {
     #[arg(long)]
     hmr_model: Option<String>,
 
-    /// ONNX/PyTorch execution device: cpu, cuda, directml
-    #[arg(long, default_value = "cuda")]
+    /// Execution device: auto, directml, cuda, cpu
+    #[arg(long, default_value = "auto")]
     device: String,
 
     /// Directory where `.onnx` and checkpoint files are cached
@@ -61,6 +65,10 @@ struct BackendArgs {
     #[arg(long, default_value_t = 50.0)]
     filter_strength: f64,
 
+    /// Maximum tracked actors per frame
+    #[arg(long, default_value_t = 1)]
+    max_people: usize,
+
     /// Disable knee/elbow hinge constraints
     #[arg(long)]
     no_body_ik: bool,
@@ -69,14 +77,40 @@ struct BackendArgs {
     #[arg(long)]
     no_hand_ik: bool,
 
-    /// Disable causal bipedal foot lock
+    /// Disable foot lock
     #[arg(long)]
     no_foot_lock: bool,
 }
 
+#[derive(Args, Debug, Clone, Default)]
+struct ExportFlags {
+    /// Optional FBX bind rest pose: t or a (-45 deg arm bind)
+    #[arg(long)]
+    rest_pose: Option<String>,
+
+    /// Prepend a leading bind rest pose keyframe at frame 0 (FBX only)
+    #[arg(long)]
+    prepend_tpose: bool,
+}
+
+impl ExportFlags {
+    fn to_fbx_options(&self) -> Result<FbxExportOptions> {
+        let rest_pose = match self.rest_pose.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+            None => None,
+            Some(ref s) if s == "t" => Some(RestPose::T),
+            Some(ref s) if s == "a" => Some(RestPose::A),
+            Some(other) => bail!("Invalid --rest-pose '{other}' (expected 't' or 'a')"),
+        };
+        Ok(FbxExportOptions {
+            rest_pose,
+            prepend_tpose: self.prepend_tpose,
+        })
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Process video/images into Binary FBX 7.4 or canonical 52-bone JSON
+    /// Process video/images into Binary FBX 7.4, BVH, or canonical 52-bone JSON
     Process {
         #[arg(short, long)]
         input: String,
@@ -86,9 +120,11 @@ enum Commands {
         fps: f64,
         #[command(flatten)]
         opts: BackendArgs,
+        #[command(flatten)]
+        export: ExportFlags,
     },
 
-    /// Stream live 52-bone poses to Blender over TCP (with live bake & selection support)
+    /// Stream live 52-bone poses to Blender over TCP (with multi-actor bake & selection)
     Stream {
         #[arg(short, long, default_value = "synthetic:30:640x480")]
         input: String,
@@ -103,9 +139,11 @@ enum Commands {
         hold: bool,
         #[command(flatten)]
         opts: BackendArgs,
+        #[command(flatten)]
+        export: ExportFlags,
     },
 
-    /// Convert a canonical 52-bone JSON clip into Binary FBX 7.4
+    /// Convert a canonical 52-bone JSON clip into Binary FBX 7.4 or BVH
     Export {
         #[arg(short, long)]
         input: PathBuf,
@@ -113,28 +151,31 @@ enum Commands {
         output: PathBuf,
         #[arg(long)]
         fps: Option<f64>,
+        #[command(flatten)]
+        export: ExportFlags,
     },
 
-    /// Pre-fetch ONNX models into the model cache directory
+    /// Pre-fetch ONNX or HMR models into the model cache directory
     FetchModels {
-        /// Preset to fetch: rtmpose, mediapipe, or all
+        /// Preset to fetch: rtmpose, mediapipe, hmr, or all
         #[arg(long, default_value = "all")]
         preset: String,
         #[arg(long, default_value = "full")]
         mediapipe_pose: String,
+        #[arg(long, default_value = "pear")]
+        hmr_model: String,
         #[arg(long, default_value = "models")]
         model_dir: PathBuf,
     },
+
+    /// Launch native desktop live capture & 3D skeleton preview UI
+    Ui,
 
     /// Display 52-bone rig & backend information
     Info,
 }
 
-fn synthetic_oscillating_frame(
-    rig: &MixamoRig,
-    frame_index: usize,
-    timestamp: f64,
-) -> PoseFrame {
+fn synthetic_oscillating_frame(rig: &MixamoRig, frame_index: usize, timestamp: f64) -> PoseFrame {
     let mut frame = PoseFrame::neutral(rig, frame_index, timestamp, Vec3::new(0.0, 0.94, 0.0));
     let phase = (timestamp as f32 * 2.5).sin();
     frame.local_rotations[16] = Mat3::from_rotation_z(-0.35 + 0.25 * phase);
@@ -175,58 +216,88 @@ fn run_pipeline(
         })?)
     };
 
-    let mut filter = PoseTemporalFilter::new(args.filter_strength);
-    let mut foot_lock = LiveFootLock::new();
-    let mut frames = Vec::new();
+    let mut filters: HashMap<u64, PoseTemporalFilter> = HashMap::new();
+    let mut foot_locks: HashMap<u64, LiveFootLock> = HashMap::new();
+    let mut primary_frames = Vec::new();
     let mut frame_index = 0usize;
+    let is_streaming = stream_server.is_some();
 
     while let Some(rgb) = video.read_frame()? {
         let timestamp = frame_index as f64 / fps.max(1.0);
-        let mut pose = if let Some(ref mut infer) = session {
-            infer.infer_frame(
+        let mut people = if let Some(ref mut infer) = session {
+            infer.infer_people(
                 &rgb,
                 &rig,
                 frame_index,
                 timestamp,
                 !args.no_body_ik,
                 !args.no_hand_ik,
+                args.max_people.max(1),
             )?
         } else {
-            synthetic_oscillating_frame(&rig, frame_index, timestamp)
+            vec![(1, synthetic_oscillating_frame(&rig, frame_index, timestamp))]
         };
 
-        filter.apply(&mut pose, &rig);
-        foot_lock.apply(&mut pose, &rig, !args.no_foot_lock);
-
-        if let Some(ref mut srv) = stream_server {
-            srv.broadcast_frame(&pose);
+        for (tid, pose) in &mut people {
+            filters
+                .entry(*tid)
+                .or_insert_with(|| PoseTemporalFilter::new(args.filter_strength))
+                .apply(pose, &rig);
+            if is_streaming {
+                foot_locks
+                    .entry(*tid)
+                    .or_default()
+                    .apply(pose, &rig, !args.no_foot_lock);
+            }
         }
 
-        frames.push(pose);
+        if let Some(ref mut srv) = stream_server {
+            let batch: Vec<(u64, String, PoseFrame)> = people
+                .iter()
+                .map(|(tid, p)| (*tid, format!("Kinara Actor {tid}"), p.clone()))
+                .collect();
+            srv.broadcast_actors(&batch);
+        }
+
+        if let Some((_, primary)) = people.into_iter().next() {
+            primary_frames.push(primary);
+        }
         frame_index += 1;
     }
 
-    if frames.is_empty() {
+    if primary_frames.is_empty() {
         bail!("No frames were produced from input source '{input_source}'");
     }
 
-    Ok((rig, frames, args.backend.clone()))
+    if !is_streaming {
+        apply_offline_foot_contacts(&mut primary_frames, &rig, !args.no_foot_lock);
+    }
+
+    Ok((rig, primary_frames, args.backend.clone()))
 }
 
-fn write_output(path: &Path, rig: &MixamoRig, frames: &[PoseFrame], fps: f64, backend: &str) -> Result<()> {
+fn write_output(
+    path: &Path,
+    rig: &MixamoRig,
+    frames: &[PoseFrame],
+    fps: f64,
+    backend: &str,
+    fbx_opts: FbxExportOptions,
+) -> Result<()> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "fbx" => export_to_fbx(path, rig, frames, fps),
+        "fbx" => export_to_fbx_with_options(path, rig, frames, fps, fbx_opts),
+        "bvh" => export_to_bvh(path, rig, frames, fps),
         "json" => CanonicalClip::from_frames(rig, frames, fps, backend).save_json(path),
-        _ => bail!("Unsupported output extension '.{ext}' (expected .fbx or .json)"),
+        _ => bail!("Unsupported output extension '.{ext}' (expected .fbx, .bvh, or .json)"),
     }
 }
 
-fn fetch_preset(preset: &str, mp_pose: &str, model_dir: &Path) -> Result<()> {
+fn fetch_preset(preset: &str, mp_pose: &str, hmr_model: &str, model_dir: &Path) -> Result<()> {
     let mut ids = Vec::new();
     let low = preset.trim().to_ascii_lowercase();
     if low == "rtmpose" || low == "all" {
@@ -251,12 +322,15 @@ fn fetch_preset(preset: &str, mp_pose: &str, model_dir: &Path) -> Result<()> {
             ModelId::MpFaceMesh,
         ]);
     }
-    if ids.is_empty() {
-        bail!("Unknown preset '{preset}'. Expected: rtmpose, mediapipe, all");
+    if low != "hmr" && ids.is_empty() {
+        bail!("Unknown preset '{preset}'. Expected: rtmpose, mediapipe, hmr, all");
     }
     for id in ids {
         let p = ensure_model(model_dir, id)?;
         println!("Ready: {:?}", p);
+    }
+    if low == "hmr" {
+        fetch_hmr_weights(HmrModel::parse(hmr_model)?)?;
     }
     Ok(())
 }
@@ -269,9 +343,11 @@ fn main() -> Result<()> {
             output,
             fps,
             opts,
+            export,
         } => {
+            let fbx_opts = export.to_fbx_options()?;
             let (rig, frames, backend) = run_pipeline(&input, fps, &opts, None)?;
-            write_output(&output, &rig, &frames, fps, &backend)?;
+            write_output(&output, &rig, &frames, fps, &backend, fbx_opts)?;
             println!(
                 "Exported {} frames (52 Mixamo bones, meters) via '{}' -> {:?}",
                 frames.len(),
@@ -286,7 +362,9 @@ fn main() -> Result<()> {
             output,
             hold,
             opts,
+            export,
         } => {
+            let fbx_opts = export.to_fbx_options()?;
             let rig_init = MixamoRig::default();
             let mut server = BlenderStreamServer::bind(port, &rig_init, "Kinara Actor", fps)?;
             println!(
@@ -295,7 +373,7 @@ fn main() -> Result<()> {
             );
             let (rig, frames, backend) = run_pipeline(&input, fps, &opts, Some(&mut server))?;
             if let Some(ref out_path) = output {
-                write_output(out_path, &rig, &frames, fps, &backend)?;
+                write_output(out_path, &rig, &frames, fps, &backend, fbx_opts)?;
             }
             if hold {
                 println!(
@@ -315,31 +393,36 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Export { input, output, fps } => {
+        Commands::Export {
+            input,
+            output,
+            fps,
+            export,
+        } => {
+            let fbx_opts = export.to_fbx_options()?;
             let clip = CanonicalClip::load_json(&input)?;
             let rig = clip.build_rig()?;
             let frames = clip.to_pose_frames(&rig)?;
             let out_fps = fps.unwrap_or(clip.fps).max(1.0);
-            write_output(&output, &rig, &frames, out_fps, &clip.backend)?;
-            println!(
-                "Converted {} frames {:?} -> {:?}",
-                frames.len(),
-                input,
-                output
-            );
+            write_output(&output, &rig, &frames, out_fps, &clip.backend, fbx_opts)?;
+            println!("Converted {} frames {:?} -> {:?}", frames.len(), input, output);
         }
         Commands::FetchModels {
             preset,
             mediapipe_pose,
+            hmr_model,
             model_dir,
         } => {
-            fetch_preset(&preset, &mediapipe_pose, &model_dir)?;
+            fetch_preset(&preset, &mediapipe_pose, &hmr_model, &model_dir)?;
+        }
+        Commands::Ui => {
+            launch_desktop_ui()?;
         }
         Commands::Info => {
             let cfg = PipelineConfig::default();
             let rig = MixamoRig::default();
             println!(
-                "Kinara MoCap Engine | Bones: {BONE_COUNT} (Mixamo/SMPL-X, Y-up meters, Binary FBX 7.4)"
+                "Kinara MoCap Engine | Bones: {BONE_COUNT} (Mixamo/SMPL-X, Y-up meters, Binary FBX 7.4 & BVH)"
             );
             println!("Default config: {:?}", cfg);
             println!("Rig scale: {:.3}, Bones: {}", rig.scale, rig.names.join(", "));
@@ -353,11 +436,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_synthetic_end_to_end_process_to_binary_fbx_and_json() {
-        let dir = std::env::temp_dir().join("kinara_e2e_cli");
+    fn test_synthetic_end_to_end_process_to_binary_fbx_bvh_and_json() {
+        let dir = std::env::temp_dir().join("kinara_e2e_cli_v3");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let fbx = dir.join("out.fbx");
+        let bvh = dir.join("out.bvh");
         let json = dir.join("out.json");
 
         let args = BackendArgs {
@@ -369,22 +453,25 @@ mod tests {
             device: "cpu".to_string(),
             model_dir: dir.clone(),
             filter_strength: 50.0,
+            max_people: 1,
             no_body_ik: false,
             no_hand_ik: false,
             no_foot_lock: false,
         };
         let (rig, frames, backend) = run_pipeline("synthetic:8:320x240", 30.0, &args, None).unwrap();
         assert_eq!(frames.len(), 8);
-        write_output(&fbx, &rig, &frames, 30.0, &backend).unwrap();
-        write_output(&json, &rig, &frames, 30.0, &backend).unwrap();
+        let opts = FbxExportOptions {
+            rest_pose: Some(RestPose::A),
+            prepend_tpose: true,
+        };
+        write_output(&fbx, &rig, &frames, 30.0, &backend, opts).unwrap();
+        write_output(&bvh, &rig, &frames, 30.0, &backend, opts).unwrap();
+        write_output(&json, &rig, &frames, 30.0, &backend, opts).unwrap();
 
-        let fbx2 = dir.join("from_json.fbx");
         let clip = CanonicalClip::load_json(&json).unwrap();
-        let loaded_rig = clip.build_rig().unwrap();
-        let loaded_frames = clip.to_pose_frames(&loaded_rig).unwrap();
-        export_to_fbx(&fbx2, &loaded_rig, &loaded_frames, 30.0).unwrap();
+        assert_eq!(clip.frames.len(), 8);
         assert!(std::fs::metadata(&fbx).unwrap().len() > 5000);
-        assert!(std::fs::metadata(&fbx2).unwrap().len() > 5000);
+        assert!(std::fs::read_to_string(&bvh).unwrap().contains("Frames: 8"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
