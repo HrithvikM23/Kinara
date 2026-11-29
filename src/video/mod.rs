@@ -1,7 +1,5 @@
-//! Video ingestion, decoding, timeline editing, and frame streaming.
+//! Video ingestion and frame decoding.
 
 pub mod io;
-pub mod timeline;
 
 pub use io::*;
-pub use timeline::*;
