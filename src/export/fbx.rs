@@ -6,8 +6,7 @@
 
 use anyhow::{bail, Result};
 use glam::{DMat3, DMat4, DVec3, DVec4};
-use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::export::coords::{continuous_angles, mat3_to_euler_xyz_rad, ExportBinding};
@@ -296,8 +295,7 @@ pub fn export_to_fbx_with_options(
         }
     }
 
-    let file = File::create(path)?;
-    let mut out = BufWriter::new(file);
+    crate::export::atomic_write_file(path, |mut out| {
 
     out.write_all(FBX_MAGIC)?;
     out.write_all(&FBX_VERSION.to_le_bytes())?;
@@ -621,11 +619,11 @@ pub fn export_to_fbx_with_options(
         let mut rads: Vec<DVec3> = frames
             .iter()
             .map(|f| {
-                let w_j = dmat3_from_mat3(f.world_rotations[j]) * rest_frames[j];
+                let w_j = f.world_rotations[j].as_dmat3() * rest_frames[j];
                 let local = if p < 0 {
                     w_j
                 } else {
-                    let w_p = dmat3_from_mat3(f.world_rotations[p as usize]) * rest_frames[p as usize];
+                    let w_p = f.world_rotations[p as usize].as_dmat3() * rest_frames[p as usize];
                     w_p.transpose() * w_j
                 };
                 mat3_to_euler_xyz_rad(pre_t * local)
@@ -666,16 +664,8 @@ pub fn export_to_fbx_with_options(
     out.write_all(&FBX_VERSION.to_le_bytes())?;
     out.write_all(&[0u8; 120])?;
     out.write_all(&FBX_FOOTER_UUID_2)?;
-    out.flush()?;
     Ok(())
-}
-
-fn dmat3_from_mat3(m: glam::Mat3) -> DMat3 {
-    DMat3::from_cols(
-        m.x_axis.as_dvec3(),
-        m.y_axis.as_dvec3(),
-        m.z_axis.as_dvec3(),
-    )
+    })
 }
 
 #[cfg(test)]
@@ -696,7 +686,7 @@ mod tests {
         export_to_fbx(&path, &rig, &[f0.clone(), f1], 30.0).unwrap();
 
         let mut bytes = Vec::new();
-        File::open(&path).unwrap().read_to_end(&mut bytes).unwrap();
+        std::fs::File::open(&path).unwrap().read_to_end(&mut bytes).unwrap();
         assert!(bytes.starts_with(FBX_MAGIC));
         assert_eq!(&bytes[23..27], &FBX_VERSION.to_le_bytes());
         assert!(bytes.ends_with(&FBX_FOOTER_UUID_2));

@@ -4,7 +4,7 @@ use anyhow::{bail, Result};
 use glam::{Mat3, Vec3};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::{BufReader, BufWriter};
+use std::io::BufReader;
 use std::path::Path;
 
 use crate::skeleton::{MixamoRig, PoseFrame, BODY_BONE_COUNT, BONE_COUNT};
@@ -69,7 +69,11 @@ impl CanonicalClip {
                 self.rest_22.len()
             );
         }
-        let arr: [Vec3; BODY_BONE_COUNT] = self.rest_22.clone().try_into().unwrap();
+        let arr: [Vec3; BODY_BONE_COUNT] = self
+            .rest_22
+            .clone()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Expected {BODY_BONE_COUNT} body rest joints in canonical clip"))?;
         Ok(MixamoRig::from_rest_22(&arr))
     }
 
@@ -83,7 +87,11 @@ impl CanonicalClip {
                     cf.local_rotations.len()
                 );
             }
-            let local_rotations: [Mat3; BONE_COUNT] = cf.local_rotations.clone().try_into().unwrap();
+            let local_rotations: [Mat3; BONE_COUNT] = cf
+                .local_rotations
+                .clone()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("Frame {} expected {BONE_COUNT} bone rotations", cf.frame_index))?;
             let (world_positions, world_rotations) = rig.fk(cf.root_pos, &local_rotations);
             out.push(PoseFrame {
                 frame_index: cf.frame_index,
@@ -101,9 +109,10 @@ impl CanonicalClip {
     }
 
     pub fn save_json(&self, path: &Path) -> Result<()> {
-        let writer = BufWriter::new(File::create(path)?);
-        serde_json::to_writer_pretty(writer, self)?;
-        Ok(())
+        crate::export::atomic_write_file(path, |writer| {
+            serde_json::to_writer_pretty(writer, self)?;
+            Ok(())
+        })
     }
 
     pub fn load_json(path: &Path) -> Result<Self> {

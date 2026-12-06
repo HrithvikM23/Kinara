@@ -2,8 +2,7 @@
 
 use anyhow::{bail, Result};
 use glam::{DMat3, DQuat, DVec3, EulerRot};
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::Path;
 
 use crate::export::coords::{continuous_angles, ExportBinding};
@@ -158,78 +157,78 @@ pub fn export_to_bvh(path: &Path, rig: &MixamoRig, frames: &[PoseFrame], fps: f6
         );
     }
 
-    let mut out = BufWriter::new(File::create(path)?);
-    let mut dfs_order = Vec::with_capacity(BONE_COUNT);
+    crate::export::atomic_write_file(path, |out| {
+        let mut dfs_order = Vec::with_capacity(BONE_COUNT);
 
-    fn write_joint<W: Write>(
-        w: &mut W,
-        j: usize,
-        depth: usize,
-        binding: &ExportBinding,
-        orders: &[EulerOrder; BONE_COUNT],
-        dfs_order: &mut Vec<usize>,
-    ) -> Result<()> {
-        let pad = "  ".repeat(depth);
-        dfs_order.push(j);
-        let p = binding.parents[j];
-        let kw = if p < 0 { "ROOT" } else { "JOINT" };
-        writeln!(w, "{pad}{kw} {}", binding.names[j])?;
-        writeln!(w, "{pad}{{")?;
-        let offset = if p < 0 {
-            binding.rest[j]
-        } else {
-            binding.rest[j] - binding.rest[p as usize]
-        };
-        writeln!(
-            w,
-            "{pad}  OFFSET {:.9} {:.9} {:.9}",
-            offset.x, offset.y, offset.z
-        )?;
-        let ch = orders[j].channel_names();
-        if p < 0 {
+        fn write_joint<W: Write>(
+            w: &mut W,
+            j: usize,
+            depth: usize,
+            binding: &ExportBinding,
+            orders: &[EulerOrder; BONE_COUNT],
+            dfs_order: &mut Vec<usize>,
+        ) -> Result<()> {
+            let pad = "  ".repeat(depth);
+            dfs_order.push(j);
+            let p = binding.parents[j];
+            let kw = if p < 0 { "ROOT" } else { "JOINT" };
+            writeln!(w, "{pad}{kw} {}", binding.names[j])?;
+            writeln!(w, "{pad}{{")?;
+            let offset = if p < 0 {
+                binding.rest[j]
+            } else {
+                binding.rest[j] - binding.rest[p as usize]
+            };
             writeln!(
                 w,
-                "{pad}  CHANNELS 6 Xposition Yposition Zposition {} {} {}",
-                ch[0], ch[1], ch[2]
+                "{pad}  OFFSET {:.9} {:.9} {:.9}",
+                offset.x, offset.y, offset.z
             )?;
-        } else {
-            writeln!(w, "{pad}  CHANNELS 3 {} {} {}", ch[0], ch[1], ch[2])?;
-        }
-        let children: Vec<usize> = (0..BONE_COUNT)
-            .filter(|&c| binding.parents[c] == j as i32)
-            .collect();
-        if children.is_empty() {
-            let e = binding.ends[j];
-            writeln!(w, "{pad}  End Site")?;
-            writeln!(w, "{pad}  {{")?;
-            writeln!(w, "{pad}    OFFSET {:.9} {:.9} {:.9}", e.x, e.y, e.z)?;
-            writeln!(w, "{pad}  }}")?;
-        } else {
-            for c in children {
-                write_joint(w, c, depth + 1, binding, orders, dfs_order)?;
+            let ch = orders[j].channel_names();
+            if p < 0 {
+                writeln!(
+                    w,
+                    "{pad}  CHANNELS 6 Xposition Yposition Zposition {} {} {}",
+                    ch[0], ch[1], ch[2]
+                )?;
+            } else {
+                writeln!(w, "{pad}  CHANNELS 3 {} {} {}", ch[0], ch[1], ch[2])?;
             }
+            let children: Vec<usize> = (0..BONE_COUNT)
+                .filter(|&c| binding.parents[c] == j as i32)
+                .collect();
+            if children.is_empty() {
+                let e = binding.ends[j];
+                writeln!(w, "{pad}  End Site")?;
+                writeln!(w, "{pad}  {{")?;
+                writeln!(w, "{pad}    OFFSET {:.9} {:.9} {:.9}", e.x, e.y, e.z)?;
+                writeln!(w, "{pad}  }}")?;
+            } else {
+                for c in children {
+                    write_joint(w, c, depth + 1, binding, orders, dfs_order)?;
+                }
+            }
+            writeln!(w, "{pad}}}")?;
+            Ok(())
         }
-        writeln!(w, "{pad}}}")?;
+
+        writeln!(out, "HIERARCHY")?;
+        write_joint(out, 0, 0, &binding, &bone_orders, &mut dfs_order)?;
+        writeln!(out, "MOTION")?;
+        writeln!(out, "Frames: {n}")?;
+        writeln!(out, "Frame Time: {:.10}", 1.0 / fps)?;
+
+        for (t, frame) in frames.iter().enumerate() {
+            let r = frame.root_pos;
+            write!(out, "{:.9} {:.9} {:.9}", r.x, r.y, r.z)?;
+            for &j in &dfs_order {
+                let d = bone_degs[j][t];
+                write!(out, " {:.9} {:.9} {:.9}", d.x, d.y, d.z)?;
+            }
+            writeln!(out)?;
+        }
         Ok(())
-    }
-
-    writeln!(out, "HIERARCHY")?;
-    write_joint(&mut out, 0, 0, &binding, &bone_orders, &mut dfs_order)?;
-    writeln!(out, "MOTION")?;
-    writeln!(out, "Frames: {n}")?;
-    writeln!(out, "Frame Time: {:.10}", 1.0 / fps)?;
-
-    for (t, frame) in frames.iter().enumerate() {
-        let r = frame.root_pos;
-        write!(out, "{:.9} {:.9} {:.9}", r.x, r.y, r.z)?;
-        for &j in &dfs_order {
-            let d = bone_degs[j][t];
-            write!(out, " {:.9} {:.9} {:.9}", d.x, d.y, d.z)?;
-        }
-        writeln!(out)?;
-    }
-    out.flush()?;
-    Ok(())
+    })
 }
 
 #[cfg(test)]
