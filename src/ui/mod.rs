@@ -10,7 +10,7 @@ use glam::{Mat3, Vec3};
 use image::RgbImage;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::export::bvh::export_to_bvh;
@@ -69,8 +69,7 @@ pub struct KinaraApp {
     rig: MixamoRig,
     mannequin: Option<MannequinMesh>,
     shared: Arc<Mutex<UiSharedState>>,
-    stop_flag: Arc<AtomicBool>,
-    kill_flag: Arc<AtomicBool>,
+    stop_state: Arc<AtomicU8>,
     pause_flag: Arc<AtomicBool>,
     worker_handle: Option<std::thread::JoinHandle<()>>,
     last_tl_body: Option<String>,
@@ -124,8 +123,7 @@ impl Default for KinaraApp {
                 logs,
                 ..Default::default()
             })),
-            stop_flag: Arc::new(AtomicBool::new(false)),
-            kill_flag: Arc::new(AtomicBool::new(false)),
+            stop_state: Arc::new(AtomicU8::new(0)),
             pause_flag: Arc::new(AtomicBool::new(false)),
             worker_handle: None,
             last_tl_body: None,
@@ -174,6 +172,53 @@ fn sanitized_fps(fps: f64) -> f64 {
     }
 }
 
+#[derive(clap::Parser, Default)]
+#[command(no_binary_name = true)]
+struct TerminalFlags {
+    #[arg(short, long)]
+    input: Option<String>,
+    #[arg(long)]
+    face_input: Option<String>,
+    #[arg(short, long)]
+    output: Option<String>,
+    #[arg(long)]
+    fps: Option<f64>,
+    #[arg(long)]
+    backend: Option<String>,
+    #[arg(long)]
+    mediapipe_pose: Option<String>,
+    #[arg(long)]
+    no_mediapipe_hand: bool,
+    #[arg(long)]
+    mediapipe_face: bool,
+    #[arg(long)]
+    hmr_model: Option<String>,
+    #[arg(long)]
+    device: Option<String>,
+    #[arg(long)]
+    model_dir: Option<String>,
+    #[arg(long)]
+    filter_strength: Option<f64>,
+    #[arg(long)]
+    max_people: Option<usize>,
+    #[arg(long)]
+    no_body_ik: bool,
+    #[arg(long)]
+    no_hand_ik: bool,
+    #[arg(long)]
+    no_foot_lock: bool,
+    #[arg(long)]
+    port: Option<u16>,
+    #[arg(long)]
+    hold: bool,
+    #[arg(long)]
+    rest_pose: Option<String>,
+    #[arg(long)]
+    prepend_tpose: bool,
+    #[arg(long)]
+    preset: Option<String>,
+}
+
 impl KinaraApp {
     fn apply_studio_theme(&mut self, ctx: &egui::Context) {
         if self.theme_applied {
@@ -198,8 +243,7 @@ impl KinaraApp {
     }
 
     fn kill_all(&mut self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        self.kill_flag.store(true, Ordering::SeqCst);
+        self.stop_state.store(2, Ordering::SeqCst);
         self.pause_flag.store(false, Ordering::SeqCst);
         self.video_tex = None;
         self.face_tex = None;
@@ -216,15 +260,13 @@ impl KinaraApp {
 
     fn start_worker(&mut self) {
         if let Some(prev) = self.worker_handle.take() {
-            self.stop_flag.store(true, Ordering::SeqCst);
+            self.stop_state.store(1, Ordering::SeqCst);
             let _ = prev.join();
         }
-        self.stop_flag.store(false, Ordering::SeqCst);
-        self.kill_flag.store(false, Ordering::SeqCst);
+        self.stop_state.store(0, Ordering::SeqCst);
         self.pause_flag.store(false, Ordering::SeqCst);
         let shared = Arc::clone(&self.shared);
-        let stop = Arc::clone(&self.stop_flag);
-        let kill = Arc::clone(&self.kill_flag);
+        let stop = Arc::clone(&self.stop_state);
         let pause = Arc::clone(&self.pause_flag);
         let input_src = self.input_source.clone();
         let face_src = self.face_input_source.trim().to_string();
@@ -300,11 +342,11 @@ impl KinaraApp {
                 let mut foot_locks: HashMap<u64, LiveFootLock> = HashMap::new();
                 let mut frame_idx = 0usize;
 
-                while !stop.load(Ordering::SeqCst) {
-                    while pause.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
+                while stop.load(Ordering::SeqCst) == 0 {
+                    while pause.load(Ordering::SeqCst) && stop.load(Ordering::SeqCst) == 0 {
                         std::thread::sleep(std::time::Duration::from_millis(30));
                     }
-                    if stop.load(Ordering::SeqCst) {
+                    if stop.load(Ordering::SeqCst) != 0 {
                         break;
                     }
                     let t0 = std::time::Instant::now();
@@ -367,7 +409,7 @@ impl KinaraApp {
                     }
 
                     let dt = t0.elapsed().as_secs_f32().max(1e-4);
-                    if stop.load(Ordering::SeqCst) || kill.load(Ordering::SeqCst) {
+                    if stop.load(Ordering::SeqCst) != 0 {
                         break;
                     }
                     {
@@ -393,7 +435,7 @@ impl KinaraApp {
 
                 if hold_stream {
                     if let Some(ref mut srv) = server {
-                        while !stop.load(Ordering::SeqCst) && srv.client_count() > 0 {
+                        while stop.load(Ordering::SeqCst) == 0 && srv.client_count() > 0 {
                             srv.accept_new_connections();
                             srv.poll_client_commands();
                             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -406,7 +448,7 @@ impl KinaraApp {
             let mut st = shared.lock().unwrap();
             st.running = false;
             st.paused = false;
-            if !kill.load(Ordering::SeqCst) {
+            if stop.load(Ordering::SeqCst) != 2 {
                 st.status = match res {
                     Ok(()) => format!("Finished - {} frame(s) buffered", st.recorded.len()),
                     Err(e) => format!("Error: {e}"),
@@ -501,40 +543,34 @@ impl KinaraApp {
             return;
         }
         let cmd = tokens[0].to_ascii_lowercase();
-        let mut i = if matches!(cmd.as_str(), "process" | "stream" | "set" | "fetch-models") { 1 } else { 0 };
+        let flag_start = if matches!(cmd.as_str(), "process" | "stream" | "set" | "fetch-models") { 1 } else { 0 };
         let mut start_after = matches!(cmd.as_str(), "process" | "stream" | "start");
         if cmd == "stream" {
             self.stream_blender = true;
         }
 
-        while i < tokens.len() {
-            let tok = tokens[i].as_str();
-            let next = tokens.get(i + 1).map(String::as_str);
-            match tok {
-                "-i" | "--input" if next.is_some() => { self.input_source = next.unwrap().to_string(); i += 2; continue; }
-                "--face-input" if next.is_some() => { self.face_input_source = next.unwrap().to_string(); i += 2; continue; }
-                "-o" | "--output" if next.is_some() => { self.export_path = next.unwrap().to_string(); i += 2; continue; }
-                "--fps" if next.is_some() => { if let Ok(v) = next.unwrap().parse::<f64>() { self.fps = v.max(1.0); } i += 2; continue; }
-                "--backend" if next.is_some() => { self.backend = next.unwrap().to_string(); i += 2; continue; }
-                "--mediapipe-pose" if next.is_some() => { self.mp_pose = next.unwrap().to_string(); i += 2; continue; }
-                "--no-mediapipe-hand" => { self.mp_hand = false; }
-                "--mediapipe-face" => { self.mp_face = true; }
-                "--hmr-model" if next.is_some() => { self.hmr_model = next.unwrap().to_string(); i += 2; continue; }
-                "--device" if next.is_some() => { self.device = next.unwrap().to_string(); i += 2; continue; }
-                "--model-dir" if next.is_some() => { self.model_dir = next.unwrap().to_string(); i += 2; continue; }
-                "--filter-strength" if next.is_some() => { if let Ok(v) = next.unwrap().parse::<f64>() { self.filter_strength = v.clamp(1.0, 100.0); } i += 2; continue; }
-                "--max-people" if next.is_some() => { if let Ok(v) = next.unwrap().parse::<usize>() { self.max_people = v.clamp(1, 16); } i += 2; continue; }
-                "--no-body-ik" => { self.body_ik = false; }
-                "--no-hand-ik" => { self.hand_ik = false; }
-                "--no-foot-lock" => { self.foot_lock = false; }
-                "--port" if next.is_some() => { if let Ok(v) = next.unwrap().parse::<u16>() { self.stream_port = v; } i += 2; continue; }
-                "--hold" => { self.hold_stream = true; }
-                "--rest-pose" if next.is_some() => { self.rest_pose = next.unwrap().to_string(); i += 2; continue; }
-                "--prepend-tpose" => { self.prepend_tpose = true; }
-                "--preset" if next.is_some() => { self.fetch_preset = next.unwrap().to_string(); i += 2; continue; }
-                _ => {}
-            }
-            i += 1;
+        if let Ok(f) = <TerminalFlags as clap::Parser>::try_parse_from(&tokens[flag_start..]) {
+            if let Some(v) = f.input { self.input_source = v; }
+            if let Some(v) = f.face_input { self.face_input_source = v; }
+            if let Some(v) = f.output { self.export_path = v; }
+            if let Some(v) = f.fps { self.fps = v.max(1.0); }
+            if let Some(v) = f.backend { self.backend = v; }
+            if let Some(v) = f.mediapipe_pose { self.mp_pose = v; }
+            if f.no_mediapipe_hand { self.mp_hand = false; }
+            if f.mediapipe_face { self.mp_face = true; }
+            if let Some(v) = f.hmr_model { self.hmr_model = v; }
+            if let Some(v) = f.device { self.device = v; }
+            if let Some(v) = f.model_dir { self.model_dir = v; }
+            if let Some(v) = f.filter_strength { self.filter_strength = v.clamp(1.0, 100.0); }
+            if let Some(v) = f.max_people { self.max_people = v.clamp(1, 16); }
+            if f.no_body_ik { self.body_ik = false; }
+            if f.no_hand_ik { self.hand_ik = false; }
+            if f.no_foot_lock { self.foot_lock = false; }
+            if let Some(v) = f.port { self.stream_port = v; }
+            if f.hold { self.hold_stream = true; }
+            if let Some(v) = f.rest_pose { self.rest_pose = v; }
+            if f.prepend_tpose { self.prepend_tpose = true; }
+            if let Some(v) = f.preset { self.fetch_preset = v; }
         }
 
         match cmd.as_str() {
@@ -573,7 +609,7 @@ impl KinaraApp {
                 start_after = false;
             }
             "stop" => {
-                self.stop_flag.store(true, Ordering::SeqCst);
+                self.stop_state.store(1, Ordering::SeqCst);
                 start_after = false;
             }
             "kill" => {
@@ -732,7 +768,7 @@ impl eframe::App for KinaraApp {
                             ui.close_menu();
                         }
                         if ui.button("Stop Capture").clicked() {
-                            self.stop_flag.store(true, Ordering::SeqCst);
+                            self.stop_state.store(1, Ordering::SeqCst);
                             ui.close_menu();
                         }
                         if ui.button("Kill Everything").clicked() {
@@ -870,7 +906,7 @@ impl eframe::App for KinaraApp {
                         }
                         let stop_btn = egui::Button::new("Stop").fill(egui::Color32::from_rgb(42, 85, 145));
                         if ui.add(stop_btn).clicked() {
-                            self.stop_flag.store(true, Ordering::SeqCst);
+                            self.stop_state.store(1, Ordering::SeqCst);
                         }
                         let kill_btn = egui::Button::new("Kill").fill(egui::Color32::from_rgb(165, 45, 60));
                         if ui.add(kill_btn).clicked() {
