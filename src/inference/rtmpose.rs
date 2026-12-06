@@ -8,7 +8,7 @@ use std::path::Path;
 
 use crate::inference::mediapipe::run_hand_landmarker_crop;
 use crate::inference::models::{
-    build_ort_session, decode_simcc_2d, ensure_model, letterbox_rgb_hwc, nms_boxes,
+    build_ort_session, decode_simcc_2d, ensure_model, nms_boxes,
     top_left_letterbox_rgb, ExecutionBackend, IoUTracker, ModelId,
 };
 use crate::skeleton::{BoundingBox, MixamoRig, Point, PoseFrame};
@@ -75,10 +75,20 @@ impl YoloxDetector {
         let outputs = self.session.run(ort::inputs![tensor])?;
 
         let mut candidates: Vec<BoundingBox> = Vec::new();
+        if scale <= 1e-6 {
+            return Ok(candidates);
+        }
         if self.is_nms_baked {
+            if outputs.len() < 2 {
+                return Ok(candidates);
+            }
             let (s_det, dets) = outputs[0].try_extract_tensor::<f32>()?;
             let (_, labels) = outputs[1].try_extract_tensor::<i64>()?;
-            let count = if s_det.len() >= 2 { s_det[1] as usize } else { 0 };
+            let count = if s_det.len() >= 2 && s_det[1] > 0 {
+                (s_det[1] as usize).min(dets.len() / 5)
+            } else {
+                0
+            };
             for i in 0..count {
                 if labels.get(i).copied().unwrap_or(-1) != 0 {
                     continue;
@@ -109,6 +119,9 @@ impl YoloxDetector {
                 }
             }
             let n = num_anchors.min(grids.len());
+            if stride < 6 || scale <= 1e-6 {
+                return Ok(Vec::new());
+            }
             for i in 0..n {
                 let row = &data[i * stride..(i + 1) * stride];
                 let obj = row[4];
@@ -119,8 +132,8 @@ impl YoloxDetector {
                 let (gx, gy, st) = grids[i];
                 let cx = (row[0] + gx) * st / scale;
                 let cy = (row[1] + gy) * st / scale;
-                let bw = row[2].exp() * st / scale;
-                let bh = row[3].exp() * st / scale;
+                let bw = row[2].clamp(-20.0, 20.0).exp() * st / scale;
+                let bh = row[3].clamp(-20.0, 20.0).exp() * st / scale;
                 candidates.push(BoundingBox::from_xyxy(
                     cx - bw * 0.5,
                     cy - bh * 0.5,
@@ -232,7 +245,7 @@ impl RtmposePipeline {
             .into_iter()
             .next()
             .map(|(_, p)| p)
-            .unwrap_or_else(|| PoseFrame::neutral(rig, frame_index, timestamp, Vec3::new(0.0, 0.94, 0.0))))
+            .unwrap_or_else(|| PoseFrame::neutral(rig, frame_index, timestamp, Vec3::new(0.0, rig.rest[0].y, 0.0))))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -247,17 +260,13 @@ impl RtmposePipeline {
         max_people: usize,
     ) -> Result<Vec<(u64, PoseFrame)>> {
         let (img_w, img_h) = (img.width() as f32, img.height() as f32);
-        let mut detections = self.detector.detect_people(img, 0.35, max_people)?;
+        let detections = self.detector.detect_people(img, 0.35, max_people)?;
         if detections.is_empty() {
-            detections.push(BoundingBox {
-                x: 0.0,
-                y: 0.0,
-                width: img_w,
-                height: img_h,
-                score: 0.2,
-            });
+            return Ok(Vec::new());
         }
         let track_ids = self.tracker.assign(&detections);
+        self.retargeters.retain(|id, _| self.tracker.has_id(*id));
+        self.last_good_coco.retain(|id, _| self.tracker.has_id(*id));
         let mut results = Vec::with_capacity(detections.len());
 
         for (bbox, track_id) in detections.into_iter().zip(track_ids) {
@@ -277,8 +286,14 @@ impl RtmposePipeline {
             let nchw = prepare_imagenet_crop_nchw(img, crop_x, crop_y, crop_w, crop_h, self.pose_w, self.pose_h);
             let input = ort::value::Tensor::from_array(([1, 3, self.pose_h, self.pose_w], nchw))?;
             let outputs = self.pose_session.run(ort::inputs![input])?;
+            if outputs.len() < 2 {
+                anyhow::bail!("Expected 2 SimCC output tensors, got {}", outputs.len());
+            }
             let (sx_shape, sx_data) = outputs[0].try_extract_tensor::<f32>()?;
             let (sy_shape, sy_data) = outputs[1].try_extract_tensor::<f32>()?;
+            if sx_shape.len() < 3 || sy_shape.len() < 3 {
+                anyhow::bail!("Unexpected SimCC tensor rank: {:?} / {:?}", sx_shape, sy_shape);
+            }
             let kpts = decode_simcc_2d(
                 sx_data,
                 sy_data,
@@ -288,15 +303,21 @@ impl RtmposePipeline {
                 [self.pose_w, self.pose_h],
             );
 
-            let mut coco: [Point; 17] = std::array::from_fn(|i| kpts[i]);
-            let avg_conf = coco.iter().map(|p| p.confidence).sum::<f32>() / 17.0;
-            if avg_conf < 0.08 {
-                if let Some(&prev) = self.last_good_coco.get(&track_id) {
-                    coco = prev;
+            let coco: [Point; 17] = if kpts.len() >= 17 {
+                let c: [Point; 17] = std::array::from_fn(|i| kpts[i]);
+                let avg_conf = c.iter().map(|p| p.confidence).sum::<f32>() / 17.0;
+                if avg_conf < 0.08 {
+                    self.last_good_coco.get(&track_id).copied().unwrap_or(c)
+                } else {
+                    self.last_good_coco.insert(track_id, c);
+                    c
                 }
             } else {
-                self.last_good_coco.insert(track_id, coco);
-            }
+                self.last_good_coco
+                    .get(&track_id)
+                    .copied()
+                    .unwrap_or([Point::zero(); 17])
+            };
 
             let feet6: Option<[Point; 6]> = if self.is_wholebody && kpts.len() >= 23 {
                 Some(std::array::from_fn(|i| kpts[17 + i]))
@@ -384,19 +405,23 @@ impl RtmposePipeline {
                                 let h_nchw = prepare_imagenet_crop_nchw(img, hx, hy, h_side, h_side, 256, 256);
                                 let h_in = ort::value::Tensor::from_array(([1, 3, 256, 256], h_nchw))?;
                                 let h_out = hand_sess.run(ort::inputs![h_in])?;
-                                let (hsx_s, hsx) = h_out[0].try_extract_tensor::<f32>()?;
-                                let (hsy_s, hsy) = h_out[1].try_extract_tensor::<f32>()?;
-                                let h_pts = decode_simcc_2d(
-                                    hsx,
-                                    hsy,
-                                    hsx_s[1] as usize,
-                                    [hsx_s[2] as usize, hsy_s[2] as usize],
-                                    [hx, hy, h_side, h_side],
-                                    [256, 256],
-                                );
-                                if h_pts.len() >= 21 {
-                                    let arr: [Point; 21] = std::array::from_fn(|i| h_pts[i]);
-                                    apply_hand_2d_lifted(&arr, is_right, rig, &mut pose);
+                                if h_out.len() >= 2 {
+                                    let (hsx_s, hsx) = h_out[0].try_extract_tensor::<f32>()?;
+                                    let (hsy_s, hsy) = h_out[1].try_extract_tensor::<f32>()?;
+                                    if hsx_s.len() >= 3 && hsy_s.len() >= 3 && hsx_s[1] > 0 && hsx_s[2] > 0 && hsy_s[2] > 0 {
+                                        let h_pts = decode_simcc_2d(
+                                            hsx,
+                                            hsy,
+                                            hsx_s[1] as usize,
+                                            [hsx_s[2] as usize, hsy_s[2] as usize],
+                                            [hx, hy, h_side, h_side],
+                                            [256, 256],
+                                        );
+                                        if h_pts.len() >= 21 {
+                                            let arr: [Point; 21] = std::array::from_fn(|i| h_pts[i]);
+                                            apply_hand_2d_lifted(&arr, is_right, rig, &mut pose);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -406,7 +431,6 @@ impl RtmposePipeline {
             results.push((track_id, pose));
         }
 
-        let _ = (letterbox_rgb_hwc, Vec3::ZERO);
         Ok(results)
     }
 }
@@ -452,6 +476,20 @@ fn apply_hand_2d_lifted(
         let dx = (pts_2d[i].x - pts_2d[0].x) * meters_per_px;
         let dy = -(pts_2d[i].y - pts_2d[0].y) * meters_per_px;
         lifted[i] = Point::new(dx, dy, 0.0, pts_2d[i].confidence);
+    }
+    // Synthesize foreshortening Z curl so 2D-lifted fingers bend toward the camera when foreshortened.
+    let expected_seg = 0.030 * rig.scale;
+    for base in [1usize, 5, 9, 13, 17] {
+        let mut z_acc = 0.0_f32;
+        for step in 0..4 {
+            let p_idx = if step == 0 { 0 } else { base + step - 1 };
+            let c_idx = base + step;
+            let len_2d = (lifted[c_idx].x - lifted[p_idx].x).hypot(lifted[c_idx].y - lifted[p_idx].y);
+            if len_2d < expected_seg {
+                z_acc += (expected_seg * expected_seg - len_2d * len_2d).sqrt() * 0.65;
+            }
+            lifted[c_idx].z = z_acc;
+        }
     }
     apply_hand_landmarks(&lifted, is_right, rig, frame, 0.15);
 }

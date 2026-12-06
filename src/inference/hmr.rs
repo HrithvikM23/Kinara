@@ -76,11 +76,13 @@ impl HmrIpcClient {
         if self_test {
             cmd.arg("--protocol-self-test");
         }
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("Failed to spawn HMR worker via {py}"))?;
-        let stdin = child.stdin.take().context("Missing worker stdin")?;
-        let mut stdout = BufReader::new(child.stdout.take().context("Missing worker stdout")?);
+        let mut child = ChildGuard(Some(
+            cmd.spawn()
+                .with_context(|| format!("Failed to spawn HMR worker via {py}"))?,
+        ));
+        let c_ref = child.0.as_mut().unwrap();
+        let stdin = c_ref.stdin.take().context("Missing worker stdin")?;
+        let mut stdout = BufReader::new(c_ref.stdout.take().context("Missing worker stdout")?);
 
         let mut line = String::new();
         stdout
@@ -89,12 +91,11 @@ impl HmrIpcClient {
         let hs: WorkerHandshake = serde_json::from_str(line.trim())
             .with_context(|| format!("Invalid HMR worker handshake JSON: {line:?}"))?;
         if !hs.ready {
-            let _ = child.kill();
             bail!("HMR worker failed to initialize: {}", hs.error);
         }
 
         Ok(Self {
-            child,
+            child: child.0.take().unwrap(),
             stdin,
             stdout,
         })
@@ -183,35 +184,61 @@ pub fn infer_video_batch(
     if !script.exists() {
         bail!("HMR IPC worker script missing at {:?}", script);
     }
-    let mut child = Command::new(&py)
-        .arg(script)
-        .args(["--model", model.as_str(), "--device", device, "--batch-video"])
-        .arg(video_path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .with_context(|| format!("Failed to spawn batch HMR worker via {py}"))?;
-    let mut stdout = BufReader::new(child.stdout.take().context("Missing worker stdout")?);
+    let mut child = ChildGuard(Some(
+        Command::new(&py)
+            .arg(script)
+            .args(["--model", model.as_str(), "--device", device, "--batch-video"])
+            .arg(video_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .with_context(|| format!("Failed to spawn batch HMR worker via {py}"))?,
+    ));
+    let mut stdout = BufReader::new(
+        child
+            .0
+            .as_mut()
+            .unwrap()
+            .stdout
+            .take()
+            .context("Missing worker stdout")?,
+    );
     let mut line = String::new();
     stdout.read_line(&mut line).context("Failed waiting for batch HMR handshake")?;
     let hs: WorkerHandshake = serde_json::from_str(line.trim())
         .with_context(|| format!("Invalid HMR worker handshake JSON: {line:?}"))?;
     if !hs.ready {
-        let _ = child.kill();
         bail!("HMR worker failed to initialize: {}", hs.error);
     }
     let mut frames = Vec::new();
     let mut buf = vec![0u8; KP_RECORD_BYTES];
     let mut idx = 0usize;
-    while stdout.read_exact(&mut buf).is_ok() {
-        frames.push(parse_kp_record(&buf, rig, idx)?);
-        idx += 1;
+    loop {
+        match stdout.read_exact(&mut buf[..2]) {
+            Ok(()) => {
+                stdout.read_exact(&mut buf[2..])?;
+                frames.push(parse_kp_record(&buf, rig, idx)?);
+                idx += 1;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.into()),
+        }
     }
-    let status = child.wait()?;
+    let status = child.0.take().unwrap().wait()?;
     if !status.success() {
         bail!("Batch HMR worker exited with status {status}");
     }
     Ok(frames)
+}
+
+struct ChildGuard(Option<Child>);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
 }
 
 impl Drop for HmrIpcClient {

@@ -178,6 +178,27 @@ pub fn model_spec(id: ModelId) -> ModelSpec {
     }
 }
 
+fn find_onnx_in_dir(dir: &Path) -> Option<PathBuf> {
+    let mut fallback = None;
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if let Some(hit) = find_onnx_in_dir(&p) {
+                if hit.file_name().and_then(|n| n.to_str()) == Some("end2end.onnx") {
+                    return Some(hit);
+                }
+                fallback = fallback.or(Some(hit));
+            }
+        } else if p.extension().and_then(|e| e.to_str()) == Some("onnx") {
+            if p.file_name().and_then(|n| n.to_str()) == Some("end2end.onnx") {
+                return Some(p);
+            }
+            fallback = fallback.or(Some(p));
+        }
+    }
+    fallback
+}
+
 /// Ensures the requested ONNX model exists under `model_dir`, downloading JIT via `curl.exe` if absent.
 pub fn ensure_model(model_dir: &Path, id: ModelId) -> Result<PathBuf> {
     let spec = model_spec(id);
@@ -206,32 +227,28 @@ pub fn ensure_model(model_dir: &Path, id: ModelId) -> Result<PathBuf> {
             let _ = fs::remove_file(&zip_tmp);
             bail!("Download failed ({status}) for {}", spec.url);
         }
-        // Extract end2end.onnx using Python zipfile (zero extra Cargo deps)
-        let py = if Path::new("venv-base/Scripts/python.exe").exists() {
-            "venv-base/Scripts/python.exe"
-        } else {
-            "python"
-        };
-        let script = r#"
-import sys, zipfile
-zf_path, out_path = sys.argv[1], sys.argv[2]
-with zipfile.ZipFile(zf_path) as zf:
-    members = [n for n in zf.namelist() if n.endswith('end2end.onnx')] or [n for n in zf.namelist() if n.endswith('.onnx')]
-    assert members, 'No .onnx in zip archive'
-    with open(out_path, 'wb') as f:
-        f.write(zf.read(members[0]))
-"#;
-        let py_status = Command::new(py)
-            .args(["-c", script])
+        // Extract end2end.onnx using built-in bsdtar/tar (zero Python/Cargo deps)
+        let extract_dir = model_dir.join(format!("{}.extract.tmp", spec.filename));
+        let _ = fs::remove_dir_all(&extract_dir);
+        fs::create_dir_all(&extract_dir)?;
+        let tar_status = Command::new("tar")
+            .arg("-xf")
             .arg(&zip_tmp)
-            .arg(&tmp)
+            .arg("-C")
+            .arg(&extract_dir)
             .status()
-            .context("Failed to extract downloaded ONNX archive")?;
+            .context("Failed to launch tar to extract ONNX archive")?;
         let _ = fs::remove_file(&zip_tmp);
-        if !py_status.success() {
-            let _ = fs::remove_file(&tmp);
+        let found = find_onnx_in_dir(&extract_dir);
+        if !tar_status.success() || found.is_none() {
+            let _ = fs::remove_dir_all(&extract_dir);
             bail!("Failed to extract ONNX from zip for {}", spec.filename);
         }
+        if tmp.exists() {
+            let _ = fs::remove_file(&tmp);
+        }
+        fs::rename(found.unwrap(), &tmp)?;
+        let _ = fs::remove_dir_all(&extract_dir);
     } else {
         let status = Command::new(curl)
             .args(["-fL", "--retry", "2", "-o"])
@@ -253,6 +270,9 @@ with zipfile.ZipFile(zf_path) as zf:
             spec.filename,
             spec.min_bytes
         );
+    }
+    if target.exists() {
+        let _ = fs::remove_file(&target);
     }
     fs::rename(&tmp, &target)?;
     Ok(target)
@@ -391,6 +411,9 @@ pub fn letterbox_rgb_hwc(
 ) -> (Vec<[f32; 3]>, f32, f32, f32) {
     let src_w = img.width() as f32;
     let src_h = img.height() as f32;
+    if src_w <= 0.0 || src_h <= 0.0 || target_w == 0 || target_h == 0 {
+        return (vec![pad_val; target_w * target_h], 0.0, 0.0, 1.0);
+    }
     let scale = (target_w as f32 / src_w).min(target_h as f32 / src_h);
     let new_w = (src_w * scale).round().max(1.0);
     let new_h = (src_h * scale).round().max(1.0);
@@ -423,6 +446,9 @@ pub fn top_left_letterbox_rgb(
 ) -> (Vec<[f32; 3]>, f32) {
     let src_w = img.width() as f32;
     let src_h = img.height() as f32;
+    if src_w <= 0.0 || src_h <= 0.0 || target_w == 0 || target_h == 0 {
+        return (vec![pad_val; target_w * target_h], 1.0);
+    }
     let scale = (target_w as f32 / src_w).min(target_h as f32 / src_h);
     let mut out = vec![pad_val; target_w * target_h];
     for ty in 0..target_h {
@@ -548,6 +574,10 @@ impl IoUTracker {
         self.tracks.retain(|t| t.2 <= 15);
         assigned
     }
+
+    pub fn has_id(&self, id: u64) -> bool {
+        self.tracks.iter().any(|t| t.0 == id)
+    }
 }
 
 fn box_iou(a: &BoundingBox, b: &BoundingBox) -> f32 {
@@ -564,6 +594,36 @@ fn box_iou(a: &BoundingBox, b: &BoundingBox) -> f32 {
     }
 }
 
+fn simcc_subpixel_peak(bins: &[f32]) -> (f32, f32) {
+    let (idx, val) = bins
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.is_finite())
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, &v)| (i, v))
+        .unwrap_or((0, 0.0));
+    let mut refined = idx as f32;
+    if idx > 0 && idx + 1 < bins.len() {
+        let prev = bins[idx - 1];
+        let next = bins[idx + 1];
+        if prev.is_finite() && next.is_finite() {
+            let denom = 2.0 * (prev - 2.0 * val + next);
+            if denom.abs() > 1e-6 {
+                refined += ((prev - next) / denom).clamp(-0.5, 0.5);
+            }
+        }
+    }
+    (refined, val)
+}
+
+fn score_to_conf(v: f32) -> f32 {
+    if (0.0..=1.0).contains(&v) {
+        v
+    } else {
+        1.0 / (1.0 + (-v).exp())
+    }
+}
+
 /// Decodes SimCC (`simcc_x: [K, W_bins]`, `simcc_y: [K, H_bins]`) back to image pixel coordinates.
 pub fn decode_simcc_2d(
     simcc_x: &[f32],
@@ -574,32 +634,39 @@ pub fn decode_simcc_2d(
     input_wh: [usize; 2],
 ) -> Vec<Point> {
     let [bins_x, bins_y] = bins;
-    let [crop_x, crop_y, crop_w, crop_h] = crop_xywh;
     let [input_w, input_h] = input_wh;
-    let split_x = (bins_x as f32) / (input_w as f32).max(1.0);
-    let split_y = (bins_y as f32) / (input_h as f32).max(1.0);
+    if bins_x == 0
+        || bins_y == 0
+        || input_w == 0
+        || input_h == 0
+        || simcc_x.len() < num_kpts.saturating_mul(bins_x)
+        || simcc_y.len() < num_kpts.saturating_mul(bins_y)
+    {
+        return vec![Point::zero(); num_kpts];
+    }
+    let [crop_x, crop_y, crop_w, crop_h] = crop_xywh;
+    let crop_w = crop_w.max(1e-3);
+    let crop_h = crop_h.max(1e-3);
+    let split_x = ((bins_x as f32) / (input_w as f32)).max(1e-6);
+    let split_y = ((bins_y as f32) / (input_h as f32)).max(1e-6);
     (0..num_kpts)
         .map(|k| {
             let sx = &simcc_x[k * bins_x..(k + 1) * bins_x];
             let sy = &simcc_y[k * bins_y..(k + 1) * bins_y];
-            let (ix, vx) = sx
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(i, &v)| (i, v))
-                .unwrap_or((0, 0.0));
-            let (iy, vy) = sy
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(i, &v)| (i, v))
-                .unwrap_or((0, 0.0));
+            let (ix, vx) = simcc_subpixel_peak(sx);
+            let (iy, vy) = simcc_subpixel_peak(sy);
 
-            let px_crop = (ix as f32) / split_x;
-            let py_crop = (iy as f32) / split_y;
+            let px_crop = ix / split_x;
+            let py_crop = iy / split_y;
             let orig_x = crop_x + (px_crop / input_w as f32) * crop_w;
             let orig_y = crop_y + (py_crop / input_h as f32) * crop_h;
-            let conf = (vx.min(vy)).clamp(0.0, 1.0);
+            let conf = if !vx.is_finite() || !vy.is_finite() {
+                0.0
+            } else if (0.0..=1.0).contains(&vx) && (0.0..=1.0).contains(&vy) {
+                vx.min(vy).clamp(0.0, 1.0)
+            } else {
+                score_to_conf(vx).min(score_to_conf(vy))
+            };
             Point::new(orig_x, orig_y, 0.0, conf)
         })
         .collect()
@@ -647,5 +714,16 @@ mod tests {
         let statuses = all_model_statuses(&dir);
         assert_eq!(statuses.len(), ALL_MODELS.len());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_decode_simcc_2d_subpixel_and_logits() {
+        // Asymmetric neighbors around bin 2 should shift sub-pixel peak toward bin 3 (> 2.0)
+        let sx = [0.0_f32, 1.0, 4.0, 3.0, 0.0, 0.0];
+        let sy = [0.0_f32, 1.0, 2.0, 1.0, 0.0, 0.0];
+        let pts = decode_simcc_2d(&sx, &sy, 1, [6, 6], [0.0, 0.0, 6.0, 6.0], [6, 6]);
+        assert!(pts[0].x > 2.0 && pts[0].x < 2.5);
+        assert!((pts[0].y - 2.0).abs() < 1e-5);
+        assert!(pts[0].confidence > 0.8 && pts[0].confidence < 1.0);
     }
 }

@@ -106,17 +106,22 @@ impl FaceMeshTracker {
             let fm_out = self.face_mesh.run(ort::inputs![fm_in])?;
 
             let mut lms_flat: Option<Vec<f32>> = None;
-            let mut face_conf = 0.0_f32;
+            let mut face_conf: Option<f32> = None;
             for (_, v) in fm_out.iter() {
                 if let Ok((sh, d)) = v.try_extract_tensor::<f32>() {
                     if d.len() >= 1404 {
                         lms_flat = Some(d.to_vec());
                     } else if sh.len() == 2 && d.len() == 1 {
-                        face_conf = d[0];
+                        let raw = d[0];
+                        face_conf = Some(if (0.0..=1.0).contains(&raw) {
+                            raw
+                        } else {
+                            1.0 / (1.0 + (-raw).exp())
+                        });
                     }
                 }
             }
-            if face_conf < 0.3 {
+            if face_conf.is_some_and(|c| c < 0.3) {
                 continue;
             }
             let Some(flat) = lms_flat else {

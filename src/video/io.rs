@@ -115,7 +115,8 @@ impl VideoInputSource {
 
         if (path.is_file() && has_ext(path, VIDEO_EXTS)) || is_webcam {
             if !ffmpeg_sidecar::command::ffmpeg_is_installed() {
-                let _ = ffmpeg_sidecar::download::auto_download();
+                ffmpeg_sidecar::download::auto_download()
+                    .context("FFmpeg not found and auto-download failed")?;
             }
 
             let mut cmd = FfmpegCommand::new();
@@ -174,7 +175,10 @@ impl VideoInputSource {
                     let (fw, fh) = frame.dimensions();
                     (Some(frame), fw, fh)
                 }
-                Err(_) => (None, 640, 480),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (None, 640, 480),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(anyhow!("FFmpeg exited before producing any frames for: {}", src));
+                }
             };
 
             return Ok(Self {
@@ -223,6 +227,9 @@ impl VideoInputSource {
         if let Some(ref rx) = self.frame_receiver {
             return match rx.recv() {
                 Ok(frame) => {
+                    let (fw, fh) = frame.dimensions();
+                    self.width = fw;
+                    self.height = fh;
                     self.current_index += 1;
                     Ok(Some(frame))
                 }
