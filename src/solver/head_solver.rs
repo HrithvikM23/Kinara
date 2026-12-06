@@ -6,10 +6,10 @@ use glam::{DMat3, DQuat, DVec2, DVec3, EulerRot, Mat3};
 use crate::skeleton::{fit_frame, unit_dvec3, MixamoRig, Point, PoseFrame};
 
 /// Anatomical cervical/head ROM limits relative to Spine2 (radians).
-const MAX_YAW_RAD: f64 = 80.0 * std::f64::consts::PI / 180.0;
-const MIN_PITCH_RAD: f64 = -55.0 * std::f64::consts::PI / 180.0; // look up
-const MAX_PITCH_RAD: f64 = 60.0 * std::f64::consts::PI / 180.0; // look down
-const MAX_ROLL_RAD: f64 = 40.0 * std::f64::consts::PI / 180.0;
+const MAX_YAW_RAD: f64 = 80.0_f64.to_radians();
+const MIN_PITCH_RAD: f64 = -55.0_f64.to_radians(); // look up
+const MAX_PITCH_RAD: f64 = 60.0_f64.to_radians(); // look down
+const MAX_ROLL_RAD: f64 = 40.0_f64.to_radians();
 
 /// Clamps raw world head rotation against `r_thorax` (Spine2) and splits across Neck (45%) and Head (100%).
 pub fn clamp_head_and_split_neck(r_thorax: DMat3, r_head_raw: DMat3) -> (DMat3, DMat3) {
@@ -133,16 +133,19 @@ pub fn apply_head_from_facemesh(pts: &[[f32; 3]], rig: &MixamoRig, frame: &mut P
 
     let head_left = unit_dvec3(head_left_raw, DVec3::X);
     let head_up_approx = unit_dvec3(head_up_raw, DVec3::Y);
-    let head_fwd = unit_dvec3(head_left.cross(head_up_approx), DVec3::Z);
-    let head_up = unit_dvec3(head_fwd.cross(head_left), DVec3::Y);
-
-    let r_head_raw = fit_frame(
-        &[DVec3::X, DVec3::Y, DVec3::Z],
-        &[head_left, head_up, head_fwd],
-    );
-
-    let r_thorax = dmat3_from_mat3(frame.world_rotations[9]);
-    let (r_neck, r_head) = clamp_head_and_split_neck(r_thorax, r_head_raw);
+    let cross = head_left.cross(head_up_approx);
+    let r_thorax = frame.world_rotations[9].as_dmat3();
+    let (r_neck, r_head) = if cross.length() < 1e-4 {
+        clamp_head_and_split_neck(r_thorax, r_thorax)
+    } else {
+        let head_fwd = cross.normalize();
+        let head_up = unit_dvec3(head_fwd.cross(head_left), DVec3::Y);
+        let r_head_raw = fit_frame(
+            &[DVec3::X, DVec3::Y, DVec3::Z],
+            &[head_left, head_up, head_fwd],
+        );
+        clamp_head_and_split_neck(r_thorax, r_head_raw)
+    };
 
     frame.local_rotations[12] = (r_thorax.transpose() * r_neck).as_mat3();
     frame.local_rotations[15] = (r_neck.transpose() * r_head).as_mat3();
@@ -162,7 +165,7 @@ pub fn apply_face_bones_from_blendshapes(
         shapes
             .iter()
             .find(|(k, _)| k == name)
-            .map(|(_, v)| v.clamp(0.0, 1.0))
+            .map(|(_, v)| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
             .unwrap_or(0.0)
     };
     let rot_deg = |yaw_deg: f32, pitch_deg: f32, roll_deg: f32| -> Mat3 {
@@ -320,15 +323,6 @@ pub fn apply_face_bones_from_blendshapes(
     frame.local_rotations[151] = rot_deg(jaw_lat * 3.0, jaw_open * 5.0, 0.0);
 
     frame.update_fk(rig);
-}
-
-#[inline]
-fn dmat3_from_mat3(m: Mat3) -> DMat3 {
-    DMat3::from_cols(
-        m.x_axis.as_dvec3(),
-        m.y_axis.as_dvec3(),
-        m.z_axis.as_dvec3(),
-    )
 }
 
 #[cfg(test)]

@@ -35,7 +35,7 @@ impl HingeSolver {
         frame: &mut PoseFrame,
         preserve_arms: bool,
     ) {
-        let mut rotations: [DMat3; BONE_COUNT] = std::array::from_fn(|j| dmat3_from_mat3(frame.world_rotations[j]));
+        let mut rotations: [DMat3; BONE_COUNT] = std::array::from_fn(|j| frame.world_rotations[j].as_dmat3());
 
         for &(upper, middle, end, axis_f) in &HINGES {
             if preserve_arms && (upper == 16 || upper == 17) {
@@ -157,6 +157,9 @@ impl HingeSolver {
                 .max(0.0)
                 .sqrt()
                 .min(a + b - 1e-7);
+            if a < 1e-7 || b < 1e-7 || min_reach > max_reach {
+                continue;
+            }
             let distance = delta.length().clamp(min_reach, max_reach);
 
             let mut normal = perpendicular_dvec3(normal, direction, hint);
@@ -302,7 +305,7 @@ impl PoseRetargeter {
                 0.0,
             );
             let scr_torso_px = (scr_hip - scr_sh).length().max(12.0);
-            let focal = (img_w.max(img_h) as f64) * 1.2;
+            let focal = (img_w.max(img_h).max(64.0) as f64) * 1.2;
             let depth = (torso_h * focal / scr_torso_px).clamp(0.6, 15.0);
             let cam_x = (scr_hip.x - img_w as f64 * 0.5) / focal * depth;
             let cam_y = -(scr_hip.y - img_h as f64 * 0.5) / focal * depth;
@@ -390,14 +393,27 @@ impl PoseRetargeter {
         joints[7] = solve_depth_child(joints[4], lift(&kpts17[15]), (rig.rest[7] - rig.rest[4]).length() as f64, -0.15);
         joints[8] = solve_depth_child(joints[5], lift(&kpts17[16]), (rig.rest[8] - rig.rest[5]).length() as f64, -0.15);
 
+        let hip_span_v = joints[1] - joints[2];
+        let hips_fwd_xz = unit_dvec3(
+            DVec3::new(-hip_span_v.z, 0.0, hip_span_v.x),
+            DVec3::Z,
+        );
         if let Some(f6) = feet6 {
             let l_toe = lift(&f6[0]);
             let r_toe = lift(&f6[3]);
-            joints[10] = DVec3::new(l_toe.x, l_toe.y.min(joints[7].y - 0.03), joints[7].z + 0.13);
-            joints[11] = DVec3::new(r_toe.x, r_toe.y.min(joints[8].y - 0.03), joints[8].z + 0.13);
+            joints[10] = DVec3::new(
+                l_toe.x,
+                l_toe.y.min(joints[7].y - 0.03),
+                joints[7].z + hips_fwd_xz.z * 0.13,
+            );
+            joints[11] = DVec3::new(
+                r_toe.x,
+                r_toe.y.min(joints[8].y - 0.03),
+                joints[8].z + hips_fwd_xz.z * 0.13,
+            );
         } else {
-            joints[10] = joints[7] + DVec3::new(0.0, -0.07, 0.13);
-            joints[11] = joints[8] + DVec3::new(0.0, -0.07, 0.13);
+            joints[10] = joints[7] + DVec3::new(hips_fwd_xz.x * 0.13, -0.07, hips_fwd_xz.z * 0.13);
+            joints[11] = joints[8] + DVec3::new(hips_fwd_xz.x * 0.13, -0.07, hips_fwd_xz.z * 0.13);
         }
 
         let sh_l = lift(&kpts17[5]);
@@ -489,7 +505,7 @@ impl PoseRetargeter {
             }
             None => {
                 let neck_r = align_dmat3(
-                    (rig.rest[15] - rig.rest[12]).as_dvec3(),
+                    r_thorax * (rig.rest[15] - rig.rest[12]).as_dvec3(),
                     pts[15] - pts[12],
                 ) * r_thorax;
                 world_rot[12] = neck_r;
@@ -573,15 +589,6 @@ fn solve_depth_child(parent_3d: DVec3, raw_child: DVec3, seg_len: f64, z_bias: f
         z_bias.signum() * rem_sq.sqrt() * 0.35
     };
     DVec3::new(raw_child.x, raw_child.y, parent_3d.z + dz)
-}
-
-#[inline]
-fn dmat3_from_mat3(m: Mat3) -> DMat3 {
-    DMat3::from_cols(
-        m.x_axis.as_dvec3(),
-        m.y_axis.as_dvec3(),
-        m.z_axis.as_dvec3(),
-    )
 }
 
 #[cfg(test)]

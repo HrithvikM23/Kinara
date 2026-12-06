@@ -1,6 +1,6 @@
 //! Causal live foot contact pinning and two-bone leg IK (`ref/mocap/pear/foot_lock.py`).
 
-use glam::{DMat3, DQuat, DVec3, Mat3};
+use glam::{DMat3, DQuat, DVec3};
 
 use crate::skeleton::{align_dmat3, unit_dvec3, MixamoRig, PoseFrame};
 
@@ -174,7 +174,7 @@ impl LiveFootLock {
         let sole_points: [DVec3; 2] = std::array::from_fn(|side| {
             let ankle = leg_chains[side].2;
             frame.world_positions[ankle].as_dvec3()
-                + to_dmat3(frame.world_rotations[ankle]) * sole_offsets[side].as_dvec3()
+                + frame.world_rotations[ankle].as_dmat3() * sole_offsets[side].as_dvec3()
         });
         let targets: [DVec3; 2] =
             std::array::from_fn(|side| self.feet[side].update(sole_points[side], dt, true));
@@ -190,7 +190,7 @@ impl LiveFootLock {
             reach[side] = maximum;
             if self.feet[side].strength > 1e-4 {
                 let target_ankle =
-                    targets[side] - to_dmat3(frame.world_rotations[ankle]) * sole_offsets[side].as_dvec3();
+                    targets[side] - frame.world_rotations[ankle].as_dmat3() * sole_offsets[side].as_dvec3();
                 let horiz = DVec3::new(target_ankle.x - a.x, 0.0, target_ankle.z - a.z).length();
                 if horiz < maximum {
                     let drop = (target_ankle.y + (maximum * maximum - horiz * horiz).sqrt() - a.y)
@@ -220,7 +220,7 @@ impl LiveFootLock {
             let b = frame.world_positions[knee].as_dvec3();
             let c = frame.world_positions[ankle].as_dvec3();
             let mut target =
-                targets[side] - to_dmat3(world_rot[ankle]) * sole_offsets[side].as_dvec3();
+                targets[side] - world_rot[ankle].as_dmat3() * sole_offsets[side].as_dvec3();
             target.y += self.shift * (1.0 - self.feet[side].strength);
 
             let l1 = (b - a).length();
@@ -245,7 +245,7 @@ impl LiveFootLock {
             let mut knee_side = b - a - axis * (b - a).dot(axis);
             if knee_side.length() < 0.001 {
                 let fallback = self.poles[side]
-                    .unwrap_or_else(|| to_dmat3(world_rot[hip]).z_axis);
+                    .unwrap_or_else(|| world_rot[hip].as_dmat3().z_axis);
                 knee_side = fallback - axis * fallback.dot(axis);
             }
             if knee_side.length() < 1e-8 {
@@ -278,8 +278,8 @@ impl LiveFootLock {
             let applied0 = self.smooth_correction(side, 0, desired[0], dt);
             let applied1 = self.smooth_correction(side, 1, desired[1], dt);
 
-            world_rot[hip] = (applied0 * to_dmat3(world_rot[hip])).as_mat3();
-            world_rot[knee] = (applied1 * to_dmat3(world_rot[knee])).as_mat3();
+            world_rot[hip] = (applied0 * world_rot[hip].as_dmat3()).as_mat3();
+            world_rot[knee] = (applied1 * world_rot[knee].as_dmat3()).as_mat3();
         }
         frame.set_from_world_rotations(rig, &world_rot);
     }
@@ -301,7 +301,7 @@ pub fn apply_offline_foot_contacts(frames: &mut [PoseFrame], rig: &MixamoRig, en
             .iter()
             .map(|f| {
                 f.world_positions[ankle].as_dvec3()
-                    + to_dmat3(f.world_rotations[ankle]) * sole_offsets[side].as_dvec3()
+                    + f.world_rotations[ankle].as_dmat3() * sole_offsets[side].as_dvec3()
             })
             .collect();
 
@@ -371,7 +371,7 @@ pub fn apply_offline_foot_contacts(frames: &mut [PoseFrame], rig: &MixamoRig, en
             let b = frame.world_positions[knee].as_dvec3();
             let c = frame.world_positions[ankle].as_dvec3();
             let target_ankle =
-                targets[t] - to_dmat3(world_rot[ankle]) * sole_offsets[side].as_dvec3();
+                targets[t] - world_rot[ankle].as_dmat3() * sole_offsets[side].as_dvec3();
             let l1 = (b - a).length();
             let l2 = (c - b).length();
             let reach = (l1 + l2 - 1e-7).min((c - a).length());
@@ -383,7 +383,7 @@ pub fn apply_offline_foot_contacts(frames: &mut [PoseFrame], rig: &MixamoRig, en
             let clamped = dist.clamp((l1 - l2).abs() + 1e-7, reach);
             let mut knee_side = b - a - axis * (b - a).dot(axis);
             if knee_side.length() < 1e-4 {
-                knee_side = to_dmat3(world_rot[hip]).z_axis;
+                knee_side = world_rot[hip].as_dmat3().z_axis;
                 knee_side -= axis * knee_side.dot(axis);
             }
             let pole = unit_dvec3(knee_side, DVec3::Z);
@@ -394,20 +394,11 @@ pub fn apply_offline_foot_contacts(frames: &mut [PoseFrame], rig: &MixamoRig, en
 
             let r0 = align_dmat3(b - a, new_b - a);
             let r1 = align_dmat3(c - b, new_c - new_b);
-            world_rot[hip] = (r0 * to_dmat3(world_rot[hip])).as_mat3();
-            world_rot[knee] = (r1 * to_dmat3(world_rot[knee])).as_mat3();
+            world_rot[hip] = (r0 * world_rot[hip].as_dmat3()).as_mat3();
+            world_rot[knee] = (r1 * world_rot[knee].as_dmat3()).as_mat3();
             frame.set_from_world_rotations(rig, &world_rot);
         }
     }
-}
-
-#[inline]
-fn to_dmat3(m: Mat3) -> DMat3 {
-    DMat3::from_cols(
-        m.x_axis.as_dvec3(),
-        m.y_axis.as_dvec3(),
-        m.z_axis.as_dvec3(),
-    )
 }
 
 #[cfg(test)]

@@ -186,10 +186,14 @@ impl PoseTemporalFilter {
     }
 
     pub fn apply(&mut self, frame: &mut PoseFrame, rig: &MixamoRig) {
-        let dt = self
-            .last_time
-            .map(|t| (frame.timestamp - t).max(0.0))
-            .unwrap_or(0.0);
+        let dt = match self.last_time {
+            Some(t) if frame.timestamp < t => {
+                self.reset();
+                0.0
+            }
+            Some(t) => frame.timestamp - t,
+            None => 0.0,
+        };
         self.last_time = Some(frame.timestamp);
         let root_filtered = self.root_filter.update(frame.root_pos.as_dvec3(), dt);
         let local_filtered = self.rot_filter.update(&frame.local_rotations, dt);
@@ -201,9 +205,14 @@ impl PoseTemporalFilter {
         frame.local_rotations = local_filtered;
         if let Some(ref mut shapes) = frame.face_blendshapes {
             if let Some(ref prev) = self.prev_shapes {
+                let alpha = (if dt > 0.0 {
+                    1.0 - (-dt / 0.04).exp()
+                } else {
+                    0.45
+                }) as f32;
                 for (name, val) in shapes.iter_mut() {
                     if let Some((_, pval)) = prev.iter().find(|(n, _)| n == name) {
-                        *val = *pval * 0.55 + *val * 0.45;
+                        *val = *pval * (1.0 - alpha) + *val * alpha;
                     }
                 }
             }

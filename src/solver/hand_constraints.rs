@@ -1,9 +1,9 @@
 //! Hand and 30-DOF Mixamo finger solver from 21 3D/2D hand landmarks (`0=wrist, 1..20=fingers`).
 
-use glam::{DMat3, DVec3, Mat3};
+use glam::{DMat3, DVec3};
 
 use crate::skeleton::{
-    align_dmat3, fit_frame, unit_dvec3, MixamoRig, Point, PoseFrame, BONE_COUNT,
+    align_dmat3, fit_frame, unit_dvec3, MixamoRig, Point, PoseFrame,
 };
 
 const FINGER_LM_INDICES: [[usize; 4]; 5] = [
@@ -33,7 +33,7 @@ pub fn apply_hand_landmarks(
     }
 
     let pts: [DVec3; 21] = std::array::from_fn(|i| landmarks_yup[i].vec3().as_dvec3());
-    let forearm_rot = dmat3_from_mat3(frame.world_rotations[rig.parents[wrist_bone] as usize]);
+    let forearm_rot = frame.world_rotations[rig.parents[wrist_bone] as usize].as_dmat3();
 
     // Observed palm axes: wrist -> middle MCP, and pinky MCP -> index MCP (direction of +Z in rest T-pose).
     let obs_fwd = unit_dvec3(pts[9] - pts[0], forearm_rot.x_axis * sign);
@@ -71,9 +71,16 @@ pub fn apply_hand_landmarks(
             }
             let obs_dir = unit_dvec3(seg_vec, rest_dir);
             let seg_world = if f_idx == 0 {
-                // Thumb CMC/MCP/IP retains 3-DOF opposition with hyperextension guard on distal joints.
-                let expected_dir = parent_world * rest_dir;
-                align_dmat3(expected_dir, obs_dir) * parent_world
+                // Thumb CMC/MCP/IP retains 3-DOF opposition with 75° max rotation guard per phalanx.
+                let expected_dir = unit_dvec3(parent_world * rest_dir, DVec3::X);
+                let axis = expected_dir.cross(obs_dir);
+                let ang = expected_dir.dot(obs_dir).clamp(-1.0, 1.0).acos();
+                let max_ang = 75.0_f64.to_radians();
+                if axis.length_squared() > 1e-8 && ang > max_ang {
+                    DMat3::from_axis_angle(axis.normalize(), max_ang) * parent_world
+                } else {
+                    align_dmat3(expected_dir, obs_dir) * parent_world
+                }
             } else {
                 // Finger local frame in parent_world: forward = rest_dir, palmar down = -rest_palm_n, flex axis = cross.
                 let flex_down = -rest_palm_n;
@@ -108,27 +115,13 @@ pub fn apply_hand_landmarks(
     }
 
     // Write back local rotations for wrist + fingers without perturbing body ancestors.
-    let mut updated = world_rot;
-    for j in (wrist_bone..=wrist_bone).chain(finger_base_bone..(finger_base_bone + 15)) {
-        updated[j] = world_rot[j];
-    }
-    let _ = BONE_COUNT;
-    frame.set_from_world_rotations(rig, &updated);
-}
-
-#[inline]
-fn dmat3_from_mat3(m: Mat3) -> DMat3 {
-    DMat3::from_cols(
-        m.x_axis.as_dvec3(),
-        m.y_axis.as_dvec3(),
-        m.z_axis.as_dvec3(),
-    )
+    frame.set_from_world_rotations(rig, &world_rot);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::Vec3;
+    use glam::{Mat3, Vec3};
 
     #[test]
     fn test_hand_landmarks_bend_fingers_without_nan() {
