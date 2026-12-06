@@ -67,6 +67,9 @@ impl AdaptiveVec3Filter {
     }
 
     pub fn update(&mut self, value: DVec3, dt: f64) -> DVec3 {
+        if !value.is_finite() {
+            return if self.raw.is_some() { self.value } else { DVec3::ZERO };
+        }
         if self.raw.is_some() && dt == 0.0 {
             return self.value;
         }
@@ -125,35 +128,49 @@ impl AdaptiveRotationFilter {
             return self.value.map(|m| m.as_mat3());
         }
         let x: [DMat3; BONE_COUNT] = std::array::from_fn(|i| {
-            DMat3::from_cols(
-                rot[i].x_axis.as_dvec3(),
-                rot[i].y_axis.as_dvec3(),
-                rot[i].z_axis.as_dvec3(),
-            )
+            if rot[i].is_finite() {
+                DMat3::from_cols(
+                    rot[i].x_axis.as_dvec3(),
+                    rot[i].y_axis.as_dvec3(),
+                    rot[i].z_axis.as_dvec3(),
+                )
+            } else {
+                DMat3::IDENTITY
+            }
         });
         let Some(prev_raw) = self.raw else {
             self.raw = Some(x);
             self.value = x;
             self.derivative = [DVec3::ZERO; BONE_COUNT];
-            return *rot;
+            return x.map(|m| m.as_mat3());
         };
         if !(dt > 0.0 && dt <= 0.25) {
             self.raw = Some(x);
             self.value = x;
             self.derivative = [DVec3::ZERO; BONE_COUNT];
-            return *rot;
+            return x.map(|m| m.as_mat3());
         }
         let d_alpha = alpha(1.0, dt);
+        let mut next_raw = prev_raw;
         for j in 0..BONE_COUNT {
+            if !rot[j].is_finite() {
+                continue;
+            }
             let delta = mat3_log_rotvec(x[j] * prev_raw[j].transpose()) / dt;
+            if !delta.is_finite() {
+                continue;
+            }
             self.derivative[j] += d_alpha * (delta - self.derivative[j]);
             let speed = self.derivative[j].length();
             let cutoff = (self.min_cutoff + self.beta * speed).min(self.max_cutoff);
             let a = alpha(cutoff, dt);
             let residual = mat3_log_rotvec(self.value[j].transpose() * x[j]);
-            self.value[j] *= rotvec_exp_mat3(residual * a);
+            if residual.is_finite() {
+                self.value[j] *= rotvec_exp_mat3(residual * a);
+                next_raw[j] = x[j];
+            }
         }
-        self.raw = Some(x);
+        self.raw = Some(next_raw);
         self.value.map(|m| m.as_mat3())
     }
 }
@@ -204,19 +221,29 @@ impl PoseTemporalFilter {
         );
         frame.local_rotations = local_filtered;
         if let Some(ref mut shapes) = frame.face_blendshapes {
-            if let Some(ref prev) = self.prev_shapes {
-                let alpha = (if dt > 0.0 {
-                    1.0 - (-dt / 0.04).exp()
+            if dt == 0.0 {
+                if let Some(ref prev) = self.prev_shapes {
+                    *shapes = prev.clone();
                 } else {
-                    0.45
-                }) as f32;
-                for (name, val) in shapes.iter_mut() {
-                    if let Some((_, pval)) = prev.iter().find(|(n, _)| n == name) {
-                        *val = *pval * (1.0 - alpha) + *val * alpha;
+                    self.prev_shapes = Some(shapes.clone());
+                }
+            } else {
+                if let Some(ref prev) = self.prev_shapes {
+                    let alpha = (1.0 - (-dt / 0.04).exp()) as f32;
+                    for (name, val) in shapes.iter_mut() {
+                        if let Some((_, pval)) = prev.iter().find(|(n, _)| n == name) {
+                            *val = if val.is_finite() {
+                                *pval * (1.0 - alpha) + *val * alpha
+                            } else {
+                                *pval
+                            };
+                        } else if !val.is_finite() {
+                            *val = 0.0;
+                        }
                     }
                 }
+                self.prev_shapes = Some(shapes.clone());
             }
-            self.prev_shapes = Some(shapes.clone());
         }
         frame.update_fk(rig);
     }

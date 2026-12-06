@@ -1,6 +1,6 @@
 //! Hand and 30-DOF Mixamo finger solver from 21 3D/2D hand landmarks (`0=wrist, 1..20=fingers`).
 
-use glam::{DMat3, DVec3};
+use glam::{DMat3, DQuat, DVec3};
 
 use crate::skeleton::{
     align_dmat3, fit_frame, unit_dvec3, MixamoRig, Point, PoseFrame,
@@ -51,10 +51,22 @@ pub fn apply_hand_landmarks(
     let rest_palm_n = DVec3::Y;
 
     let mut world_rot = frame.world_rotations;
-    let wrist_rot = fit_frame(
+    let wrist_raw = fit_frame(
         &[rest_fwd, rest_across, rest_palm_n],
         &[obs_fwd, obs_across, obs_palm_n],
     );
+    let r_rel = forearm_rot.transpose() * wrist_raw;
+    let mut q_rel = DQuat::from_mat3(&r_rel).normalize();
+    if q_rel.w < 0.0 {
+        q_rel = -q_rel;
+    }
+    let (rel_axis, rel_angle) = q_rel.to_axis_angle();
+    let max_wrist = 85.0_f64.to_radians();
+    let wrist_rot = if rel_angle > max_wrist && rel_axis.is_finite() {
+        forearm_rot * DMat3::from_axis_angle(rel_axis, max_wrist)
+    } else {
+        wrist_raw
+    };
     world_rot[wrist_bone] = wrist_rot.as_mat3();
 
     // Solve all 5 fingers x 3 segments with biomechanical hinge, tendon, and fist-abduction rules.

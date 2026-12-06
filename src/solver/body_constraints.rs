@@ -48,11 +48,14 @@ impl HingeSolver {
             let normal0 = axis_f.as_dvec3();
 
             let p_upper = frame.world_positions[upper].as_dvec3();
+            let limb_off = observed_points
+                .map(|o| p_upper - o[upper].as_dvec3())
+                .unwrap_or(DVec3::ZERO);
             let p_mid = observed_points
-                .map(|o| o[middle].as_dvec3())
+                .map(|o| o[middle].as_dvec3() + limb_off)
                 .unwrap_or_else(|| frame.world_positions[middle].as_dvec3());
             let p_end = observed_points
-                .map(|o| o[end].as_dvec3())
+                .map(|o| o[end].as_dvec3() + limb_off)
                 .unwrap_or_else(|| frame.world_positions[end].as_dvec3());
 
             let u_obs = unit_dvec3(p_mid - p_upper, u0);
@@ -81,7 +84,7 @@ impl HingeSolver {
             let t = ((observed_height - low) / (high - low).max(1e-9)).clamp(0.0, 1.0);
             let mut weight = t * t * (3.0 - 2.0 * t);
 
-            // Anatomical pole-vector prior: knees bend forward (+Z in pelvis), elbows backward/outward (-Z ±X in thorax)
+            // Anatomical pole-vector prior: knees bend forward (+Z in pelvis), elbows soft-biased backward/outward
             let pole_prior = if upper < 3 {
                 unit_dvec3(rotations[0] * DVec3::Z, DVec3::Z)
             } else {
@@ -91,13 +94,13 @@ impl HingeSolver {
                     DVec3::NEG_Z,
                 )
             };
-            if (-candidate.cross(direction)).dot(pole_prior) < 0.0 {
+            if upper < 3 && (-candidate.cross(direction)).dot(pole_prior) < 0.0 {
                 weight = 0.0;
             }
             if candidate.dot(hint) < 0.0 && observed_height < high {
                 weight = 0.0;
             }
-            if (-hint.cross(direction)).dot(pole_prior) < 0.0 {
+            if upper < 3 && (-hint.cross(direction)).dot(pole_prior) < 0.0 {
                 hint = unit_dvec3(pole_prior.cross(direction), hint);
             }
 
@@ -121,11 +124,8 @@ impl HingeSolver {
             //   blending smoothly with observed plane when confident and consistent with thorax posterior prior.
             if upper < 3 {
                 let leg_pole = unit_dvec3(rotations[0] * DVec3::X, DVec3::X);
-                let blended = if prev_opt.is_some() {
-                    unit_dvec3(0.65 * leg_pole + 0.35 * transported, leg_pole)
-                } else {
-                    leg_pole
-                };
+                let obs_w = 0.35 + 0.50 * weight;
+                let blended = unit_dvec3(obs_w * normal + (1.0 - obs_w) * leg_pole, leg_pole);
                 normal = perpendicular_dvec3(blended, direction, hint);
                 let pelvis_fwd = unit_dvec3(rotations[0] * DVec3::Z, DVec3::Z);
                 if (-normal.cross(direction)).dot(pelvis_fwd) < 0.0 {
@@ -163,7 +163,7 @@ impl HingeSolver {
             let distance = delta.length().clamp(min_reach, max_reach);
 
             let mut normal = perpendicular_dvec3(normal, direction, hint);
-            if (-normal.cross(direction)).dot(pole_prior) < 0.0 {
+            if upper < 3 && (-normal.cross(direction)).dot(pole_prior) < 0.0 {
                 normal = unit_dvec3(pole_prior.cross(direction), normal);
             }
 
@@ -278,11 +278,8 @@ impl PoseRetargeter {
         joints[9] = hip_mid.lerp(shoulder_mid, 0.92);
         joints[12] = shoulder_mid + unit_dvec3(shoulder_mid - hip_mid, DVec3::Y) * (0.14 * torso_h);
         let ear_mid = (pts33[7] + pts33[8]) * 0.5;
-        joints[15] = if world_33[7].confidence > 0.2 && world_33[8].confidence > 0.2 {
-            ear_mid
-        } else {
-            pts33[0]
-        };
+        let ears_ok = world_33[7].confidence > 0.2 && world_33[8].confidence > 0.2;
+        joints[15] = if ears_ok { ear_mid } else { pts33[0] };
         joints[13] = shoulder_mid.lerp(pts33[11], 0.35);
         joints[14] = shoulder_mid.lerp(pts33[12], 0.35);
         joints[16] = pts33[11];
@@ -327,16 +324,16 @@ impl PoseRetargeter {
             )
         };
 
-        let head_look = {
+        let head_look = ears_ok.then(|| {
             let nose = pts33[0];
             let face_fwd = unit_dvec3(nose - ear_mid, DVec3::Z);
             let face_left = unit_dvec3(pts33[7] - pts33[8], DVec3::X);
-            Some(HeadTarget::Basis(
+            HeadTarget::Basis(
                 face_left,
                 unit_dvec3(face_fwd.cross(face_left), DVec3::Y),
                 face_fwd,
-            ))
-        };
+            )
+        });
         let conf = world_33[11..29]
             .iter()
             .map(|p| p.confidence)
@@ -365,8 +362,13 @@ impl PoseRetargeter {
         let focal = img_w.max(img_h).max(64.0) * 1.2;
         let depth = (focal * meters_per_px).clamp(0.6, 15.0) as f64;
         let cam_x = ((mid_hip_2d.x - img_w * 0.5) * meters_per_px) as f64;
-        let min_ankle_y = kpts17[15].y.max(kpts17[16].y);
-        let pelvis_above_ankle = ((min_ankle_y - mid_hip_2d.y).max(20.0) * meters_per_px) as f64;
+        let pelvis_above_ankle = [kpts17[15], kpts17[16]]
+            .iter()
+            .filter(|p| p.confidence > 0.2)
+            .map(|p| p.y)
+            .reduce(f32::max)
+            .map(|min_ankle_y| ((min_ankle_y - mid_hip_2d.y).max(20.0) * meters_per_px) as f64)
+            .unwrap_or_else(|| (rig.rest[0].y - 0.08).max(0.5) as f64);
         let placed = DVec3::new(cam_x, pelvis_above_ankle + 0.08, -depth);
         let origin = *self
             .origin
@@ -388,16 +390,16 @@ impl PoseRetargeter {
         joints[0] = DVec3::new(0.0, pelvis_above_ankle + 0.08, 0.0);
         joints[1] = lift(&kpts17[11]);
         joints[2] = lift(&kpts17[12]);
-        joints[4] = solve_depth_child(joints[1], lift(&kpts17[13]), (rig.rest[4] - rig.rest[1]).length() as f64, 0.35);
-        joints[5] = solve_depth_child(joints[2], lift(&kpts17[14]), (rig.rest[5] - rig.rest[2]).length() as f64, 0.35);
-        joints[7] = solve_depth_child(joints[4], lift(&kpts17[15]), (rig.rest[7] - rig.rest[4]).length() as f64, -0.15);
-        joints[8] = solve_depth_child(joints[5], lift(&kpts17[16]), (rig.rest[8] - rig.rest[5]).length() as f64, -0.15);
-
         let hip_span_v = joints[1] - joints[2];
         let hips_fwd_xz = unit_dvec3(
             DVec3::new(-hip_span_v.z, 0.0, hip_span_v.x),
             DVec3::Z,
         );
+        let hip_facing_z = hips_fwd_xz.z;
+        joints[4] = solve_depth_child(joints[1], lift(&kpts17[13]), (rig.rest[4] - rig.rest[1]).length() as f64, 0.35 * hip_facing_z);
+        joints[5] = solve_depth_child(joints[2], lift(&kpts17[14]), (rig.rest[5] - rig.rest[2]).length() as f64, 0.35 * hip_facing_z);
+        joints[7] = solve_depth_child(joints[4], lift(&kpts17[15]), (rig.rest[7] - rig.rest[4]).length() as f64, -0.15 * hip_facing_z);
+        joints[8] = solve_depth_child(joints[5], lift(&kpts17[16]), (rig.rest[8] - rig.rest[5]).length() as f64, -0.15 * hip_facing_z);
         if let Some(f6) = feet6 {
             let l_toe = lift(&f6[0]);
             let r_toe = lift(&f6[3]);
@@ -429,10 +431,11 @@ impl PoseRetargeter {
         joints[14] = sh_mid.lerp(sh_r, 0.35);
         joints[16] = sh_l;
         joints[17] = sh_r;
-        joints[18] = solve_depth_child(joints[16], lift(&kpts17[7]), (rig.rest[18] - rig.rest[16]).length() as f64, -0.2);
-        joints[19] = solve_depth_child(joints[17], lift(&kpts17[8]), (rig.rest[19] - rig.rest[17]).length() as f64, -0.2);
-        joints[20] = solve_depth_child(joints[18], lift(&kpts17[9]), (rig.rest[20] - rig.rest[18]).length() as f64, 0.35);
-        joints[21] = solve_depth_child(joints[19], lift(&kpts17[10]), (rig.rest[21] - rig.rest[19]).length() as f64, 0.35);
+        let sh_facing_z = unit_dvec3(DVec3::new(-(sh_l - sh_r).z, 0.0, (sh_l - sh_r).x), hips_fwd_xz).z;
+        joints[18] = solve_depth_child(joints[16], lift(&kpts17[7]), (rig.rest[18] - rig.rest[16]).length() as f64, -0.2 * sh_facing_z);
+        joints[19] = solve_depth_child(joints[17], lift(&kpts17[8]), (rig.rest[19] - rig.rest[17]).length() as f64, -0.2 * sh_facing_z);
+        joints[20] = solve_depth_child(joints[18], lift(&kpts17[9]), (rig.rest[20] - rig.rest[18]).length() as f64, 0.35 * sh_facing_z);
+        joints[21] = solve_depth_child(joints[19], lift(&kpts17[10]), (rig.rest[21] - rig.rest[19]).length() as f64, 0.35 * sh_facing_z);
 
         let head_target = Some(HeadTarget::Keypoints2d { kpts17, face68 });
         let conf = kpts17.iter().map(|p| p.confidence).sum::<f32>() / 17.0;
@@ -586,7 +589,7 @@ fn solve_depth_child(parent_3d: DVec3, raw_child: DVec3, seg_len: f64, z_bias: f
     let dz = if raw_child.z.abs() > 1e-3 {
         raw_child.z - parent_3d.z
     } else {
-        z_bias.signum() * rem_sq.sqrt() * 0.35
+        z_bias.clamp(-1.0, 1.0) * rem_sq.sqrt() * 0.35
     };
     DVec3::new(raw_child.x, raw_child.y, parent_3d.z + dz)
 }

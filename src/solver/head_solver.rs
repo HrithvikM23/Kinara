@@ -64,7 +64,7 @@ pub fn solve_head_from_2d(
     let roll = if raw_span >= 4.0 {
         let lx = eye_vec_yup.dot(r_thorax * DVec3::X);
         let ly = eye_vec_yup.dot(r_thorax * DVec3::Y);
-        ly.atan2(lx)
+        if lx > 0.0 { ly.atan2(lx) } else { 0.0 }
     } else {
         0.0
     };
@@ -125,7 +125,7 @@ pub fn apply_head_from_facemesh(pts: &[[f32; 3]], rig: &MixamoRig, frame: &mut P
         DVec3::new(p[0] as f64, -(p[1] as f64), -(p[2] as f64))
     };
 
-    let head_left_raw = to_yup(234) - to_yup(454);
+    let head_left_raw = to_yup(454) - to_yup(234);
     let head_up_raw = to_yup(10) - to_yup(152);
     if head_left_raw.length() < 1e-4 || head_up_raw.length() < 1e-4 {
         return;
@@ -382,8 +382,8 @@ mod tests {
         let mut frame = PoseFrame::neutral(&rig, 0, 0.0, glam::Vec3::new(0.0, 0.94, 0.0));
         let mut pts = vec![[0.5_f32, 0.5, 0.0]; 478];
         // Yawed left ~30 deg in 256-normalized crop (Y-down, Z-into-screen)
-        pts[234] = [0.75, 0.5, 0.15];
-        pts[454] = [0.25, 0.5, -0.15];
+        pts[234] = [0.25, 0.5, -0.15];
+        pts[454] = [0.75, 0.5, 0.15];
         pts[10] = [0.5, 0.2, 0.0];
         pts[152] = [0.5, 0.8, 0.0];
 
