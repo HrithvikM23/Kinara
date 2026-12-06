@@ -87,7 +87,7 @@ class RigTarget:
             parents.append(parent)
             binds.append((bind, length))
 
-        key = sha256(json.dumps(bones, ensure_ascii=False, separators=(',', ':')).encode('utf-8')).hexdigest()
+        key = schema.get('rig_key') or sha256(json.dumps(bones, ensure_ascii=False, separators=(',', ':')).encode('utf-8')).hexdigest()
         actor = schema['actor']
         registry = registry_key(actor, key)
         collection = managed_collection(context.scene)

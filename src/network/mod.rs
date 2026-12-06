@@ -6,7 +6,7 @@
 //! Client tags: `'V'` (enable selection tracking), `'B'` (request bake), `'A'` (detach actor).
 
 use anyhow::Result;
-use glam::{DMat3, DVec3, Mat3, Vec3};
+use glam::{DVec3, Mat3, Vec3};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
@@ -27,6 +27,7 @@ struct StreamRigSchema<'a> {
     name: &'a str,
     slot: u32,
     bones: &'a [(String, i32, [f32; 12], f32)],
+    rig_key: &'a str,
     bake: u8,
     selection: u8,
 }
@@ -96,7 +97,6 @@ impl StreamRig {
     /// Encodes a live Z-up rigid pose (`52 * 48` little-endian bytes) matching `bone_stream.py::pose`.
     pub fn encode_pose(&self, frame: &PoseFrame) -> Vec<u8> {
         let mut out = Vec::with_capacity(BONE_COUNT * 48);
-        let _ = DMat3::IDENTITY;
         for j in 0..BONE_COUNT {
             let rot = Y_TO_Z * frame.world_rotations[j] * self.display[j];
             let pos = Y_TO_Z * frame.world_positions[j];
@@ -119,6 +119,7 @@ impl StreamRig {
             name: actor_name,
             slot,
             bones: &self.bones,
+            rig_key: &self.rig_key,
             bake: 1,
             selection: 1,
         };
@@ -300,8 +301,8 @@ impl BlenderStreamServer {
             }
 
             if c.include_selection {
-                snap.extend_from_slice(&(encoded.len() as u16).to_le_bytes());
-                for entry in &encoded {
+                snap.extend_from_slice(&(visible_entries.len() as u16).to_le_bytes());
+                for entry in &visible_entries {
                     snap.extend_from_slice(&entry.abytes);
                 }
             }
@@ -379,8 +380,11 @@ impl BlenderStreamServer {
             }
         }
         for (idx, actor_hex) in to_bake {
-            let _ = self.send_bake_to_client(idx, &actor_hex);
+            if self.send_bake_to_client(idx, &actor_hex).is_err() {
+                self.clients[idx].closed = true;
+            }
         }
+        self.clients.retain(|c| !c.closed);
     }
 
     fn send_bake_to_client(&mut self, idx: usize, actor_hex: &str) -> Result<()> {
@@ -398,17 +402,15 @@ impl BlenderStreamServer {
             actor: actor_hex,
             rig: &self.rig.rig_key,
             fps: self.fps,
-            frames: poses.len(),
+            frames: poses.last().map_or(0, |(idx, _)| *idx as usize + 1),
         };
         let hdr_pkt = encode_packet(b'H', &serde_json::to_vec(&header)?)?;
         write_all_nonblocking(&mut self.clients[idx].stream, &hdr_pkt)?;
 
         for chunk in poses.chunks(16) {
             let mut payload = Vec::with_capacity(chunk.len() * (4 + BONE_COUNT * 48));
-            for (seq_idx, (_, pose)) in chunk.iter().enumerate() {
-                let base_idx = (chunk.as_ptr() as usize - poses.as_ptr() as usize)
-                    / std::mem::size_of::<(u32, Vec<u8>)>();
-                payload.extend_from_slice(&((base_idx + seq_idx) as u32).to_le_bytes());
+            for (frame_idx, pose) in chunk {
+                payload.extend_from_slice(&frame_idx.to_le_bytes());
                 payload.extend_from_slice(pose);
             }
             let pkt = encode_packet(b'D', &payload)?;
