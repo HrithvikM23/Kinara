@@ -354,11 +354,13 @@ pub fn export_to_fbx_with_options(
         }
     }
     let leaf_count = is_parent.iter().filter(|&&has_child| !has_child).count();
+    let root_count = binding.parents.iter().filter(|&&p| p < 0).count();
     let static_obj_count = 1 + BONE_COUNT * 2 + leaf_count * 2 + 3; // armature + limbs + attrs + ends + bindpose + stack + layer
+    let anim_obj_count = (root_count + BONE_COUNT) * 4; // AnimationCurveNode + 3 AnimationCurves per triple
 
     let defs_elem = begin_elem(&mut out, "Definitions", &[])?;
     write_leaf(&mut out, "Version", &[Prop::I32(100)])?;
-    write_leaf(&mut out, "Count", &[Prop::I32(static_obj_count as i32)])?;
+    write_leaf(&mut out, "Count", &[Prop::I32((static_obj_count + anim_obj_count) as i32)])?;
     end_elem(&mut out, "Definitions", 0, defs_elem, true)?;
 
     // Objects
@@ -629,13 +631,11 @@ pub fn export_to_fbx_with_options(
                 mat3_to_euler_xyz_rad(pre_t * local)
             })
             .collect();
-        continuous_angles(&mut rads);
         if options.prepend_tpose {
             let lead_mat = arm_defaults[j].unwrap_or(DMat3::IDENTITY);
-            let mut pair = [rads[0], mat3_to_euler_xyz_rad(lead_mat)];
-            continuous_angles(&mut pair);
-            rads.insert(0, pair[1]);
+            rads.insert(0, mat3_to_euler_xyz_rad(lead_mat));
         }
+        continuous_angles(&mut rads);
         let degs: Vec<DVec3> = rads.into_iter().map(|r| r * (180.0 / std::f64::consts::PI)).collect();
         write_curve_triple(bone_id, "Lcl Rotation", "R", &degs)?;
     }

@@ -33,9 +33,9 @@ pub(crate) fn atomic_write_file(
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
     }
-    std::fs::rename(&tmp, path)?;
     Ok(())
 }

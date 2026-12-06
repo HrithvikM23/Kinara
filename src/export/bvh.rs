@@ -218,8 +218,9 @@ pub fn export_to_bvh(path: &Path, rig: &MixamoRig, frames: &[PoseFrame], fps: f6
         writeln!(out, "Frames: {n}")?;
         writeln!(out, "Frame Time: {:.10}", 1.0 / fps)?;
 
+        let origin_shift = rig.rest[0].as_dvec3() - binding.rest[0];
         for (t, frame) in frames.iter().enumerate() {
-            let r = frame.root_pos;
+            let r = frame.root_pos.as_dvec3() - origin_shift;
             write!(out, "{:.9} {:.9} {:.9}", r.x, r.y, r.z)?;
             for &j in &dfs_order {
                 let d = bone_degs[j][t];
