@@ -19,6 +19,7 @@ class Receiver:
     def __init__(self):
         self.sock = None
         self.data = bytearray()
+        self.tx_buf = bytearray()
         self.schemas = {}
         self.rigs = {}
         self.sequence = -1
@@ -62,6 +63,7 @@ class Receiver:
             self.sock.close()
         self.sock = None
         self.data.clear()
+        self.tx_buf.clear()
         self.schemas.clear()
         self.rigs.clear()
         self.sequence = -1
@@ -74,6 +76,20 @@ class Receiver:
         self.paused_for_context = False
         self.bad_frames = 0
         self.status = status
+
+    def _flush_tx(self):
+        while self.tx_buf and self.sock is not None:
+            try:
+                sent = self.sock.send(self.tx_buf)
+            except BlockingIOError:
+                break
+            if sent == 0:
+                raise ConnectionResetError('Stream socket closed.')
+            del self.tx_buf[:sent]
+
+    def _send(self, data):
+        self.tx_buf.extend(data)
+        self._flush_tx()
 
     def in_target(self, context):
         return self.scene_id == context.scene.session_uid and self.target_layer == context.view_layer.name
@@ -94,7 +110,7 @@ class Receiver:
             raise ValueError('Select an actively streaming armature in Object Mode.')
         job = BakeJob(context, *target)
         assert self.sock is not None
-        self.sock.sendall(b'B' + bytes.fromhex(job.actor) + bytes.fromhex(job.key))
+        self._send(b'B' + bytes.fromhex(job.actor) + bytes.fromhex(job.key))
         self.bake = job
         self.bake_pending = True
         self.bake_status = 'Requesting recorded motion...'
@@ -151,7 +167,7 @@ class Receiver:
         self.bake_status = f'Baked {len(job.times)} frames - rig detached'
         if self.sock is not None:
             try:
-                self.sock.sendall(b'A' + bytes.fromhex(job.actor))
+                self._send(b'A' + bytes.fromhex(job.actor))
             except OSError:
                 self.close('Stream stopped after baking.')
         return True
@@ -227,6 +243,7 @@ class Receiver:
             redraw = self.advance_bake(context)
             if self.sock is None:
                 return True
+            self._flush_tx()
             try:
                 if len(self.data) < LIMIT + 4:
                     chunk = self.sock.recv(256 * 1024)
@@ -258,7 +275,7 @@ class Receiver:
                     self.rigs.pop(slot, None)
                     self.snapshot = None
                     if schema.get('selection') == 1 and not self.selection_requested:
-                        self.sock.sendall(b'V')
+                        self._send(b'V')
                         self.selection_requested = True
                 elif kind == ord('S'):
                     self.snapshot = payload

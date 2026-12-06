@@ -134,8 +134,40 @@ struct ClientConn {
     include_selection: bool,
     detached: HashSet<String>,
     rx_buf: Vec<u8>,
+    tx_buf: Vec<u8>,
     pending_bakes: Vec<String>,
     closed: bool,
+}
+
+impl ClientConn {
+    fn flush_tx(&mut self) -> bool {
+        while !self.tx_buf.is_empty() {
+            match self.stream.write(&self.tx_buf) {
+                Ok(0) => {
+                    self.closed = true;
+                    return false;
+                }
+                Ok(n) => {
+                    self.tx_buf.drain(..n);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    self.closed = true;
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn queue_packet(&mut self, pkt: &[u8]) -> bool {
+        if self.tx_buf.len() + pkt.len() > 32 * 1024 * 1024 {
+            self.closed = true;
+            return false;
+        }
+        self.tx_buf.extend_from_slice(pkt);
+        self.flush_tx()
+    }
 }
 
 /// Non-blocking multi-actor TCP server speaking the full Blender BoneStream protocol.
@@ -186,6 +218,7 @@ impl BlenderStreamServer {
                 include_selection: false,
                 detached: HashSet::new(),
                 rx_buf: Vec::new(),
+                tx_buf: Vec::new(),
                 pending_bakes: Vec::new(),
                 closed: false,
             });
@@ -249,30 +282,28 @@ impl BlenderStreamServer {
 
         let rig = &self.rig;
         self.clients.retain_mut(|c| {
-            // Retain slot assignments only for currently active actors
             let active_hexes: HashSet<&str> = encoded.iter().map(|e| e.ahex.as_str()).collect();
-            c.declared_slots.retain(|k, _| active_hexes.contains(k.as_str()));
 
             let mut snap = Vec::with_capacity(10 + encoded.len() * (8 + BONE_COUNT * 48) + 64);
             snap.extend_from_slice(&seq.to_le_bytes());
 
-            let visible_entries: Vec<_> = encoded
+            let mut visible_entries: Vec<_> = encoded
                 .iter()
                 .filter(|e| !c.detached.contains(&e.ahex))
+                .take(MAX_ACTORS)
                 .collect();
-            snap.extend_from_slice(&(visible_entries.len() as u16).to_le_bytes());
+            let visible_hexes: HashSet<&str> = visible_entries.iter().map(|e| e.ahex.as_str()).collect();
 
+            let mut actor_slots = Vec::with_capacity(visible_entries.len());
             for entry in &visible_entries {
                 let ahex = &entry.ahex;
                 let aname = entry.name;
-                let frame_idx = entry.frame_idx;
-                let pose_bytes = &entry.pose_bytes;
                 let slot = if let Some(&(existing_slot, ref prev_key)) = c.declared_slots.get(ahex) {
                     if prev_key != &rig.rig_key {
                         let Ok(rpkt) = rig.build_rig_packet(ahex, aname, existing_slot) else {
                             return false;
                         };
-                        if write_all_nonblocking(&mut c.stream, &rpkt).is_err() {
+                        if !c.queue_packet(&rpkt) {
                             return false;
                         }
                         c.declared_slots
@@ -283,26 +314,42 @@ impl BlenderStreamServer {
                     let occupied: HashSet<u32> = c.declared_slots.values().map(|v| v.0).collect();
                     let next_slot = (1..=MAX_ACTORS as u32)
                         .find(|s| !occupied.contains(s))
-                        .unwrap_or(1);
+                        .or_else(|| {
+                            let evict_key = c
+                                .declared_slots
+                                .keys()
+                                .find(|k| !active_hexes.contains(k.as_str()))
+                                .or_else(|| c.declared_slots.keys().find(|k| !visible_hexes.contains(k.as_str())))?
+                                .clone();
+                            c.declared_slots.remove(&evict_key).map(|(s, _)| s)
+                        });
+                    let Some(next_slot) = next_slot else {
+                        continue;
+                    };
                     let Ok(rpkt) = rig.build_rig_packet(ahex, aname, next_slot) else {
                         return false;
                     };
-                    if write_all_nonblocking(&mut c.stream, &rpkt).is_err() {
+                    if !c.queue_packet(&rpkt) {
                         return false;
                     }
                     c.declared_slots
                         .insert(ahex.clone(), (next_slot, rig.rig_key.clone()));
                     next_slot
                 };
+                actor_slots.push((slot, *entry));
+            }
+            visible_entries.truncate(actor_slots.len());
 
+            snap.extend_from_slice(&(actor_slots.len() as u16).to_le_bytes());
+            for (slot, entry) in &actor_slots {
                 snap.extend_from_slice(&slot.to_le_bytes());
-                snap.extend_from_slice(&frame_idx.to_le_bytes());
-                snap.extend_from_slice(pose_bytes);
+                snap.extend_from_slice(&entry.frame_idx.to_le_bytes());
+                snap.extend_from_slice(&entry.pose_bytes);
             }
 
             if c.include_selection {
-                snap.extend_from_slice(&(visible_entries.len() as u16).to_le_bytes());
-                for entry in &visible_entries {
+                snap.extend_from_slice(&(actor_slots.len() as u16).to_le_bytes());
+                for (_, entry) in &actor_slots {
                     snap.extend_from_slice(&entry.abytes);
                 }
             }
@@ -310,12 +357,19 @@ impl BlenderStreamServer {
             let Ok(spkt) = encode_packet(b'S', &snap) else {
                 return false;
             };
-            write_all_nonblocking(&mut c.stream, &spkt).is_ok()
+            if c.tx_buf.len() > 256 * 1024 {
+                c.flush_tx()
+            } else {
+                c.queue_packet(&spkt)
+            }
         });
     }
 
     pub fn poll_client_commands(&mut self) {
         for client in &mut self.clients {
+            if !client.flush_tx() {
+                continue;
+            }
             let mut tmp = [0u8; 4096];
             loop {
                 match client.stream.read(&mut tmp) {
@@ -362,7 +416,7 @@ impl BlenderStreamServer {
                         } else if let Ok(err_pkt) =
                             encode_packet(b'F', b"Unexpected actor or rig key for bake.")
                         {
-                            let _ = write_all_nonblocking(&mut client.stream, &err_pkt);
+                            client.queue_packet(&err_pkt);
                         }
                     }
                     _ => {
@@ -390,34 +444,49 @@ impl BlenderStreamServer {
     fn send_bake_to_client(&mut self, idx: usize, actor_hex: &str) -> Result<()> {
         let Some(poses) = self.recorded_actors.get(actor_hex) else {
             let err = encode_packet(b'F', b"No recorded frames available to bake.")?;
-            let _ = write_all_nonblocking(&mut self.clients[idx].stream, &err);
+            self.clients[idx].queue_packet(&err);
             return Ok(());
         };
         if poses.is_empty() {
             let err = encode_packet(b'F', b"No recorded frames available to bake.")?;
-            let _ = write_all_nonblocking(&mut self.clients[idx].stream, &err);
+            self.clients[idx].queue_packet(&err);
+            return Ok(());
+        }
+        let base_frame = poses[0].0;
+        let count = poses
+            .last()
+            .map_or(0, |(idx, _)| idx.saturating_sub(base_frame) as usize + 1);
+        if count > MAX_BAKE_FRAMES {
+            let err = encode_packet(b'F', b"Recorded motion exceeds 36,000-frame bake limit.")?;
+            self.clients[idx].queue_packet(&err);
             return Ok(());
         }
         let header = BakeHeader {
             actor: actor_hex,
             rig: &self.rig.rig_key,
             fps: self.fps,
-            frames: poses.last().map_or(0, |(idx, _)| *idx as usize + 1),
+            frames: count,
         };
         let hdr_pkt = encode_packet(b'H', &serde_json::to_vec(&header)?)?;
-        write_all_nonblocking(&mut self.clients[idx].stream, &hdr_pkt)?;
+        if !self.clients[idx].queue_packet(&hdr_pkt) {
+            anyhow::bail!("peer closed connection");
+        }
 
         for chunk in poses.chunks(16) {
             let mut payload = Vec::with_capacity(chunk.len() * (4 + BONE_COUNT * 48));
             for (frame_idx, pose) in chunk {
-                payload.extend_from_slice(&frame_idx.to_le_bytes());
+                payload.extend_from_slice(&frame_idx.saturating_sub(base_frame).to_le_bytes());
                 payload.extend_from_slice(pose);
             }
             let pkt = encode_packet(b'D', &payload)?;
-            write_all_nonblocking(&mut self.clients[idx].stream, &pkt)?;
+            if !self.clients[idx].queue_packet(&pkt) {
+                anyhow::bail!("peer closed connection");
+            }
         }
         let done_pkt = encode_packet(b'Z', &[1u8])?;
-        write_all_nonblocking(&mut self.clients[idx].stream, &done_pkt)?;
+        if !self.clients[idx].queue_packet(&done_pkt) {
+            anyhow::bail!("peer closed connection");
+        }
         Ok(())
     }
 }
@@ -430,30 +499,6 @@ pub fn encode_packet(tag: u8, payload: &[u8]) -> Result<Vec<u8>> {
     out.push(tag);
     out.extend_from_slice(payload);
     Ok(out)
-}
-
-fn write_all_nonblocking(stream: &mut TcpStream, mut data: &[u8]) -> std::io::Result<()> {
-    let mut retries = 0usize;
-    while !data.is_empty() {
-        match stream.write(data) {
-            Ok(0) => {
-                return Err(std::io::Error::new(
-                    ErrorKind::WriteZero,
-                    "peer closed connection",
-                ))
-            }
-            Ok(n) => {
-                data = &data[n..];
-                retries = 0;
-            }
-            Err(e) if e.kind() == ErrorKind::WouldBlock && retries < 200 => {
-                retries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
