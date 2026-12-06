@@ -105,9 +105,12 @@ impl YoloxDetector {
                 candidates.push(BoundingBox::from_xyxy(x1, y1, x2, y2, score));
             }
         } else {
+            if outputs.len() < 1 {
+                return Ok(candidates);
+            }
             let (shape, data) = outputs[0].try_extract_tensor::<f32>()?;
-            let num_anchors = if shape.len() >= 2 { shape[1] as usize } else { 0 };
-            let stride = if shape.len() >= 3 { shape[2] as usize } else { 85 };
+            let num_anchors = if shape.len() >= 2 && shape[1] > 0 { shape[1] as usize } else { 0 };
+            let stride = if shape.len() >= 3 && shape[2] > 0 { shape[2] as usize } else { 85 };
             let mut grids: Vec<(f32, f32, f32)> = Vec::with_capacity(num_anchors);
             for &s_val in &[8usize, 16, 32] {
                 let gw = self.input_w / s_val;
@@ -118,10 +121,10 @@ impl YoloxDetector {
                     }
                 }
             }
-            let n = num_anchors.min(grids.len());
             if stride < 6 || scale <= 1e-6 {
                 return Ok(Vec::new());
             }
+            let n = num_anchors.min(grids.len()).min(data.len() / stride);
             for i in 0..n {
                 let row = &data[i * stride..(i + 1) * stride];
                 let obj = row[4];
@@ -262,6 +265,9 @@ impl RtmposePipeline {
         let (img_w, img_h) = (img.width() as f32, img.height() as f32);
         let detections = self.detector.detect_people(img, 0.35, max_people)?;
         if detections.is_empty() {
+            let _ = self.tracker.assign(&[]);
+            self.retargeters.retain(|id, _| self.tracker.has_id(*id));
+            self.last_good_coco.retain(|id, _| self.tracker.has_id(*id));
             return Ok(Vec::new());
         }
         let track_ids = self.tracker.assign(&detections);
@@ -291,8 +297,10 @@ impl RtmposePipeline {
             }
             let (sx_shape, sx_data) = outputs[0].try_extract_tensor::<f32>()?;
             let (sy_shape, sy_data) = outputs[1].try_extract_tensor::<f32>()?;
-            if sx_shape.len() < 3 || sy_shape.len() < 3 {
-                anyhow::bail!("Unexpected SimCC tensor rank: {:?} / {:?}", sx_shape, sy_shape);
+            if sx_shape.len() < 3 || sy_shape.len() < 3
+                || sx_shape[1] <= 0 || sx_shape[2] <= 0 || sy_shape[2] <= 0
+            {
+                anyhow::bail!("Unexpected SimCC tensor shape: {:?} / {:?}", sx_shape, sy_shape);
             }
             let kpts = decode_simcc_2d(
                 sx_data,
@@ -477,16 +485,27 @@ fn apply_hand_2d_lifted(
         let dy = -(pts_2d[i].y - pts_2d[0].y) * meters_per_px;
         lifted[i] = Point::new(dx, dy, 0.0, pts_2d[i].confidence);
     }
-    // Synthesize foreshortening Z curl so 2D-lifted fingers bend toward the camera when foreshortened.
-    let expected_seg = 0.030 * rig.scale;
+    // Synthesize foreshortening Z curl so 2D-lifted fingers bend toward palm-curl direction (+Z palm-facing, -Z dorsal).
+    let fwd_x = lifted[9].x - lifted[0].x;
+    let fwd_y = lifted[9].y - lifted[0].y;
+    let across_x = lifted[5].x - lifted[17].x;
+    let across_y = lifted[5].y - lifted[17].y;
+    let cross_z = across_x * fwd_y - across_y * fwd_x;
+    let dorsal_z = if is_right { -cross_z } else { cross_z };
+    let curl_sign = if dorsal_z <= 0.0 { 1.0_f32 } else { -1.0_f32 };
     for base in [1usize, 5, 9, 13, 17] {
         let mut z_acc = 0.0_f32;
         for step in 0..4 {
+            let expected_seg = if step == 0 {
+                if base == 1 { 0.045 * rig.scale } else { 0.090 * rig.scale }
+            } else {
+                0.030 * rig.scale
+            };
             let p_idx = if step == 0 { 0 } else { base + step - 1 };
             let c_idx = base + step;
             let len_2d = (lifted[c_idx].x - lifted[p_idx].x).hypot(lifted[c_idx].y - lifted[p_idx].y);
             if len_2d < expected_seg {
-                z_acc += (expected_seg * expected_seg - len_2d * len_2d).sqrt() * 0.65;
+                z_acc += curl_sign * (expected_seg * expected_seg - len_2d * len_2d).sqrt() * 0.65;
             }
             lifted[c_idx].z = z_acc;
         }

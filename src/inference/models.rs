@@ -212,11 +212,17 @@ pub fn ensure_model(model_dir: &Path, id: ModelId) -> Result<PathBuf> {
     }
 
     eprintln!("[Kinara] Fetching model {} -> {:?}", spec.filename, target);
-    let tmp = model_dir.join(format!("{}.download.tmp", spec.filename));
+    static TMP_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let uid = format!(
+        "{}.{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let tmp = model_dir.join(format!("{}.{}.download.tmp", spec.filename, uid));
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
 
     if spec.url.ends_with(".zip") {
-        let zip_tmp = model_dir.join(format!("{}.zip.tmp", spec.filename));
+        let zip_tmp = model_dir.join(format!("{}.{}.zip.tmp", spec.filename, uid));
         let status = Command::new(curl)
             .args(["-fL", "--retry", "2", "-o"])
             .arg(&zip_tmp)
@@ -228,19 +234,39 @@ pub fn ensure_model(model_dir: &Path, id: ModelId) -> Result<PathBuf> {
             bail!("Download failed ({status}) for {}", spec.url);
         }
         // Extract end2end.onnx using built-in bsdtar/tar (zero Python/Cargo deps)
-        let extract_dir = model_dir.join(format!("{}.extract.tmp", spec.filename));
+        let extract_dir = model_dir.join(format!("{}.{}.extract.tmp", spec.filename, uid));
         let _ = fs::remove_dir_all(&extract_dir);
         fs::create_dir_all(&extract_dir)?;
-        let tar_status = Command::new("tar")
-            .arg("-xf")
-            .arg(&zip_tmp)
-            .arg("-C")
-            .arg(&extract_dir)
-            .status()
-            .context("Failed to launch tar to extract ONNX archive")?;
+        let extract_ok = if cfg!(windows) {
+            Command::new("tar")
+                .arg("-xf")
+                .arg(&zip_tmp)
+                .arg("-C")
+                .arg(&extract_dir)
+                .status()
+                .context("Failed to launch tar to extract ONNX archive")?
+                .success()
+        } else {
+            match Command::new("unzip")
+                .arg("-oq")
+                .arg(&zip_tmp)
+                .arg("-d")
+                .arg(&extract_dir)
+                .status()
+            {
+                Ok(s) => s.success(),
+                Err(_) => Command::new("python3")
+                    .args(["-m", "zipfile", "-e"])
+                    .arg(&zip_tmp)
+                    .arg(&extract_dir)
+                    .status()
+                    .context("Failed to launch unzip or python3 to extract ONNX archive")?
+                    .success(),
+            }
+        };
         let _ = fs::remove_file(&zip_tmp);
         let found = find_onnx_in_dir(&extract_dir);
-        if !tar_status.success() || found.is_none() {
+        if !extract_ok || found.is_none() {
             let _ = fs::remove_dir_all(&extract_dir);
             bail!("Failed to extract ONNX from zip for {}", spec.filename);
         }
@@ -271,10 +297,10 @@ pub fn ensure_model(model_dir: &Path, id: ModelId) -> Result<PathBuf> {
             spec.min_bytes
         );
     }
-    if target.exists() {
-        let _ = fs::remove_file(&target);
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
     }
-    fs::rename(&tmp, &target)?;
     Ok(target)
 }
 

@@ -214,9 +214,9 @@ pub fn infer_video_batch(
     let mut buf = vec![0u8; KP_RECORD_BYTES];
     let mut idx = 0usize;
     loop {
-        match stdout.read_exact(&mut buf[..2]) {
+        match stdout.read_exact(&mut buf[..1]) {
             Ok(()) => {
-                stdout.read_exact(&mut buf[2..])?;
+                stdout.read_exact(&mut buf[1..])?;
                 frames.push(parse_kp_record(&buf, rig, idx)?);
                 idx += 1;
             }
@@ -275,8 +275,10 @@ fn find_python_exe() -> String {
     for candidate in [
         "venv-base/Scripts/python.exe",
         "../venv-base/Scripts/python.exe",
+        "../../venv-base/Scripts/python.exe",
         "venv-base/bin/python",
         "../venv-base/bin/python",
+        "../../venv-base/bin/python",
     ] {
         if Path::new(candidate).exists() {
             return candidate.to_string();

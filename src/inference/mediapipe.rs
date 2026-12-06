@@ -65,6 +65,9 @@ impl FaceMeshTracker {
         }
         let fd_in = ort::value::Tensor::from_array(([1, 128, 128, 3], nhwc))?;
         let fd_out = self.face_det.run(ort::inputs![fd_in])?;
+        if fd_out.len() < 2 {
+            anyhow::bail!("Expected 2 face detector outputs, got {}", fd_out.len());
+        }
         let (s0, d0) = fd_out[0].try_extract_tensor::<f32>()?;
         let (_s1, d1) = fd_out[1].try_extract_tensor::<f32>()?;
         let (scores, regs) = if s0.last() == Some(&1) { (d0, d1) } else { (d1, d0) };
@@ -73,7 +76,8 @@ impl FaceMeshTracker {
         let pad_px_x = pad_x / det_scale;
         let pad_px_y = pad_y / det_scale;
         let mut best: Option<(f32, f32, f32, f32)> = None;
-        for (i, &(ax, ay)) in self.face_anchors.iter().enumerate() {
+        let max_anchors = self.face_anchors.len().min(scores.len()).min(regs.len() / 16);
+        for (i, &(ax, ay)) in self.face_anchors[..max_anchors].iter().enumerate() {
             let sc = sigmoid(scores[i]);
             if sc < 0.35 || best.map(|b| b.0).unwrap_or(0.0) >= sc {
                 continue;
@@ -215,7 +219,9 @@ impl MediaPipePipeline {
         hand_ik: bool,
     ) -> Result<PoseFrame> {
         let (img_w, img_h) = (img.width() as f32, img.height() as f32);
-        let (world_33, screen_33) = self.detect_pose_33(img, img_w, img_h)?;
+        let Some((world_33, screen_33)) = self.detect_pose_33(img, img_w, img_h)? else {
+            return Ok(PoseFrame::neutral(rig, frame_index, timestamp, rig.rest[0]));
+        };
 
         let mut pose = self.retargeter.retarget_mediapipe_33(
             &world_33,
@@ -267,7 +273,7 @@ impl MediaPipePipeline {
         img: &RgbImage,
         img_w: f32,
         img_h: f32,
-    ) -> Result<([Point; 33], Option<[Point; 33]>)> {
+    ) -> Result<Option<([Point; 33], Option<[Point; 33]>)>> {
         // 1. Run MPPersonDet (NCHW [1, 3, 224, 224], RGB [-1, 1])
         let (hwc, pad_x, pad_y, det_scale) = letterbox_rgb_hwc(img, 224, 224, [127.5, 127.5, 127.5]);
         let plane = 224 * 224;
@@ -279,6 +285,9 @@ impl MediaPipePipeline {
         }
         let det_in = ort::value::Tensor::from_array(([1, 3, 224, 224], nchw))?;
         let det_out = self.person_det.run(ort::inputs![det_in])?;
+        if det_out.len() < 2 {
+            anyhow::bail!("Expected 2 person detector outputs, got {}", det_out.len());
+        }
         let (s0, d0) = det_out[0].try_extract_tensor::<f32>()?;
         let (_s1, d1) = det_out[1].try_extract_tensor::<f32>()?;
         let (scores, regs) = if s0.last() == Some(&1) { (d0, d1) } else { (d1, d0) };
@@ -288,7 +297,8 @@ impl MediaPipePipeline {
         let pad_px_y = pad_y / det_scale;
 
         let mut best_det: Option<(f32, Vec2, Vec2)> = None;
-        for (i, &(ax, ay)) in self.person_anchors.iter().enumerate() {
+        let max_anchors = self.person_anchors.len().min(scores.len()).min(regs.len() / 12);
+        for (i, &(ax, ay)) in self.person_anchors[..max_anchors].iter().enumerate() {
             let score = sigmoid(scores[i]);
             if score < 0.45 {
                 continue;
@@ -355,9 +365,7 @@ impl MediaPipePipeline {
         }
 
         if conf < 0.35 || world_raw.is_none() {
-            if let Some(prev) = self.last_good_world {
-                return Ok((prev, None));
-            }
+            return Ok(self.last_good_world.map(|prev| (prev, None)));
         }
 
         let right_axis = Vec2::new(-up_dir.y, up_dir.x);
@@ -393,7 +401,7 @@ impl MediaPipePipeline {
         if conf >= 0.35 {
             self.last_good_world = Some(world_33);
         }
-        Ok((world_33, scr_raw.map(|_| screen_33)))
+        Ok(Some((world_33, scr_raw.map(|_| screen_33))))
     }
 
     fn detect_hands_3d(
@@ -418,6 +426,9 @@ impl MediaPipePipeline {
         }
         let palm_in = ort::value::Tensor::from_array(([1, 192, 192, 3], nhwc))?;
         let palm_out = palm_det.run(ort::inputs![palm_in])?;
+        if palm_out.len() < 2 {
+            anyhow::bail!("Expected 2 palm detector outputs, got {}", palm_out.len());
+        }
         let (s0, d0) = palm_out[0].try_extract_tensor::<f32>()?;
         let (_s1, d1) = palm_out[1].try_extract_tensor::<f32>()?;
         let (scores, regs) = if s0.last() == Some(&1) { (d0, d1) } else { (d1, d0) };
@@ -428,7 +439,8 @@ impl MediaPipePipeline {
 
         let mut boxes = Vec::new();
         let mut palms = Vec::new();
-        for (i, &(ax, ay)) in self.palm_anchors.iter().enumerate() {
+        let max_anchors = self.palm_anchors.len().min(scores.len()).min(regs.len() / 18);
+        for (i, &(ax, ay)) in self.palm_anchors[..max_anchors].iter().enumerate() {
             let score = sigmoid(scores[i]);
             if score < 0.5 {
                 continue;
@@ -549,11 +561,17 @@ pub(crate) fn run_hand_landmarker_crop(
     }
     let h_in = ort::value::Tensor::from_array(([1, 224, 224, 3], h_in_buf))?;
     let h_out = hand_lm.run(ort::inputs![h_in])?;
+    if h_out.len() < 4 {
+        anyhow::bail!("Expected 4 hand landmarker outputs, got {}", h_out.len());
+    }
 
     // mp_hand_cv outputs: Identity(63 screen), Identity_1(1 conf), Identity_2(1 handedness), Identity_3(63 world)
     let (_, conf_d) = h_out[1].try_extract_tensor::<f32>()?;
     let (_, hand_d) = h_out[2].try_extract_tensor::<f32>()?;
     let (_, w_d) = h_out[3].try_extract_tensor::<f32>()?;
+    if conf_d.is_empty() || hand_d.is_empty() || w_d.len() < 63 {
+        return Ok(None);
+    }
     let conf = conf_d[0];
     if conf < 0.35 {
         return Ok(None);
