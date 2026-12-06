@@ -62,6 +62,9 @@ impl MannequinMesh {
                 poly.push(idx as u32);
             }
         }
+        triangles.retain(|&[a, b, c]| {
+            (a as usize) < raw.len() && (b as usize) < raw.len() && (c as usize) < raw.len()
+        });
 
         // Auto-bind each vertex to its nearest Mixamo body bone in UE4 A-pose (-/+ 45 deg arms)
         let mut bind_local = [Mat3::IDENTITY; BONE_COUNT];
@@ -168,11 +171,11 @@ fn parse_fbx_arrays(
                     .collect();
             }
         }
-        if pstart + prop_len < end_off && verts.is_empty() || poly_idx.is_empty() {
-            if pstart + prop_len < end_off {
-                parse_fbx_arrays(data, pstart + prop_len, end_off, is_7500, verts, poly_idx);
-            }
+        if (!verts.is_empty() && !poly_idx.is_empty()) || pstart + prop_len >= end_off {
+            pos = end_off;
+            continue;
         }
+        parse_fbx_arrays(data, pstart + prop_len, end_off, is_7500, verts, poly_idx);
         pos = end_off;
     }
 }

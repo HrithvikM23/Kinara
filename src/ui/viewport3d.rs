@@ -116,7 +116,7 @@ pub fn draw_3d_viewport(
     // If no live poses yet, show neutral mannequin standing on the grid
     let fallback_pose;
     let display_poses: &[(u64, PoseFrame)] = if poses.is_empty() {
-        fallback_pose = [(1, PoseFrame::neutral(rig, 0, 0.0, Vec3::new(0.0, 0.94, 0.0)))];
+        fallback_pose = [(1, PoseFrame::neutral(rig, 0, 0.0, Vec3::new(0.0, rig.rest[0].y, 0.0)))];
         &fallback_pose
     } else {
         poses
@@ -136,9 +136,9 @@ pub fn draw_3d_viewport(
                 let (p0, z0) = proj_pts[i0 as usize];
                 let (p1, z1) = proj_pts[i1 as usize];
                 let (p2, z2) = proj_pts[i2 as usize];
-                // Screen-space back-face culling (skip triangles facing away from camera)
+                // Screen-space back-face culling (CCW 3D front faces project CW with screen -Y -> cross < 0)
                 let cross = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
-                if cross.abs() < 0.05 {
+                if cross >= -0.05 {
                     continue;
                 }
                 tri_depths.push(((z0 + z1 + z2) * (1.0 / 3.0), ti));
@@ -155,11 +155,11 @@ pub fn draw_3d_viewport(
                 let v2 = deformed[i2 as usize];
                 let n = (v1 - v0).cross(v2 - v0).normalize_or_zero();
                 let ndl = n.dot(light_dir).abs();
-                let shade = 0.32 + 0.68 * ndl;
+                let shade = (0.32 + 0.68 * ndl).clamp(0.15, 1.25);
                 let col = egui::Color32::from_rgb(
-                    (195.0 * shade) as u8,
-                    (208.0 * shade) as u8,
-                    (225.0 * shade) as u8,
+                    (195.0 * shade).min(255.0) as u8,
+                    (208.0 * shade).min(255.0) as u8,
+                    (225.0 * shade).min(255.0) as u8,
                 );
                 let base_idx = egui_mesh.vertices.len() as u32;
                 for &idx in &[i0, i1, i2] {

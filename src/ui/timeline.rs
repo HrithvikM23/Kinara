@@ -46,6 +46,7 @@ pub struct TimelineState {
     pub px_per_sec: f32,
     pub next_id: u64,
     pub status_msg: Option<String>,
+    pending_probes: Vec<(u64, String, std::sync::mpsc::Receiver<Option<f64>>)>,
 }
 
 impl Default for TimelineState {
@@ -56,6 +57,7 @@ impl Default for TimelineState {
             px_per_sec: 70.0,
             next_id: 1,
             status_msg: None,
+            pending_probes: Vec::new(),
         }
     }
 }
@@ -76,9 +78,15 @@ impl TimelineState {
         } else {
             (ClipTarget::Unassigned, 1)
         };
-        let dur = probe_duration_sec(&path_str).unwrap_or(10.0);
+        let dur = 10.0;
         let id = self.next_id;
         self.next_id += 1;
+        let probe_path = path_str.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(probe_duration_sec(&probe_path));
+        });
+        self.pending_probes.push((id, name.clone(), rx));
         self.clips.push(TimelineClip {
             id,
             name,
@@ -139,7 +147,8 @@ impl TimelineState {
         let audio_path = wav_path.to_string_lossy().to_string();
         let src_path = c.path.clone();
         std::thread::spawn(move || {
-            let _ = std::process::Command::new("ffmpeg")
+            let ffmpeg_bin = ffmpeg_sidecar::paths::ffmpeg_path();
+            let _ = std::process::Command::new(ffmpeg_bin)
                 .args(["-y", "-i", &src_path, "-vn", "-acodec", "pcm_s16le", &audio_path])
                 .output();
         });
@@ -183,6 +192,27 @@ fn probe_duration_sec(path: &str) -> Option<f64> {
 }
 
 pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
+    let mut resolved = Vec::new();
+    tl.pending_probes.retain(|(id, name, rx)| match rx.try_recv() {
+        Ok(res) => {
+            resolved.push((*id, name.clone(), res));
+            false
+        }
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+        Err(std::sync::mpsc::TryRecvError::Empty) => true,
+    });
+    for (id, name, res) in resolved {
+        if let Some(d) = res {
+            if let Some(c) = tl.clips.iter_mut().find(|c| c.id == id) {
+                if (c.trim_out_sec - c.source_duration_sec).abs() < 1e-3 {
+                    c.trim_out_sec = d;
+                }
+                c.source_duration_sec = d;
+            }
+        } else {
+            tl.status_msg = Some(format!("ffprobe unavailable for {name}; using 10.0s default"));
+        }
+    }
     // Handle OS drag-and-drop onto the window
     let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
         i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect()
@@ -204,7 +234,10 @@ pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
                 tl.split_clip(id, tl.playhead_sec);
             }
         }
-        ui.label(egui::RichText::new("Drop video files here · Right-click clip for Target (Head / Body), Trim, Split").small().color(egui::Color32::from_rgb(145, 160, 180)));
+        ui.label(egui::RichText::new("Drop video files here - Right-click clip for Target (Head / Body), Trim, Split").small().color(egui::Color32::from_rgb(145, 160, 180)));
+        if let Some(ref msg) = tl.status_msg {
+            ui.label(egui::RichText::new(msg).small().color(egui::Color32::from_rgb(230, 185, 95)));
+        }
     });
 
     let avail = ui.available_size();
@@ -313,7 +346,7 @@ pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
 
         resp.context_menu(|ui| {
             if matches!(clip.kind, ClipKind::Video(_)) {
-                ui.menu_button("Target  ▶", |ui| {
+                ui.menu_button("Target >", |ui| {
                     if ui.button("Head (Face Closeup)").clicked() {
                         action_target = Some((clip.id, ClipTarget::Head));
                         ui.close_menu();

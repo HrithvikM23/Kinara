@@ -17,7 +17,8 @@ use kinara::inference::{InferenceBackendKind, InferenceOptions, MotionInferenceS
 use kinara::network::{BlenderStreamServer, BLENDER_STREAM_PORT};
 use kinara::skeleton::{MixamoRig, PoseFrame, BONE_COUNT};
 use kinara::solver::{
-    apply_face_bones_from_blendshapes, apply_offline_foot_contacts, LiveFootLock, PoseTemporalFilter,
+    apply_face_bones_from_blendshapes, apply_head_from_facemesh, apply_offline_foot_contacts,
+    LiveFootLock, PoseTemporalFilter,
 };
 use kinara::ui::launch_desktop_ui;
 use kinara::video::VideoInputSource;
@@ -185,7 +186,7 @@ enum Commands {
 }
 
 fn synthetic_oscillating_frame(rig: &MixamoRig, frame_index: usize, timestamp: f64) -> PoseFrame {
-    let mut frame = PoseFrame::neutral(rig, frame_index, timestamp, Vec3::new(0.0, 0.94, 0.0));
+    let mut frame = PoseFrame::neutral(rig, frame_index, timestamp, Vec3::new(0.0, rig.rest[0].y, 0.0));
     let phase = (timestamp as f32 * 2.5).sin();
     frame.local_rotations[16] = Mat3::from_rotation_z(-0.35 + 0.25 * phase);
     frame.local_rotations[17] = Mat3::from_rotation_z(0.35 - 0.25 * phase);
@@ -266,12 +267,15 @@ fn run_pipeline(
                 if let Some(ref mut ft) = face_tracker {
                     if let Some((lms, shapes)) = ft.detect(&face_rgb, None)? {
                         if let Some((_, primary)) = people.first_mut() {
+                            apply_head_from_facemesh(&lms, &rig, primary);
                             apply_face_bones_from_blendshapes(&shapes, &rig, primary);
                             primary.face_landmarks = Some(lms);
                             primary.face_blendshapes = Some(shapes);
                         }
                     }
                 }
+            } else {
+                face_video = None;
             }
         }
 
@@ -294,8 +298,10 @@ fn run_pipeline(
                 .map(|(tid, p)| (*tid, format!("Kinara Actor {tid}"), p.clone()))
                 .collect();
             srv.broadcast_actors(&batch);
-            if let Some(rem) = frame_period.checked_sub(frame_start.elapsed()) {
-                std::thread::sleep(rem);
+            if !input_source.starts_with("camera:") {
+                if let Some(rem) = frame_period.checked_sub(frame_start.elapsed()) {
+                    std::thread::sleep(rem);
+                }
             }
         }
 
@@ -371,6 +377,7 @@ fn fetch_preset(preset: &str, mp_pose: &str, hmr_model: &str, model_dir: &Path) 
     if low == "rtmpose" || low == "all" {
         ids.extend([
             ModelId::YoloxTinyHumanArt,
+            ModelId::YoloxCoco,
             ModelId::RtmposeWholebody,
             ModelId::RtmposeBody,
             ModelId::RtmposeHand,
@@ -397,7 +404,7 @@ fn fetch_preset(preset: &str, mp_pose: &str, hmr_model: &str, model_dir: &Path) 
         let p = ensure_model(model_dir, id)?;
         println!("Ready: {:?}", p);
     }
-    if low == "hmr" {
+    if low == "hmr" || low == "all" {
         fetch_hmr_weights(HmrModel::parse(hmr_model)?)?;
     }
     Ok(())
@@ -416,6 +423,9 @@ fn main() -> Result<()> {
             opts,
             export,
         } => {
+            if !fps.is_finite() || fps <= 0.0 {
+                bail!("--fps must be a positive finite number, got {fps}");
+            }
             let fbx_opts = export.to_fbx_options()?;
             let (rig, actors, backend) = run_pipeline(&input, fps, &opts, None)?;
             let written = write_multi_actor_output(&output, &rig, &actors, fps, &backend, fbx_opts)?;
@@ -434,6 +444,9 @@ fn main() -> Result<()> {
             opts,
             export,
         } => {
+            if !fps.is_finite() || fps <= 0.0 {
+                bail!("--fps must be a positive finite number, got {fps}");
+            }
             let fbx_opts = export.to_fbx_options()?;
             let rig_init = MixamoRig::default();
             let mut server = BlenderStreamServer::bind(port, &rig_init, "Kinara Actor", fps)?;
@@ -473,7 +486,10 @@ fn main() -> Result<()> {
             let clip = CanonicalClip::load_json(&input)?;
             let rig = clip.build_rig()?;
             let frames = clip.to_pose_frames(&rig)?;
-            let out_fps = fps.unwrap_or(clip.fps).max(1.0);
+            let out_fps = fps.unwrap_or(clip.fps);
+            if !out_fps.is_finite() || out_fps <= 0.0 {
+                bail!("--fps / clip.fps must be a positive finite number, got {out_fps}");
+            }
             write_output(&output, &rig, &frames, out_fps, &clip.backend, fbx_opts)?;
             println!("Converted {} frames {:?} -> {:?}", frames.len(), input, output);
         }

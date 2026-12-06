@@ -22,7 +22,9 @@ use crate::inference::models::{ensure_model, ExecutionBackend, ModelId};
 use crate::inference::{InferenceBackendKind, InferenceOptions, MotionInferenceSession};
 use crate::network::{BlenderStreamServer, BLENDER_STREAM_PORT};
 use crate::skeleton::{MixamoRig, PoseFrame, BONE_COUNT};
-use crate::solver::{apply_face_bones_from_blendshapes, LiveFootLock, PoseTemporalFilter};
+use crate::solver::{
+    apply_face_bones_from_blendshapes, apply_head_from_facemesh, LiveFootLock, PoseTemporalFilter,
+};
 use crate::video::VideoInputSource;
 use mannequin::MannequinMesh;
 use timeline::{draw_timeline, ClipTarget, TimelineState};
@@ -70,6 +72,9 @@ pub struct KinaraApp {
     stop_flag: Arc<AtomicBool>,
     kill_flag: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
+    worker_handle: Option<std::thread::JoinHandle<()>>,
+    last_tl_body: Option<String>,
+    last_tl_head: Option<String>,
     video_tex: Option<egui::TextureHandle>,
     face_tex: Option<egui::TextureHandle>,
     viewport_cam: ViewportCamera,
@@ -83,6 +88,12 @@ pub struct KinaraApp {
 
 impl Default for KinaraApp {
     fn default() -> Self {
+        let rig = MixamoRig::default();
+        let mannequin = MannequinMesh::load_from_fbx(std::path::Path::new("assets/dummy.fbx"), &rig);
+        let mut logs = vec!["[Kinara] Studio initialized.".to_string()];
+        if mannequin.is_none() {
+            logs.push("[Kinara] Warning: assets/dummy.fbx not found or unreadable; using capsule fallback.".to_string());
+        }
         Self {
             input_source: "synthetic:90:640x480".to_string(),
             face_input_source: String::new(),
@@ -106,16 +117,19 @@ impl Default for KinaraApp {
             rest_pose: "none".to_string(),
             prepend_tpose: false,
             fetch_preset: "all".to_string(),
-            rig: MixamoRig::default(),
-            mannequin: MannequinMesh::load_from_fbx(std::path::Path::new("assets/dummy.fbx"), &MixamoRig::default()),
+            rig,
+            mannequin,
             shared: Arc::new(Mutex::new(UiSharedState {
-                status: "Ready · Drop videos on timeline or press Start".to_string(),
-                logs: vec!["[Kinara] Studio initialized.".to_string()],
+                status: "Ready - Drop videos on timeline or press Start".to_string(),
+                logs,
                 ..Default::default()
             })),
             stop_flag: Arc::new(AtomicBool::new(false)),
             kill_flag: Arc::new(AtomicBool::new(false)),
             pause_flag: Arc::new(AtomicBool::new(false)),
+            worker_handle: None,
+            last_tl_body: None,
+            last_tl_head: None,
             video_tex: None,
             face_tex: None,
             viewport_cam: ViewportCamera::default(),
@@ -126,6 +140,37 @@ impl Default for KinaraApp {
             terminal_input: String::new(),
             theme_applied: false,
         }
+    }
+}
+
+fn split_shell_args(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn sanitized_fps(fps: f64) -> f64 {
+    if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        30.0
     }
 }
 
@@ -165,11 +210,15 @@ impl KinaraApp {
         st.latest_rgb = None;
         st.latest_face_rgb = None;
         st.recorded.clear();
-        st.status = "Killed · All tasks halted".to_string();
+        st.status = "Killed - All tasks halted".to_string();
         st.logs.push("[Kinara] Killed all active capture & stream tasks.".to_string());
     }
 
     fn start_worker(&mut self) {
+        if let Some(prev) = self.worker_handle.take() {
+            self.stop_flag.store(true, Ordering::SeqCst);
+            let _ = prev.join();
+        }
         self.stop_flag.store(false, Ordering::SeqCst);
         self.kill_flag.store(false, Ordering::SeqCst);
         self.pause_flag.store(false, Ordering::SeqCst);
@@ -186,7 +235,7 @@ impl KinaraApp {
         let hmr_model = self.hmr_model.clone();
         let device = self.device.clone();
         let model_dir = PathBuf::from(&self.model_dir);
-        let fps = self.fps.max(1.0);
+        let fps = sanitized_fps(self.fps);
         let filter_strength = self.filter_strength;
         let body_ik = self.body_ik;
         let hand_ik = self.hand_ik;
@@ -205,7 +254,7 @@ impl KinaraApp {
             s.status = "Initializing capture & models...".to_string();
         }
 
-        std::thread::spawn(move || {
+        self.worker_handle = Some(std::thread::spawn(move || {
             let res = (|| -> Result<()> {
                 let mut video = VideoInputSource::open(&input_src, Some(fps))?;
                 let mut face_video = if face_src.is_empty() {
@@ -266,7 +315,7 @@ impl KinaraApp {
                     let mut people = if let Some(ref mut sess) = session {
                         sess.infer_people(&rgb, &rig, frame_idx, ts, body_ik, hand_ik, max_people)?
                     } else {
-                        let mut f = PoseFrame::neutral(&rig, frame_idx, ts, Vec3::new(0.0, 0.94, 0.0));
+                        let mut f = PoseFrame::neutral(&rig, frame_idx, ts, Vec3::new(0.0, rig.rest[0].y, 0.0));
                         let ph = (ts as f32 * 2.5).sin();
                         f.local_rotations[16] = Mat3::from_rotation_z(-0.35 + 0.25 * ph);
                         f.local_rotations[17] = Mat3::from_rotation_z(0.35 - 0.25 * ph);
@@ -280,6 +329,7 @@ impl KinaraApp {
                             if let Some(ref mut ft) = face_tracker {
                                 if let Some((lms, shapes)) = ft.detect(&face_rgb, None)? {
                                     if let Some((_, primary)) = people.first_mut() {
+                                        apply_head_from_facemesh(&lms, &rig, primary);
                                         apply_face_bones_from_blendshapes(&shapes, &rig, primary);
                                         primary.face_landmarks = Some(lms);
                                         primary.face_blendshapes = Some(shapes);
@@ -309,7 +359,17 @@ impl KinaraApp {
                         srv.broadcast_actors(&batch);
                     }
 
+                    if !input_src.starts_with("camera:") {
+                        let target_dt = std::time::Duration::from_secs_f64(1.0 / fps);
+                        if let Some(rem) = target_dt.checked_sub(t0.elapsed()) {
+                            std::thread::sleep(rem);
+                        }
+                    }
+
                     let dt = t0.elapsed().as_secs_f32().max(1e-4);
+                    if stop.load(Ordering::SeqCst) || kill.load(Ordering::SeqCst) {
+                        break;
+                    }
                     {
                         let mut st = shared.lock().unwrap();
                         st.latest_rgb = Some(rgb);
@@ -322,7 +382,7 @@ impl KinaraApp {
                         st.latest_poses = people;
                         st.fps_actual = 1.0 / dt;
                         st.status = format!(
-                            "Live · frame {} · {} actor(s) · {:.1} fps",
+                            "Live - frame {} - {} actor(s) - {:.1} fps",
                             frame_idx + 1,
                             st.latest_poses.len(),
                             st.fps_actual
@@ -348,11 +408,11 @@ impl KinaraApp {
             st.paused = false;
             if !kill.load(Ordering::SeqCst) {
                 st.status = match res {
-                    Ok(()) => format!("Finished · {} frame(s) buffered", st.recorded.len()),
+                    Ok(()) => format!("Finished - {} frame(s) buffered", st.recorded.len()),
                     Err(e) => format!("Error: {e}"),
                 };
             }
-        });
+        }));
     }
 
     fn fbx_options(&self) -> FbxExportOptions {
@@ -381,7 +441,7 @@ impl KinaraApp {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let fps = self.fps.max(1.0);
+        let fps = sanitized_fps(self.fps);
         let res = match ext.as_str() {
             "fbx" => export_to_fbx_with_options(&path, &self.rig, &frames, fps, self.fbx_options()),
             "bvh" => export_to_bvh(&path, &self.rig, &frames, fps),
@@ -436,7 +496,7 @@ impl KinaraApp {
     }
 
     fn run_terminal_command(&mut self, raw: &str) {
-        let tokens: Vec<&str> = raw.split_whitespace().collect();
+        let tokens = split_shell_args(raw);
         if tokens.is_empty() {
             return;
         }
@@ -448,8 +508,8 @@ impl KinaraApp {
         }
 
         while i < tokens.len() {
-            let tok = tokens[i];
-            let next = tokens.get(i + 1).copied();
+            let tok = tokens[i].as_str();
+            let next = tokens.get(i + 1).map(String::as_str);
             match tok {
                 "-i" | "--input" if next.is_some() => { self.input_source = next.unwrap().to_string(); i += 2; continue; }
                 "--face-input" if next.is_some() => { self.face_input_source = next.unwrap().to_string(); i += 2; continue; }
@@ -524,7 +584,13 @@ impl KinaraApp {
                 self.shared.lock().unwrap().logs.clear();
                 start_after = false;
             }
-            _ => {}
+            "process" | "stream" | "set" | "start" => {}
+            other => {
+                self.shared.lock().unwrap().logs.push(format!(
+                    "[CLI] Unknown command '{other}'. Type 'help' for commands."
+                ));
+                start_after = false;
+            }
         }
 
         if start_after {
@@ -617,6 +683,20 @@ impl eframe::App for KinaraApp {
                             show_bones: self.viewport_cam.show_bones,
                             ..Default::default()
                         };
+                        ui.close_menu();
+                    }
+                    if ui.button("Reload Mannequin").clicked() {
+                        self.mannequin = MannequinMesh::load_from_fbx(
+                            std::path::Path::new("assets/dummy.fbx"),
+                            &self.rig,
+                        );
+                        if let Ok(mut st) = self.shared.lock() {
+                            st.logs.push(if self.mannequin.is_some() {
+                                "[Kinara] Reloaded assets/dummy.fbx.".to_string()
+                            } else {
+                                "[Kinara] Failed to reload assets/dummy.fbx.".to_string()
+                            });
+                        }
                         ui.close_menu();
                     }
                 });
@@ -773,12 +853,12 @@ impl eframe::App for KinaraApp {
                 ui.separator();
                 ui.horizontal(|ui| {
                     if !running {
-                        let btn = egui::Button::new("▶ Start Capture").fill(egui::Color32::from_rgb(35, 130, 185));
+                        let btn = egui::Button::new("Start Capture").fill(egui::Color32::from_rgb(35, 130, 185));
                         if ui.add(btn).clicked() {
                             self.start_worker();
                         }
                     } else {
-                        let p_lbl = if paused { "▶ Resume" } else { "⏸ Pause" };
+                        let p_lbl = if paused { "Resume" } else { "Pause" };
                         if ui.button(p_lbl).clicked() {
                             let next = !paused;
                             self.pause_flag.store(next, Ordering::SeqCst);
@@ -788,11 +868,11 @@ impl eframe::App for KinaraApp {
                                 st.status = "Paused".to_string();
                             }
                         }
-                        let stop_btn = egui::Button::new("⏹ Stop").fill(egui::Color32::from_rgb(42, 85, 145));
+                        let stop_btn = egui::Button::new("Stop").fill(egui::Color32::from_rgb(42, 85, 145));
                         if ui.add(stop_btn).clicked() {
                             self.stop_flag.store(true, Ordering::SeqCst);
                         }
-                        let kill_btn = egui::Button::new("✖ Kill").fill(egui::Color32::from_rgb(165, 45, 60));
+                        let kill_btn = egui::Button::new("Kill").fill(egui::Color32::from_rgb(165, 45, 60));
                         if ui.add(kill_btn).clicked() {
                             self.kill_all();
                         }
@@ -875,11 +955,19 @@ impl eframe::App for KinaraApp {
                 });
         }
 
-        if let Some(body_p) = self.timeline.active_target_path(ClipTarget::Body) {
-            self.input_source = body_p;
+        let body_tl = self.timeline.active_target_path(ClipTarget::Body);
+        if body_tl != self.last_tl_body {
+            if let Some(ref body_p) = body_tl {
+                self.input_source = body_p.clone();
+            }
+            self.last_tl_body = body_tl;
         }
-        if let Some(head_p) = self.timeline.active_target_path(ClipTarget::Head) {
-            self.face_input_source = head_p;
+        let head_tl = self.timeline.active_target_path(ClipTarget::Head);
+        if head_tl != self.last_tl_head {
+            if let Some(ref head_p) = head_tl {
+                self.face_input_source = head_p.clone();
+            }
+            self.last_tl_head = head_tl;
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -890,7 +978,7 @@ impl eframe::App for KinaraApp {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label("Body Camera Feed");
-                    let body_h = if self.face_tex.is_some() { avail.y * 0.55 } else { avail.y - 36.0 };
+                    let body_h = (if self.face_tex.is_some() { avail.y * 0.55 } else { avail.y - 36.0 }).max(1.0);
                     if let Some(ref tex) = self.video_tex {
                         let tsize = tex.size_vec2();
                         let scale = (half_w / tsize.x).min(body_h / tsize.y).min(1.0);
@@ -903,7 +991,7 @@ impl eframe::App for KinaraApp {
                         ui.separator();
                         ui.label("Face Closeup Feed");
                         let tsize = ftex.size_vec2();
-                        let scale = (half_w / tsize.x).min((avail.y * 0.35) / tsize.y).min(1.0);
+                        let scale = (half_w / tsize.x).min((avail.y * 0.35).max(1.0) / tsize.y).min(1.0);
                         ui.image((ftex.id(), tsize * scale));
                     }
                 });
@@ -912,7 +1000,7 @@ impl eframe::App for KinaraApp {
 
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        ui.label("3D Figurine Viewport (Drag: Orbit · Right/Mid Drag: Pan · Scroll: Zoom)");
+                        ui.label("3D Figurine Viewport (Drag: Orbit | Right/Mid Drag: Pan | Scroll: Zoom)");
                         ui.checkbox(&mut self.viewport_cam.show_bones, "Bones");
                         if ui.small_button("Reset").clicked() {
                             self.viewport_cam = ViewportCamera {
