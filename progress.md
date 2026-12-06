@@ -375,3 +375,38 @@ To keep the initial program distribution ultra-lightweight (~10MB binary without
   - *Description*: Optional high-fidelity 3D human mesh recovery predicting true 3D surface vertices and bone orientation matrices ($\mathbf{R} \in \text{SO}(3)$). Downloaded only if the user explicitly invokes `--vision-mode hmr` or selects HMR in the GUI.
   - *Target*: Offline CGI, VFX, complex multi-person interaction.
 
+
+---
+
+## 11. Known Bugs & Audit Findings (2026-12-06)
+
+### Inference & Video (`src/inference/`, `src/video/io.rs`)
+- [x] **Wrong rotation sign in MediaPipe rotated crops** *(Verified false positive via `test_mediapipe_face_and_pose_real_sample`: `-angle_rad` is the correct Y-down screen-space sign; left as-is.)*
+- [x] **Fingertips skipped in 2D hand Z-curl lifting** (`src/inference/rtmpose.rs:468` — `apply_hand_2d_lifted`): Fixed `for step in 0..4`.
+- [x] **OOB slice panic in `decode_simcc_2d`** (`src/inference/models.rs:623-634`): Added `simcc_x`/`simcc_y` length checks to early-return guard.
+- [x] **NaN propagation & false confidence in SimCC peak decoding** (`src/inference/models.rs:588-593`, `:642-646`): Filtered `v.is_finite()` and zeroed non-finite confidence.
+- [x] **OOB panic & div-by-zero in `YoloxDetector::detect_people` (`is_nms_baked`)** (`src/inference/rtmpose.rs:78-96`): Guarded `scale <= 1e-6`, `outputs.len() < 2`, and clamped `count`.
+- [x] **Unchecked hand SimCC tensor count/rank** (`src/inference/rtmpose.rs:396-405`): Guarded `h_out.len() >= 2` and `hsx_s.len() >= 3 && hsy_s.len() >= 3`.
+- [x] **Div-by-zero / `NaN` in letterbox helpers on 0-sized images** (`src/inference/models.rs:412-446`): Added 0-dimension early returns.
+- [x] **HMR child process leak (zombie) on error/handshake failure** (`src/inference/hmr.rs:86-94`, `:196-215`): Added `ChildGuard` drop guard to kill and reap on early `?` exits.
+- [x] **Silent data loss on truncated `KP` packet in `infer_video_batch`** (`src/inference/hmr.rs:207-214`): Reads 2-byte `"KP"` magic first (clean EOF only at 0 bytes), then `read_exact` on the rest.
+- [x] **Silent 0-frame success when FFmpeg exits/fails in `VideoInputSource::open`** (`src/video/io.rs:173-179`): Bails on `RecvTimeoutError::Disconnected`.
+- [x] **Unbounded `HashMap` leak for expired tracks in `RtmposePipeline`** (`src/inference/rtmpose.rs:267`): Prunes `retargeters` and `last_good_coco` via `IoUTracker::has_id`.
+
+### Solver & Skeleton (`src/solver/`)
+- [x] **Unguarded zero division -> `Inf`/`NaN` in `retarget_mediapipe_33`** (`src/solver/body_constraints.rs:308`): Added `.max(64.0)` floor on `focal`.
+- [x] **Double-applied thorax rotation on neck in `solve_from_joints_22`** (`src/solver/body_constraints.rs:506`): Aligned `r_thorax * (rig.rest[15] - rig.rest[12])`.
+- [x] **Panic in `f64::clamp` + zero div on degenerate limb lengths** (`src/solver/body_constraints.rs:159`): Added `if a < 1e-7 || b < 1e-7 || min_reach > max_reach { continue; }`.
+- [x] **`NaN` propagation through blendshape clamp** (`src/solver/head_solver.rs:168`): Guarded with `v.is_finite()`.
+
+### Export, Network, CLI & Blender (`src/network/mod.rs`, `src/main.rs`, `blender_addon/`)
+- [x] **Bake protocol mismatch on actor `frame_index` vs `poses.len()`** (`src/network/mod.rs:403`): Set `frames: poses.last().map_or(0, |(idx, _)| *idx as usize + 1)`.
+- [x] **`rig_key` hash mismatch between Rust `serde_json` and Python `json.dumps`** (`src/network/mod.rs`, `blender_addon/kinara_stream/rig.py:90`): Included `rig_key` in `StreamRigSchema` and read `schema.get('rig_key')` in `rig.py`.
+- [x] **Silent clamping of invalid `--fps` in `Commands::Export`** (`src/main.rs:489`): Bails on `!out_fps.is_finite() || out_fps <= 0.0`.
+
+### UI & Timeline (`src/ui/`)
+- [x] **Thread/state race on `kill_all`** (`src/ui/mod.rs:370`): Re-checks `stop || kill` before locking `shared`.
+- [x] **Negative image size when CentralPanel height is small** (`src/ui/mod.rs:978`, `:991`): Clamped heights with `.max(1.0)`.
+- [x] **Back-face culling disabled by `.abs()`** (`src/ui/viewport3d.rs:141`): Switched to signed `cross >= -0.05`.
+- [x] **Unchecked FBX vertex indices cause OOB panic in viewport** (`src/ui/mannequin.rs:65`): Filtered `triangles` against `raw.len()`.
+- [x] **UI thread freeze on video drop / add** (`src/ui/timeline.rs:79`, `:195`): Moved `probe_duration_sec` to background thread + `try_recv()` polling.

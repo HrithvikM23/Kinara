@@ -19,9 +19,9 @@ Technical reference for the Rust engine (`src/`), PyTorch HMR IPC bridge (`tools
 
 ## 1. Skeleton & Kinematics (`src/skeleton.rs`)
 
-- **`MixamoRig::from_rest_22(source_rest: &[Vec3; 22]) -> Self`**: Builds the 52-bone Mixamo/SMPL-X hierarchy (`BODY_NAMES`, `BODY_PARENTS`, `SPINE_PROFILE`, `HINGES`, `FINGER_PROFILE`), computing segment alignment matrices and torso scale.
-- **`MixamoRig::fk(&self, root_pos: Vec3, local: &[Mat3; 52])`**: Computes world positions and world orientations for all 52 bones.
-- **`PoseFrame`**: Stores `frame_index`, `timestamp`, `root_pos`, `local_rotations: [Mat3; 52]`, `world_rotations`, `world_positions`, `confidence`, and optional `face_landmarks` / `face_blendshapes`.
+- **`MixamoRig::from_rest_22(source_rest: &[Vec3; 22]) -> Self`**: Builds the 152-bone Mixamo/SMPL-X + Face hierarchy (`BODY_NAMES`, `BODY_PARENTS`, `FACE_BONE_DEFS`, `SPINE_PROFILE`, `HINGES`, `FINGER_PROFILE`), computing segment alignment matrices and torso scale.
+- **`MixamoRig::fk(&self, root_pos: Vec3, local: &[Mat3; 152])`**: Computes world positions and world orientations for all 152 bones.
+- **`PoseFrame`**: Stores `frame_index`, `timestamp`, `root_pos`, `local_rotations: [Mat3; 152]`, `world_rotations`, `world_positions`, `confidence`, and optional `face_landmarks` / `face_blendshapes`.
 - **`Y_TO_Z: Mat3`**: Proper rotation mapping `(x, y, z) -> (x, -z, y)`.
 - **`reference_frame(delta: DVec3) -> DMat3`**: Zero-roll `+Y` bone frame with deterministic `-Y` singularity handling.
 - **`align_dmat3(a: DVec3, b: DVec3) -> DMat3`**: Shortest-arc proper rotation in `SO(3)`.
@@ -98,19 +98,20 @@ Technical reference for the Rust engine (`src/`), PyTorch HMR IPC bridge (`tools
 ## 7. Blender Add-on (`blender_addon/kinara_stream/`)
 
 - **`constants.py`**: Protocol structs (`SNAPSHOT`, `ACTOR_FRAME`, `SELECTION_COUNT`) and custom property keys.
-- **`rig.py`**: Creates/validates 52-bone armatures in `Kinara Stream` collection (`RigTarget.basis` / `apply`).
+- **`rig.py`**: Creates/validates up to `MAX_BONES = 256` (152-bone Mixamo + Face) armatures in `Kinara Stream` collection (`RigTarget.basis` / `apply`).
 - **`bake.py`**: `BakeJob` supporting Blender 4.4+/5.0 slotted Actions (`action.slots` / `layers` / `channelbag`) and legacy `action.fcurves` fallback.
 - **`stream.py` & `ui.py`**: `Receiver` TCP state machine + 3D Viewport **Kinara** panel (`Connect`, `Disconnect`, `Bake`, `Clean`).
 
 ---
 
-## 8. CLI & Configuration (`src/main.rs`, `src/config.rs`)
+## 8. CLI (`src/main.rs`)
 
 Subcommands in `kinara`:
-- `process --input <src> --output <out.fbx|out.json> [flags]`
+- `process --input <src> --output <out.fbx|out.bvh|out.json> [--face-input <src>] [flags]` (writes `<stem>_actor<id>.<ext>` per actor when >1 actor is tracked)
 - `stream --input <src> [--port 49168] [--hold] [--output <optional>] [flags]`
-- `export --input <clip.json> --output <out.fbx> [--fps N]`
-- `fetch-models [--preset all|rtmpose|mediapipe] [--mediapipe-pose lite|full|heavy] [--model-dir models]`
-- `info`
+- `export --input <clip.json> --output <out.fbx|out.bvh> [--fps N]`
+- `fetch-models [--preset all|rtmpose|mediapipe|hmr] [--mediapipe-pose lite|full|heavy] [--hmr-model pear] [--model-dir models]`
+- `ui`
+- `info [--model-dir models]` (prints 152-bone rig summary and ONNX model cache status)
 
 Common flags: `--backend`, `--mediapipe-pose`, `--no-mediapipe-hand`, `--mediapipe-face`, `--hmr-model`, `--device`, `--model-dir`, `--filter-strength`, `--no-body-ik`, `--no-hand-ik`, `--no-foot-lock`.

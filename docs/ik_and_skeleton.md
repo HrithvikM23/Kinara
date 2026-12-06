@@ -1,4 +1,4 @@
-# 52-Bone Rig, Biomechanical Solvers & Binary FBX 7.4 Specification
+# 152-Bone Rig, Biomechanical Solvers & Binary FBX 7.4 Specification
 
 ---
 
@@ -13,9 +13,9 @@
 
 ---
 
-## 2. Canonical 52-Bone Mixamo/SMPL-X Hierarchy (`src/skeleton.rs`)
+## 2. Canonical 152-Bone Mixamo/SMPL-X + Face Hierarchy (`src/skeleton.rs`)
 
-`MixamoRig` models `BONE_COUNT = 52` joints (`22` body joints + `30` finger phalanges). Torso scale is normalized as `scale = max(0.4, spine_sum / 0.49)` where `spine_sum` sums segments `(0,3) + (3,6) + (6,9) + (9,12)`.
+`MixamoRig` models `BONE_COUNT = 152` joints (`22` body joints + `30` finger phalanges + `100` face bones `FACE_BONE_DEFS`). Torso scale is normalized as `scale = max(0.4, spine_sum / 0.49)` where `spine_sum` sums segments `(0,3) + (3,6) + (6,9) + (9,12)`.
 
 ### Body Bones (`BODY_NAMES`, indices `0..=21`)
 | Index | Bone | Parent |
