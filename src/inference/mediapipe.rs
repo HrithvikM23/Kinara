@@ -636,10 +636,10 @@ pub fn compute_geometric_blendshapes(pts: &[[f32; 3]]) -> Vec<(String, f32)> {
     let mouth_open_raw = dist(13, 14) / face_h;
     let jaw_open = ((mouth_open_raw - 0.02) / 0.22).clamp(0.0, 1.0);
     let mouth_w = dist(61, 291) / eye_span;
-    let mouth_smile_l = ((((pts[61][1] - pts[13][1]) / face_h) * -1.0 + 0.02) / 0.05)
+    let mouth_smile_l = ((-((pts[61][1] - pts[13][1]) / face_h) + 0.02) / 0.05)
         .clamp(0.0, 1.0)
         * ((mouth_w - 0.44) / 0.22).clamp(0.2, 1.0);
-    let mouth_smile_r = ((((pts[291][1] - pts[13][1]) / face_h) * -1.0 + 0.02) / 0.05)
+    let mouth_smile_r = ((-((pts[291][1] - pts[13][1]) / face_h) + 0.02) / 0.05)
         .clamp(0.0, 1.0)
         * ((mouth_w - 0.44) / 0.22).clamp(0.2, 1.0);
     let mouth_frown_l = (((pts[61][1] - pts[13][1]) / face_h - 0.03) / 0.04).clamp(0.0, 1.0);

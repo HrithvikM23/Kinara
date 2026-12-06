@@ -378,7 +378,7 @@ mod tests {
         let (_neck, head) = clamp_head_and_split_neck(DMat3::IDENTITY, extreme);
         let (yaw, pitch, roll) = head.to_euler(EulerRot::YXZ);
         assert!(yaw.abs() <= MAX_YAW_RAD + 1e-4);
-        assert!(pitch >= MIN_PITCH_RAD - 1e-4 && pitch <= MAX_PITCH_RAD + 1e-4);
+        assert!((MIN_PITCH_RAD - 1e-4..=MAX_PITCH_RAD + 1e-4).contains(&pitch));
         assert!(roll.abs() <= MAX_ROLL_RAD + 1e-4);
     }
 

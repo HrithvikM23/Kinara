@@ -6,19 +6,16 @@ This document tracks the systematic porting of Kinara from Python to native Rust
 
 ## Progress Overview
 
-| Subsystem | Module Path | Total Functions | Completed | Status |
-| :--- | :--- | :---: | :---: | :--- |
-| **1. Video Ingestion & IO** | `src/video/` | 6 | 6 | 🟢 Completed |
-| **2. Inference Engine (ONNX)** | `src/inference/` | 8 | 8 | 🟢 Completed |
-| **3. Biomechanical IK Solver** | `src/solver/` | 9 | 9 | 🟢 Completed |
-| **4. Temporal Smoothing & Filter**| `src/solver/` | 5 | 5 | 🟢 Completed |
-| **5. Multi-Person Tracking** | `src/tracking/` | 7 | 7 | 🟢 Completed |
-| **6. Multi-Camera Triangulation**| `src/fusion/` | 5 | 5 | 🟢 Completed |
-| **7. Coordinate & Scale Normalizer**| `src/export/` | 5 | 5 | 🟢 Completed |
-| **8. Export Engine (JSON / FBX)**| `src/export/` | 5 | 5 | 🟢 Completed |
-| **9. Configuration, GUI & Timeline Editor**| `src/` | 10 | 10 | 🟢 Completed |
-| **10. JIT Model Provisioning & Dual-Tier Vision**| `src/inference/` | 4 | 0 | 🟡 In Queue (Phase 2) |
-| **Total** | | **64** | **60** | **93.8% Completed (Core Complete)** |
+| Subsystem | Module Path | Status | Notes |
+| :--- | :--- | :--- | :--- |
+| **1. Video Ingestion & IO** | `src/video/` | 🟢 Completed | FFmpeg, image/dir, webcam, synthetic sources |
+| **2. Inference & JIT Models** | `src/inference/` | 🟢 Completed | RTMPose, MediaPipe, HMR IPC, JIT downloader + cache status |
+| **3. Skeleton (152-Bone)** | `src/skeleton.rs` | 🟢 Completed | 52 Mixamo/SMPL-X + 100 face bones, Y-up meters |
+| **4. Biomechanical IK & Filters** | `src/solver/` | 🟢 Completed | Body/hand/head IK, SO(3) 1-Euro, Live & Offline FootLock |
+| **5. Multi-Person Tracking** | `src/inference/models.rs` | 🟢 Completed | IoU `SimpleTracker` + multi-actor CLI export & streaming |
+| **6. Export Engine (FBX/BVH/JSON)** | `src/export/` | 🟢 Completed | Binary FBX 7.4, BVH, Canonical JSON v2 |
+| **7. Blender Live Stream & Addon** | `src/network/`, `blender_addon/` | 🟢 Completed | TCP 49168, `MAX_BONES=256` (152-bone), Action baking |
+| **8. Desktop Studio UI** | `src/ui/` | 🟢 Active (External) | Managed separately |
 
 ---
 

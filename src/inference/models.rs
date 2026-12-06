@@ -66,6 +66,48 @@ pub struct ModelSpec {
     pub min_bytes: u64,
 }
 
+pub const ALL_MODELS: [ModelId; 13] = [
+    ModelId::YoloxTinyHumanArt,
+    ModelId::YoloxCoco,
+    ModelId::RtmposeBody,
+    ModelId::RtmposeHand,
+    ModelId::RtmposeWholebody,
+    ModelId::MpPersonDet,
+    ModelId::MpPoseLite,
+    ModelId::MpPoseFull,
+    ModelId::MpPoseHeavy,
+    ModelId::MpPalmDet,
+    ModelId::MpHand,
+    ModelId::MpFaceDet,
+    ModelId::MpFaceMesh,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelStatus {
+    Ready(u64),
+    Incomplete(u64),
+    Missing,
+}
+
+/// Checks whether a model file is cached, incomplete (below `min_bytes`), or missing.
+pub fn model_status(model_dir: &Path, id: ModelId) -> ModelStatus {
+    let spec = model_spec(id);
+    let target = model_dir.join(spec.filename);
+    match fs::metadata(&target) {
+        Ok(meta) if meta.len() >= spec.min_bytes => ModelStatus::Ready(meta.len()),
+        Ok(meta) => ModelStatus::Incomplete(meta.len()),
+        Err(_) => ModelStatus::Missing,
+    }
+}
+
+/// Reports cache status for all registered ONNX models in `model_dir`.
+pub fn all_model_statuses(model_dir: &Path) -> Vec<(&'static str, ModelStatus)> {
+    ALL_MODELS
+        .iter()
+        .map(|&id| (model_spec(id).filename, model_status(model_dir, id)))
+        .collect()
+}
+
 pub fn model_spec(id: ModelId) -> ModelSpec {
     match id {
         ModelId::YoloxTinyHumanArt => ModelSpec {
@@ -578,5 +620,32 @@ mod tests {
 
         let face = generate_ssd_anchors(&[(16, 2), (8, 6)]);
         assert_eq!(face.len(), 896);
+    }
+
+    #[test]
+    fn test_model_status_reports_missing_incomplete_and_ready() {
+        let dir = std::env::temp_dir().join("kinara_model_status_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(model_status(&dir, ModelId::MpFaceDet), ModelStatus::Missing);
+
+        let spec = model_spec(ModelId::MpFaceDet);
+        let path = dir.join(spec.filename);
+        fs::write(&path, vec![0u8; 64]).unwrap();
+        assert_eq!(
+            model_status(&dir, ModelId::MpFaceDet),
+            ModelStatus::Incomplete(64)
+        );
+
+        fs::write(&path, vec![0u8; spec.min_bytes as usize]).unwrap();
+        assert_eq!(
+            model_status(&dir, ModelId::MpFaceDet),
+            ModelStatus::Ready(spec.min_bytes)
+        );
+
+        let statuses = all_model_statuses(&dir);
+        assert_eq!(statuses.len(), ALL_MODELS.len());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

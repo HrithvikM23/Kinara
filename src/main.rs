@@ -4,7 +4,7 @@
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand};
 use glam::{Mat3, Vec3};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use kinara::export::bvh::export_to_bvh;
@@ -12,7 +12,7 @@ use kinara::export::canonical::CanonicalClip;
 use kinara::export::fbx::{export_to_fbx_with_options, FbxExportOptions, RestPose};
 use kinara::inference::hmr::{fetch_hmr_weights, HmrModel};
 use kinara::inference::mediapipe::{FaceMeshTracker, MediaPipePoseVariant};
-use kinara::inference::models::{ensure_model, ExecutionBackend, ModelId};
+use kinara::inference::models::{all_model_statuses, ensure_model, ExecutionBackend, ModelId, ModelStatus};
 use kinara::inference::{InferenceBackendKind, InferenceOptions, MotionInferenceSession};
 use kinara::network::{BlenderStreamServer, BLENDER_STREAM_PORT};
 use kinara::skeleton::{MixamoRig, PoseFrame, BONE_COUNT};
@@ -177,8 +177,11 @@ enum Commands {
     /// Launch native desktop live capture & 3D skeleton preview UI
     Ui,
 
-    /// Display 52-bone rig & backend information
-    Info,
+    /// Display 152-bone rig, backend, and model cache information
+    Info {
+        #[arg(long, default_value = "models")]
+        model_dir: PathBuf,
+    },
 }
 
 fn synthetic_oscillating_frame(rig: &MixamoRig, frame_index: usize, timestamp: f64) -> PoseFrame {
@@ -197,7 +200,7 @@ fn run_pipeline(
     fps: f64,
     args: &BackendArgs,
     mut stream_server: Option<&mut BlenderStreamServer>,
-) -> Result<(MixamoRig, Vec<PoseFrame>, String)> {
+) -> Result<(MixamoRig, BTreeMap<u64, Vec<PoseFrame>>, String)> {
     let rig = MixamoRig::default();
     let is_synthetic = input_source.starts_with("synthetic:");
     let mut video = VideoInputSource::open(input_source, Some(fps))?;
@@ -234,9 +237,9 @@ fn run_pipeline(
         None
     };
 
-   let mut filters: HashMap<u64, PoseTemporalFilter> = HashMap::new();
+    let mut filters: HashMap<u64, PoseTemporalFilter> = HashMap::new();
     let mut foot_locks: HashMap<u64, LiveFootLock> = HashMap::new();
-    let mut primary_frames = Vec::new();
+    let mut actor_frames: BTreeMap<u64, Vec<PoseFrame>> = BTreeMap::new();
     let mut frame_index = 0usize;
     let is_streaming = stream_server.is_some();
     let frame_period = std::time::Duration::from_secs_f64(1.0 / fps.max(1.0));
@@ -296,21 +299,49 @@ fn run_pipeline(
             }
         }
 
-        if let Some((_, primary)) = people.into_iter().next() {
-            primary_frames.push(primary);
+        for (tid, pose) in people {
+            actor_frames.entry(tid).or_default().push(pose);
         }
         frame_index += 1;
     }
 
-    if primary_frames.is_empty() {
+    if actor_frames.is_empty() {
         bail!("No frames were produced from input source '{input_source}'");
     }
 
     if !is_streaming {
-        apply_offline_foot_contacts(&mut primary_frames, &rig, !args.no_foot_lock);
+        for frames in actor_frames.values_mut() {
+            apply_offline_foot_contacts(frames, &rig, !args.no_foot_lock);
+        }
     }
 
-    Ok((rig, primary_frames, args.backend.clone()))
+    Ok((rig, actor_frames, args.backend.clone()))
+}
+
+fn actor_output_path(base: &Path, actor_id: u64, actor_count: usize) -> PathBuf {
+    if actor_count <= 1 {
+        return base.to_path_buf();
+    }
+    let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
+    let ext = base.extension().and_then(|e| e.to_str()).unwrap_or("fbx");
+    base.with_file_name(format!("{stem}_actor{actor_id}.{ext}"))
+}
+
+fn write_multi_actor_output(
+    base: &Path,
+    rig: &MixamoRig,
+    actors: &BTreeMap<u64, Vec<PoseFrame>>,
+    fps: f64,
+    backend: &str,
+    fbx_opts: FbxExportOptions,
+) -> Result<Vec<(u64, usize, PathBuf)>> {
+    let mut written = Vec::with_capacity(actors.len());
+    for (&tid, frames) in actors {
+        let path = actor_output_path(base, tid, actors.len());
+        write_output(&path, rig, frames, fps, backend, fbx_opts)?;
+        written.push((tid, frames.len(), path));
+    }
+    Ok(written)
 }
 
 fn write_output(
@@ -386,14 +417,13 @@ fn main() -> Result<()> {
             export,
         } => {
             let fbx_opts = export.to_fbx_options()?;
-            let (rig, frames, backend) = run_pipeline(&input, fps, &opts, None)?;
-            write_output(&output, &rig, &frames, fps, &backend, fbx_opts)?;
-            println!(
-                "Exported {} frames (52 Mixamo bones, meters) via '{}' -> {:?}",
-                frames.len(),
-                backend,
-                output
-            );
+            let (rig, actors, backend) = run_pipeline(&input, fps, &opts, None)?;
+            let written = write_multi_actor_output(&output, &rig, &actors, fps, &backend, fbx_opts)?;
+            for (tid, count, path) in &written {
+                println!(
+                    "Exported actor {tid}: {count} frames ({BONE_COUNT} bones, meters) via '{backend}' -> {path:?}"
+                );
+            }
         }
         Commands::Stream {
             input,
@@ -411,14 +441,14 @@ fn main() -> Result<()> {
                 "Kinara BoneStream listening on {} (Blender addon port {port})",
                 server.local_addr()
             );
-            let (rig, frames, backend) = run_pipeline(&input, fps, &opts, Some(&mut server))?;
+            let (rig, actors, backend) = run_pipeline(&input, fps, &opts, Some(&mut server))?;
             if let Some(ref out_path) = output {
-                write_output(out_path, &rig, &frames, fps, &backend, fbx_opts)?;
+                write_multi_actor_output(out_path, &rig, &actors, fps, &backend, fbx_opts)?;
             }
+            let total_frames: usize = actors.values().map(Vec::len).max().unwrap_or(0);
             if hold {
                 println!(
-                    "Capture finished ({} frames buffered for Bake). Serving TCP commands (Ctrl+C to stop)...",
-                    frames.len()
+                    "Capture finished ({total_frames} frames buffered for Bake). Serving TCP commands (Ctrl+C to stop)..."
                 );
                 loop {
                     server.accept_new_connections();
@@ -458,12 +488,26 @@ fn main() -> Result<()> {
         Commands::Ui => {
             launch_desktop_ui()?;
         }
-        Commands::Info => {
+        Commands::Info { model_dir } => {
             let rig = MixamoRig::default();
             println!(
-                "Kinara MoCap Engine | Bones: {BONE_COUNT} (Mixamo/SMPL-X, Y-up meters, Binary FBX 7.4 & BVH)"
+                "Kinara MoCap Engine | Bones: {BONE_COUNT} (Mixamo/SMPL-X + 100 Face, Y-up meters, Binary FBX 7.4 & BVH)"
             );
-            println!("Rig scale: {:.3}, Bones: {}", rig.scale, rig.names.join(", "));
+            println!("Rig scale: {:.3}", rig.scale);
+            println!("Model cache ({:?}):", model_dir);
+            for (name, status) in all_model_statuses(&model_dir) {
+                match status {
+                    ModelStatus::Ready(bytes) => {
+                        println!("  [ready]      {name} ({:.1} MB)", bytes as f64 / (1024.0 * 1024.0));
+                    }
+                    ModelStatus::Incomplete(bytes) => {
+                        println!("  [incomplete] {name} ({bytes} bytes)");
+                    }
+                    ModelStatus::Missing => {
+                        println!("  [missing]    {name}");
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -497,20 +541,54 @@ mod tests {
             no_hand_ik: false,
             no_foot_lock: false,
         };
-        let (rig, frames, backend) = run_pipeline("synthetic:8:320x240", 30.0, &args, None).unwrap();
+        let (rig, actors, backend) = run_pipeline("synthetic:8:320x240", 30.0, &args, None).unwrap();
+        let frames = actors.get(&1).expect("primary actor 1");
         assert_eq!(frames.len(), 8);
         let opts = FbxExportOptions {
             rest_pose: Some(RestPose::A),
             prepend_tpose: true,
         };
-        write_output(&fbx, &rig, &frames, 30.0, &backend, opts).unwrap();
-        write_output(&bvh, &rig, &frames, 30.0, &backend, opts).unwrap();
-        write_output(&json, &rig, &frames, 30.0, &backend, opts).unwrap();
+        write_output(&fbx, &rig, frames, 30.0, &backend, opts).unwrap();
+        write_output(&bvh, &rig, frames, 30.0, &backend, opts).unwrap();
+        write_output(&json, &rig, frames, 30.0, &backend, opts).unwrap();
 
         let clip = CanonicalClip::load_json(&json).unwrap();
         assert_eq!(clip.frames.len(), 8);
         assert!(std::fs::metadata(&fbx).unwrap().len() > 5000);
         assert!(std::fs::read_to_string(&bvh).unwrap().contains("Frames: 8"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_multi_actor_export_paths_and_files() {
+        let dir = std::env::temp_dir().join("kinara_multi_actor_export");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("scene.json");
+
+        let rig = MixamoRig::default();
+        let mut actors = BTreeMap::new();
+        actors.insert(
+            1,
+            vec![synthetic_oscillating_frame(&rig, 0, 0.0), synthetic_oscillating_frame(&rig, 1, 1.0 / 30.0)],
+        );
+        actors.insert(
+            2,
+            vec![synthetic_oscillating_frame(&rig, 0, 0.0)],
+        );
+
+        let written = write_multi_actor_output(
+            &base,
+            &rig,
+            &actors,
+            30.0,
+            "rtmpose",
+            FbxExportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(written.len(), 2);
+        assert!(dir.join("scene_actor1.json").exists());
+        assert!(dir.join("scene_actor2.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

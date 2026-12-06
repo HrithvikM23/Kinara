@@ -201,12 +201,12 @@ impl HingeSolver {
             } else if end == 8 {
                 rotations[11] = delta_mid * rotations[11];
             } else if end == 20 {
-                for f in 22..37 {
-                    rotations[f] = delta_mid * rotations[f];
+                for rot in &mut rotations[22..37] {
+                    *rot = delta_mid * *rot;
                 }
             } else if end == 21 {
-                for f in 37..52 {
-                    rotations[f] = delta_mid * rotations[f];
+                for rot in &mut rotations[37..52] {
+                    *rot = delta_mid * *rot;
                 }
             }
         }
