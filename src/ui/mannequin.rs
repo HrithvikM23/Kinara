@@ -136,7 +136,7 @@ fn parse_fbx_arrays(
     poly_idx: &mut Vec<i32>,
 ) {
     let hdr_sz = if is_7500 { 25 } else { 13 };
-    while pos + hdr_sz <= end {
+    while pos.checked_add(hdr_sz).is_some_and(|p| p <= end) {
         let (end_off, prop_len) = if is_7500 {
             let e = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap()) as usize;
             let p = u64::from_le_bytes(data[pos + 16..pos + 24].try_into().unwrap()) as usize;
@@ -146,12 +146,14 @@ fn parse_fbx_arrays(
             let p = u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap()) as usize;
             (e, p)
         };
-        if end_off == 0 || end_off > end {
+        if end_off == 0 || end_off <= pos || end_off > end {
             break;
         }
         let nlen = data[pos + hdr_sz - 1] as usize;
         let name_start = pos + hdr_sz;
-        let pstart = name_start + nlen;
+        let Some(pstart) = name_start.checked_add(nlen) else {
+            break;
+        };
         if pstart > end_off {
             break;
         }
@@ -171,11 +173,14 @@ fn parse_fbx_arrays(
                     .collect();
             }
         }
-        if (!verts.is_empty() && !poly_idx.is_empty()) || pstart + prop_len >= end_off {
+        let Some(child_start) = pstart.checked_add(prop_len) else {
+            break;
+        };
+        if (!verts.is_empty() && !poly_idx.is_empty()) || child_start >= end_off {
             pos = end_off;
             continue;
         }
-        parse_fbx_arrays(data, pstart + prop_len, end_off, is_7500, verts, poly_idx);
+        parse_fbx_arrays(data, child_start, end_off, is_7500, verts, poly_idx);
         pos = end_off;
     }
 }
@@ -186,7 +191,7 @@ fn decode_fbx_array(slice: &[u8]) -> Option<Vec<u8>> {
     }
     let enc = u32::from_le_bytes(slice[4..8].try_into().ok()?);
     let comp_len = u32::from_le_bytes(slice[8..12].try_into().ok()?) as usize;
-    let payload = slice.get(12..12 + comp_len)?;
+    let payload = slice.get(12..12usize.checked_add(comp_len)?)?;
     if enc == 0 {
         Some(payload.to_vec())
     } else if enc == 1 {

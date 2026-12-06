@@ -243,11 +243,13 @@ fn run_pipeline(
     let mut actor_frames: BTreeMap<u64, Vec<PoseFrame>> = BTreeMap::new();
     let mut frame_index = 0usize;
     let is_streaming = stream_server.is_some();
-    let frame_period = std::time::Duration::from_secs_f64(1.0 / fps.max(1.0));
+    let mut face_track_id: Option<u64> = None;
+    let safe_fps = if fps.is_finite() && fps > 0.0 { fps } else { 30.0 };
+    let frame_period = std::time::Duration::from_secs_f64(1.0 / safe_fps);
 
     while let Some(rgb) = video.read_frame()? {
         let frame_start = std::time::Instant::now();
-        let timestamp = frame_index as f64 / fps.max(1.0);
+        let timestamp = frame_index as f64 / safe_fps;
         let mut people = if let Some(ref mut infer) = session {
             infer.infer_people(
                 &rgb,
@@ -266,11 +268,17 @@ fn run_pipeline(
             if let Some(face_rgb) = fv.read_frame()? {
                 if let Some(ref mut ft) = face_tracker {
                     if let Some((lms, shapes)) = ft.detect(&face_rgb, None)? {
-                        if let Some((_, primary)) = people.first_mut() {
-                            apply_head_from_facemesh(&lms, &rig, primary);
-                            apply_face_bones_from_blendshapes(&shapes, &rig, primary);
-                            primary.face_landmarks = Some(lms);
-                            primary.face_blendshapes = Some(shapes);
+                        if let Some(first_tid) = people.first().map(|(tid, _)| *tid) {
+                            let target_tid = face_track_id
+                                .filter(|pin| people.iter().any(|(tid, _)| tid == pin))
+                                .unwrap_or(first_tid);
+                            face_track_id = Some(target_tid);
+                            if let Some((_, primary)) = people.iter_mut().find(|(tid, _)| *tid == target_tid) {
+                                apply_head_from_facemesh(&lms, &rig, primary);
+                                apply_face_bones_from_blendshapes(&shapes, &rig, primary);
+                                primary.face_landmarks = Some(lms);
+                                primary.face_blendshapes = Some(shapes);
+                            }
                         }
                     }
                 }
