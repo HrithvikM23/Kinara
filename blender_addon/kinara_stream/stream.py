@@ -22,6 +22,7 @@ class Receiver:
         self.tx_buf = bytearray()
         self.schemas = {}
         self.rigs = {}
+        self.recorded_rigs = {}
         self.sequence = -1
         self.snapshot = None
         self.view_layer = None
@@ -66,6 +67,7 @@ class Receiver:
         self.tx_buf.clear()
         self.schemas.clear()
         self.rigs.clear()
+        self.recorded_rigs.clear()
         self.sequence = -1
         self.snapshot = None
         self.view_layer = None
@@ -99,15 +101,25 @@ class Receiver:
                 or context.mode != 'OBJECT' or not self.in_target(context)
                 or self.view_layer != context.view_layer):
             return None
-        targets = [(rig, self.schemas[slot]) for slot, rig in self.rigs.items()
-                   if self.schemas[slot].get('bake') == 1]
-        return next((pair for pair in targets if pair[0].object == context.active_object),
-                    targets[0] if len(targets) == 1 else None)
+        def bakeable(pair):
+            try:
+                obj = pair[0].object
+                return obj.get(OWNER) and context.view_layer.objects.get(obj.name) == obj
+            except ReferenceError:  # The user deleted this generated rig.
+                return False
+
+        targets = [pair for pair in self.recorded_rigs.values() if bakeable(pair)]
+        selected = next((pair for pair in targets if pair[0].object == context.active_object), None)
+        if selected is not None:
+            return selected
+        live = [pair for pair in targets if pair[0] in self.rigs.values()]
+        candidates = live or targets
+        return candidates[0] if len(candidates) == 1 else None
 
     def request_bake(self, context):
         target = self.bake_target(context)
         if target is None:
-            raise ValueError('Select an actively streaming armature in Object Mode.')
+            raise ValueError('Select a recorded Kinara armature in Object Mode.')
         job = BakeJob(context, *target)
         assert self.sock is not None
         self._send(b'B' + bytes.fromhex(job.actor) + bytes.fromhex(job.key))
@@ -160,6 +172,7 @@ class Receiver:
             self.stop_bake(str(error))
             return True
         self.detached.add(job.actor)
+        self.recorded_rigs.pop(job.actor, None)
         self.rigs = {slot: rig for slot, rig in self.rigs.items() if self.schemas[slot]['actor'] != job.actor}
         if self.visible is not None:
             self.visible.discard(job.rig.object)
@@ -216,6 +229,9 @@ class Receiver:
             except PoseError:
                 bad = True
             live[slot] = rig
+            schema = self.schemas[slot]
+            if schema.get('bake') == 1:
+                self.recorded_rigs[schema['actor']] = (rig, schema)
             visible.add(rig.object)
         self.bad_frames = self.bad_frames + 1 if bad else 0
         if self.bad_frames > MAX_BAD_FRAMES:

@@ -46,7 +46,10 @@ impl ContactState {
                 self.input.unwrap_or(DVec3::ZERO)
             };
         }
-        let velocity = self.input.map(|prev| (p - prev) / dt).unwrap_or(DVec3::ZERO);
+        let velocity = self
+            .input
+            .map(|prev| (p - prev) / dt)
+            .unwrap_or(DVec3::ZERO);
         self.input = Some(p);
         self.speed += (1.0 - (-dt / 0.045).exp()) * (velocity.length() - self.speed);
 
@@ -186,7 +189,8 @@ impl LiveFootLock {
             frame.world_positions[ankle].as_dvec3()
                 + frame.world_rotations[ankle].as_dmat3() * sole_offsets[side].as_dvec3()
         });
-        if !sole_points[0].is_finite() || !sole_points[1].is_finite() || !frame.root_pos.is_finite() {
+        if !sole_points[0].is_finite() || !sole_points[1].is_finite() || !frame.root_pos.is_finite()
+        {
             return;
         }
         let targets: [DVec3; 2] =
@@ -202,8 +206,8 @@ impl LiveFootLock {
             let maximum = length - 1e-7;
             reach[side] = maximum;
             if self.feet[side].strength > 1e-4 {
-                let target_ankle =
-                    targets[side] - frame.world_rotations[ankle].as_dmat3() * sole_offsets[side].as_dvec3();
+                let target_ankle = targets[side]
+                    - frame.world_rotations[ankle].as_dmat3() * sole_offsets[side].as_dvec3();
                 let horiz = DVec3::new(target_ankle.x - a.x, 0.0, target_ankle.z - a.z).length();
                 if horiz < maximum {
                     let drop = (target_ankle.y + (maximum * maximum - horiz * horiz).sqrt() - a.y)
@@ -215,7 +219,11 @@ impl LiveFootLock {
             }
         }
 
-        let goal = if limit.is_finite() { limit.max(-0.04) } else { 0.0 };
+        let goal = if limit.is_finite() {
+            limit.max(-0.04)
+        } else {
+            0.0
+        };
         let omega = 12.0;
         let decay = (-omega * dt).exp();
         let x = self.shift - goal;
@@ -372,8 +380,11 @@ pub fn apply_offline_foot_contacts(frames: &mut [PoseFrame], rig: &MixamoRig, en
                 } else {
                     1.0
                 };
-                all_targets[side][t] = soles[t].lerp(anchor, w);
-                all_weights[side][t] = all_weights[side][t].max(w);
+                // A neighboring segment's fade must not replace a stronger contact target.
+                if w > all_weights[side][t] {
+                    all_targets[side][t] = soles[t].lerp(anchor, w);
+                    all_weights[side][t] = w;
+                }
             }
         }
     }
@@ -468,7 +479,8 @@ mod tests {
         let mut locker = LiveFootLock::new();
         let mut anchor_pos = None;
         for step in 0..10 {
-            let mut frame = PoseFrame::neutral(&rig, step, step as f64 / 30.0, Vec3::new(0.0, 0.94, 0.0));
+            let mut frame =
+                PoseFrame::neutral(&rig, step, step as f64 / 30.0, Vec3::new(0.0, 0.94, 0.0));
             // Slight sub-threshold micro-jitter (< 0.18 m/s) on planted feet near y=0
             frame.root_pos.x = if step % 2 == 0 { 0.001 } else { -0.001 };
             frame.update_fk(&rig);
@@ -479,6 +491,30 @@ mod tests {
         }
         assert!(anchor_pos.is_some());
         assert!(locker.feet[0].locked || locker.feet[1].locked);
+    }
+
+    #[test]
+    fn test_following_contact_fade_does_not_override_planted_sole() {
+        let rig = MixamoRig::default();
+        let mut frames: Vec<_> = (0..12)
+            .map(|i| {
+                // A rapid step creates a two-frame contact gap at indices 4 and 5.
+                let x = if i < 5 { 0.0 } else { 0.05 };
+                PoseFrame::neutral(&rig, i, i as f64 / 30.0, Vec3::new(x, 0.92, 0.0))
+            })
+            .collect();
+        let offset = rig.sole_offsets()[0];
+        let sole = |f: &PoseFrame| f.world_positions[7] + f.world_rotations[7] * offset;
+        let first_x = sole(&frames[0]).x;
+        let second_x = sole(&frames[6]).x;
+
+        apply_offline_foot_contacts(&mut frames, &rig, true);
+
+        for (index, x) in [(3, first_x), (6, second_x)] {
+            let p = sole(&frames[index]);
+            assert!((p.x - x).abs() < 1e-4, "contact {index} moved to {p:?}");
+            assert!(p.y.abs() < 1e-4, "contact {index} is off the floor: {p:?}");
+        }
     }
 
     #[test]
@@ -493,10 +529,10 @@ mod tests {
             })
             .collect();
         apply_offline_foot_contacts(&mut frames, &rig, true);
-        let spread: f32 = frames[4..9]
-            .iter()
-            .map(|f| f.world_positions[7].x)
-            .fold(0.0_f32, |acc, x| acc.max(x.abs()));
-        assert!(spread < 0.12);
+        let offset = rig.sole_offsets()[0];
+        for f in &frames[4..9] {
+            let sole = f.world_positions[7] + f.world_rotations[7] * offset;
+            assert!((sole.x - rig.rest[7].x).abs() < 1e-4);
+        }
     }
 }

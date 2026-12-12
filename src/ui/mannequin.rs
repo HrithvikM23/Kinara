@@ -1,15 +1,21 @@
-//! Binary FBX mesh loader and automatic 22-bone skinning for `assets/dummy.fbx`.
+//! Binary FBX mesh loader and automatic body and hand skinning for `assets/dummy.fbx`.
 
 use flate2::read::ZlibDecoder;
 use glam::{Mat3, Vec3};
 use std::io::Read;
 use std::path::Path;
 
-use crate::skeleton::{MixamoRig, PoseFrame, BODY_BONE_COUNT, BONE_COUNT};
+use crate::skeleton::{MixamoRig, PoseFrame, BODY_BONE_COUNT, BONE_COUNT, FACE_BONE_COUNT};
+
+pub struct BoundVertex {
+    pub bones: [usize; 2],
+    pub offsets: [Vec3; 2],
+    pub weights: [f32; 2],
+}
 
 pub struct MannequinMesh {
-    /// `(bone_idx, local_offset_in_bone_rest_space)` per vertex.
-    pub bound_verts: Vec<(usize, Vec3)>,
+    /// Two-bone linear blend skinning weights `(bone_idx, local_offset, weight)` per vertex.
+    pub bound_verts: Vec<BoundVertex>,
     /// Triangulated vertex indices `(i0, i1, i2)`.
     pub triangles: Vec<[u32; 3]>,
 }
@@ -23,15 +29,24 @@ impl MannequinMesh {
         let ver = u32::from_le_bytes(data[23..27].try_into().ok()?);
         let mut verts_raw: Vec<f64> = Vec::new();
         let mut poly_idx: Vec<i32> = Vec::new();
-        parse_fbx_arrays(&data, 27, data.len(), ver >= 7500, &mut verts_raw, &mut poly_idx);
+        parse_fbx_arrays(
+            &data,
+            27,
+            data.len(),
+            ver >= 7500,
+            &mut verts_raw,
+            &mut poly_idx,
+        );
         if verts_raw.len() < 9 || poly_idx.is_empty() {
             return None;
         }
 
         // Convert raw vertices to Vec3 and align height/feet to MixamoRig::default()
         let mut raw: Vec<Vec3> = verts_raw
-            .chunks_exact(3)
-            .map(|c| Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32))
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|&[x, y, z]| Vec3::new(x as f32, y as f32, z as f32))
             .collect();
 
         let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
@@ -72,30 +87,57 @@ impl MannequinMesh {
         bind_local[17] = Mat3::from_rotation_z(45.0_f32.to_radians());
         let (bind_pos, bind_rot) = rig.fk(rig.rest[0], &bind_local);
 
-        let mut segs: Vec<(usize, Vec3, Vec3)> = Vec::with_capacity(BODY_BONE_COUNT);
-        for j in 0..BODY_BONE_COUNT {
+        const SKIN_BONES: usize = BONE_COUNT - FACE_BONE_COUNT;
+        let mut segs = Vec::with_capacity(SKIN_BONES);
+        for j in 0..SKIN_BONES {
             let a = bind_pos[j];
-            let child = (1..BODY_BONE_COUNT)
-                .find(|&c| rig.parents[c] as usize == j)
-                .map(|c| bind_pos[c])
-                .unwrap_or_else(|| a + bind_rot[j] * rig.ends[j]);
+            let child = if matches!(j, 20 | 21) {
+                // Palm runs from the wrist toward the middle knuckle, not the
+                // first child (the thumb), and has no terminal end vector.
+                bind_pos[if j == 20 { 28 } else { 43 }]
+            } else {
+                let child_range = if j < BODY_BONE_COUNT {
+                    1..BODY_BONE_COUNT
+                } else {
+                    BODY_BONE_COUNT..SKIN_BONES
+                };
+                child_range
+                    .filter(|&c| rig.parents[c] as usize == j)
+                    .map(|c| bind_pos[c])
+                    .next()
+                    .unwrap_or_else(|| a + bind_rot[j] * rig.ends[j])
+            };
             segs.push((j, a, child));
         }
 
         let hip_y = bind_pos[0].y;
 
-        let bound_verts = raw
-            .into_iter()
-            .map(|v| {
-                // Torso half-width in dummy.fbx: ~0.195 at pecs/shoulders, ~0.175 at ribs/waist.
-                // Everything lateral to torso_max_x (and above hip_y - 0.20 for hanging hands) is arm/hand.
-                let torso_max_x = if v.y >= 1.28 { 0.195 } else { 0.175 };
-                let mut best_j = 0usize;
-                let mut best_d2 = f32::INFINITY;
-                for &(j, a, b) in &segs {
+        let bind_vertex = |v: Vec3, gate: bool| -> BoundVertex {
+            // Torso half-width in dummy.fbx: ~0.195 at pecs/shoulders, ~0.175 at ribs/waist.
+            // Everything lateral to torso_max_x (and above hip_y - 0.20 for hanging hands) is arm/hand.
+            let torso_max_x = if v.y >= 1.28 { 0.195 } else { 0.175 };
+            let mut best = [(0usize, f32::INFINITY); 2];
+            for &(j, a, b) in &segs {
+                if j >= BODY_BONE_COUNT {
+                    let (wrist, knuckle, sign) = if j < 37 {
+                        (20, 28, 1.0)
+                    } else {
+                        (21, 43, -1.0)
+                    };
+                    let palm = bind_pos[knuckle] - bind_pos[wrist];
+                    let local = v - bind_pos[wrist];
+                    if v.x * sign < torso_max_x
+                        || local.dot(palm) < 0.35 * palm.length_squared()
+                        || local.cross(palm).length() > 0.07 * rig.scale * palm.length()
+                    {
+                        continue;
+                    }
+                } else if gate {
                     let allowed = match j {
                         16 | 18 | 20 => v.x >= torso_max_x && v.y >= hip_y - 0.25,
                         17 | 19 | 21 => v.x <= -torso_max_x && v.y >= hip_y - 0.25,
+                        13 => v.x >= torso_max_x - 0.04 && v.y >= 1.26,
+                        14 => v.x <= -(torso_max_x - 0.04) && v.y >= 1.26,
                         1 | 4 | 7 | 10 => v.x >= -0.015 && v.y <= hip_y + 0.04,
                         2 | 5 | 8 | 11 => v.x <= 0.015 && v.y <= hip_y + 0.04,
                         _ => v.x.abs() < torso_max_x || v.y > 1.44,
@@ -103,26 +145,78 @@ impl MannequinMesh {
                     if !allowed {
                         continue;
                     }
-                    let ab = b - a;
-                    let len2 = ab.length_squared().max(1e-6);
-                    let t = ((v - a).dot(ab) / len2).clamp(0.0, 1.0);
-                    let d2 = (v - (a + ab * t)).length_squared();
-                    if d2 < best_d2 {
-                        best_d2 = d2;
-                        best_j = j;
-                    }
                 }
-                (best_j, bind_rot[best_j].transpose() * (v - bind_pos[best_j]))
-            })
-            .collect();
+                let ab = b - a;
+                let len2 = ab.length_squared().max(1e-6);
+                let t = ((v - a).dot(ab) / len2).clamp(0.0, 1.0);
+                let d2 = (v - (a + ab * t)).length_squared();
+                if d2 < best[0].1 {
+                    best[1] = best[0];
+                    best[0] = (j, d2);
+                } else if d2 < best[1].1 {
+                    best[1] = (j, d2);
+                }
+            }
+            let j0 = best[0].0;
+            let j1 = if best[1].1.is_finite() { best[1].0 } else { j0 };
+            let off0 = bind_rot[j0].transpose() * (v - bind_pos[j0]);
+            let off1 = bind_rot[j1].transpose() * (v - bind_pos[j1]);
+            let (w0, w1) = if j0 == j1 || !best[1].1.is_finite() {
+                (1.0, 0.0)
+            } else {
+                // Subtract the closest distance before exponentiating so a distant vertex
+                // still gets weights that sum to one.
+                let blend_width = if j0 >= BODY_BONE_COUNT || j1 >= BODY_BONE_COUNT {
+                    0.012
+                } else {
+                    0.045
+                };
+                let relative =
+                    ((best[0].1.sqrt() - best[1].1.sqrt()) / (blend_width * rig.scale)).exp();
+                let sum = 1.0 + relative;
+                (1.0 / sum, relative / sum)
+            };
+            BoundVertex {
+                bones: [j0, j1],
+                offsets: [off0, off1],
+                weights: [w0, w1],
+            }
+        };
 
-        Some(Self { bound_verts, triangles })
+        let mut bound_verts: Vec<BoundVertex> =
+            raw.iter().copied().map(|v| bind_vertex(v, true)).collect();
+
+        // Safety net for meshes whose proportions differ from dummy.fbx: if the torso/limb
+        // gating yielded an implausible arm split, rebind with pure nearest-segment matching.
+        let arm_count = bound_verts
+            .iter()
+            .filter(|bv| (16..SKIN_BONES).contains(&bv.bones[0]))
+            .count();
+        let arm_ratio = arm_count as f32 / bound_verts.len().max(1) as f32;
+        if !(0.02..=0.55).contains(&arm_ratio) {
+            bound_verts = raw.iter().copied().map(|v| bind_vertex(v, false)).collect();
+        }
+
+        Some(Self {
+            bound_verts,
+            triangles,
+        })
     }
 
     pub fn deform(&self, pose: &PoseFrame) -> Vec<Vec3> {
         self.bound_verts
             .iter()
-            .map(|&(j, off)| pose.world_positions[j] + pose.world_rotations[j] * off)
+            .map(|bv| {
+                let p0 = pose.world_positions[bv.bones[0]]
+                    + pose.world_rotations[bv.bones[0]] * bv.offsets[0];
+                if bv.weights[1] <= 1e-4 {
+                    p0
+                } else {
+                    let p1 = pose.world_positions[bv.bones[1]]
+                        + pose.world_rotations[bv.bones[1]] * bv.offsets[1];
+                    p0 * bv.weights[0] + p1 * bv.weights[1]
+                }
+            })
             .collect()
     }
 }
@@ -161,15 +255,21 @@ fn parse_fbx_arrays(
         if name == b"Vertices" && pstart + 13 <= end_off && data[pstart] == b'd' {
             if let Some(bytes) = decode_fbx_array(&data[pstart + 1..end_off]) {
                 *verts = bytes
-                    .chunks_exact(8)
-                    .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(f64::from_le_bytes)
                     .collect();
             }
         } else if name == b"PolygonVertexIndex" && pstart + 13 <= end_off && data[pstart] == b'i' {
             if let Some(bytes) = decode_fbx_array(&data[pstart + 1..end_off]) {
                 *poly_idx = bytes
-                    .chunks_exact(4)
-                    .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(i32::from_le_bytes)
                     .collect();
             }
         }
@@ -200,5 +300,31 @@ fn decode_fbx_array(slice: &[u8]) -> Option<Vec<u8>> {
         Some(out)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_mannequin_deforms_vertices_on_both_finger_chains() {
+        let rig = MixamoRig::default();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/dummy.fbx");
+        let mesh = MannequinMesh::load_from_fbx(&path, &rig).expect("bundled mannequin");
+        let rest = PoseFrame::neutral(&rig, 0, 0.0, rig.rest[0]);
+        let before = mesh.deform(&rest);
+        for (base, sign) in [(22, 1.0_f32), (37, -1.0)] {
+            let mut curled = rest.clone();
+            for f in 0..5 {
+                curled.local_rotations[base + 3 * f] = Mat3::from_rotation_z(-sign * 0.5);
+            }
+            curled.update_fk(&rig);
+            let after = mesh.deform(&curled);
+            assert!(
+                before.iter().zip(after).any(|(p, q)| p.distance(q) > 0.01),
+                "no visible movement for fingers {base}"
+            );
+        }
     }
 }

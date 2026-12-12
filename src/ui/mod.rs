@@ -16,16 +16,14 @@ use std::sync::{Arc, Mutex};
 use crate::export::bvh::export_to_bvh;
 use crate::export::canonical::CanonicalClip;
 use crate::export::fbx::{export_to_fbx_with_options, FbxExportOptions, RestPose};
-use crate::inference::hmr::{fetch_hmr_weights, HmrModel};
+use crate::inference::hmr::{fetch_hmr_weights_in, HmrModel};
 use crate::inference::mediapipe::FaceMeshTracker;
 use crate::inference::models::{ensure_model, ExecutionBackend, ModelId};
 use crate::inference::{InferenceBackendKind, InferenceOptions, MotionInferenceSession};
 use crate::network::{BlenderStreamServer, BLENDER_STREAM_PORT};
 use crate::skeleton::{MixamoRig, PoseFrame, BONE_COUNT};
-use crate::solver::{
-    apply_face_bones_from_blendshapes, apply_head_from_facemesh, LiveFootLock, PoseTemporalFilter,
-};
-use crate::video::VideoInputSource;
+use crate::solver::{apply_face_bones_from_blendshapes, LiveFootLock, PoseTemporalFilter};
+use crate::video::{is_camera_source, VideoInputSource};
 use mannequin::MannequinMesh;
 use timeline::{draw_timeline, ClipTarget, TimelineState};
 use viewport3d::{draw_3d_viewport, ViewportCamera};
@@ -34,8 +32,13 @@ use viewport3d::{draw_3d_viewport, ViewportCamera};
 struct UiSharedState {
     latest_rgb: Option<RgbImage>,
     latest_face_rgb: Option<RgbImage>,
+    clear_face_tex: bool,
+    ui_ctx: Option<egui::Context>,
     latest_poses: Vec<(u64, PoseFrame)>,
     recorded: Vec<PoseFrame>,
+    export_fps: f64,
+    recorded_backend: String,
+    live_playhead_sec: Option<f64>,
     status: String,
     fps_actual: f32,
     running: bool,
@@ -78,6 +81,7 @@ pub struct KinaraApp {
     face_tex: Option<egui::TextureHandle>,
     viewport_cam: ViewportCamera,
     timeline: TimelineState,
+    latest_capture_sec: f64,
     show_controls: bool,
     show_timeline: bool,
     show_terminal: bool,
@@ -85,10 +89,38 @@ pub struct KinaraApp {
     theme_applied: bool,
 }
 
+fn resolve_model_dir(path: &str) -> PathBuf {
+    if path == "models" {
+        resolve_studio_path(path)
+    } else {
+        PathBuf::from(path)
+    }
+}
+
+fn resolve_studio_path(rel: &str) -> PathBuf {
+    let p = PathBuf::from(rel);
+    if p.exists() {
+        return p;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for base in [exe.parent(), exe.parent().and_then(|d| d.parent())]
+            .into_iter()
+            .flatten()
+        {
+            let cand = base.join(rel);
+            if cand.exists() {
+                return cand;
+            }
+        }
+    }
+    p
+}
+
 impl Default for KinaraApp {
     fn default() -> Self {
         let rig = MixamoRig::default();
-        let mannequin = MannequinMesh::load_from_fbx(std::path::Path::new("assets/dummy.fbx"), &rig);
+        let dummy_path = resolve_studio_path("assets/dummy.fbx");
+        let mannequin = MannequinMesh::load_from_fbx(&dummy_path, &rig);
         let mut logs = vec!["[Kinara] Studio initialized.".to_string()];
         if mannequin.is_none() {
             logs.push("[Kinara] Warning: assets/dummy.fbx not found or unreadable; using capsule fallback.".to_string());
@@ -115,7 +147,7 @@ impl Default for KinaraApp {
             export_path: "output.fbx".to_string(),
             rest_pose: "none".to_string(),
             prepend_tpose: false,
-            fetch_preset: "all".to_string(),
+            fetch_preset: "rtmpose".to_string(),
             rig,
             mannequin,
             shared: Arc::new(Mutex::new(UiSharedState {
@@ -132,6 +164,7 @@ impl Default for KinaraApp {
             face_tex: None,
             viewport_cam: ViewportCamera::default(),
             timeline: TimelineState::default(),
+            latest_capture_sec: 0.0,
             show_controls: true,
             show_timeline: true,
             show_terminal: false,
@@ -234,7 +267,8 @@ impl KinaraApp {
         style.visuals.extreme_bg_color = egui::Color32::from_rgb(7, 13, 27);
         style.visuals.faint_bg_color = egui::Color32::from_rgb(14, 24, 48);
         style.visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(15, 27, 52);
-        style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(28, 50, 92));
+        style.visuals.widgets.noninteractive.bg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(28, 50, 92));
         style.visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(20, 36, 68);
         style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(30, 56, 104);
         style.visuals.widgets.active.bg_fill = egui::Color32::from_rgb(42, 118, 210);
@@ -255,7 +289,8 @@ impl KinaraApp {
         st.latest_face_rgb = None;
         st.recorded.clear();
         st.status = "Killed - All tasks halted".to_string();
-        st.logs.push("[Kinara] Killed all active capture & stream tasks.".to_string());
+        st.logs
+            .push("[Kinara] Killed all active capture & stream tasks.".to_string());
     }
 
     fn start_worker(&mut self) {
@@ -276,7 +311,7 @@ impl KinaraApp {
         let mp_face = self.mp_face;
         let hmr_model = self.hmr_model.clone();
         let device = self.device.clone();
-        let model_dir = PathBuf::from(&self.model_dir);
+        let model_dir = resolve_model_dir(&self.model_dir);
         let fps = sanitized_fps(self.fps);
         let filter_strength = self.filter_strength;
         let body_ik = self.body_ik;
@@ -291,18 +326,19 @@ impl KinaraApp {
         {
             let mut s = shared.lock().unwrap();
             s.running = true;
-            s.recorded.clear();
-            s.fps_actual = 0.0;
+            s.paused = false;
             s.status = "Initializing capture & models...".to_string();
         }
 
         self.worker_handle = Some(std::thread::spawn(move || {
+            let mut has_recorded = false;
             let res = (|| -> Result<()> {
                 let mut video = VideoInputSource::open(&input_src, Some(fps))?;
+                let motion_fps = video.source_fps.unwrap_or(fps);
                 let mut face_video = if face_src.is_empty() {
                     None
                 } else {
-                    Some(VideoInputSource::open(&face_src, Some(fps))?)
+                    Some(VideoInputSource::open(&face_src, Some(motion_fps))?)
                 };
 
                 let is_synthetic = input_src.starts_with("synthetic:");
@@ -333,7 +369,12 @@ impl KinaraApp {
                 };
 
                 let mut server = if stream_on {
-                    Some(BlenderStreamServer::bind(stream_port, &rig, "Kinara Actor", fps)?)
+                    Some(BlenderStreamServer::bind(
+                        stream_port,
+                        &rig,
+                        "Kinara Actor",
+                        motion_fps,
+                    )?)
                 } else {
                     None
                 };
@@ -341,6 +382,8 @@ impl KinaraApp {
                 let mut filters: HashMap<u64, PoseTemporalFilter> = HashMap::new();
                 let mut foot_locks: HashMap<u64, LiveFootLock> = HashMap::new();
                 let mut frame_idx = 0usize;
+                let mut last_face = None;
+                let mut recorded_actor = None;
 
                 while stop.load(Ordering::SeqCst) == 0 {
                     while pause.load(Ordering::SeqCst) && stop.load(Ordering::SeqCst) == 0 {
@@ -353,11 +396,16 @@ impl KinaraApp {
                     let Some(rgb) = video.read_frame()? else {
                         break;
                     };
-                    let ts = frame_idx as f64 / fps;
+                    let ts = frame_idx as f64 / motion_fps;
                     let mut people = if let Some(ref mut sess) = session {
                         sess.infer_people(&rgb, &rig, frame_idx, ts, body_ik, hand_ik, max_people)?
                     } else {
-                        let mut f = PoseFrame::neutral(&rig, frame_idx, ts, Vec3::new(0.0, rig.rest[0].y, 0.0));
+                        let mut f = PoseFrame::neutral(
+                            &rig,
+                            frame_idx,
+                            ts,
+                            Vec3::new(0.0, rig.rest[0].y, 0.0),
+                        );
                         let ph = (ts as f32 * 2.5).sin();
                         f.local_rotations[16] = Mat3::from_rotation_z(-0.35 + 0.25 * ph);
                         f.local_rotations[17] = Mat3::from_rotation_z(0.35 - 0.25 * ph);
@@ -365,20 +413,38 @@ impl KinaraApp {
                         vec![(1, f)]
                     };
 
+                    if recorded_actor.is_none() {
+                        recorded_actor = people.first().map(|(id, _)| *id);
+                    }
                     let mut latest_face_rgb = None;
                     if let Some(ref mut fv) = face_video {
-                        if let Some(face_rgb) = fv.read_frame()? {
-                            if let Some(ref mut ft) = face_tracker {
-                                if let Some((lms, shapes)) = ft.detect(&face_rgb, None)? {
-                                    if let Some((_, primary)) = people.first_mut() {
-                                        apply_head_from_facemesh(&lms, &rig, primary);
-                                        apply_face_bones_from_blendshapes(&shapes, &rig, primary);
-                                        primary.face_landmarks = Some(lms);
-                                        primary.face_blendshapes = Some(shapes);
-                                    }
+                        let face_fps = fv
+                            .source_fps
+                            .filter(|f| f.is_finite() && *f > 0.0)
+                            .unwrap_or(motion_fps);
+                        let face_dt = 1.0 / face_fps;
+                        let frame_due = fv.current_index as f64 * face_dt <= ts + 0.5 * face_dt;
+                        if frame_due {
+                            let face_rgb = fv.read_frame_until(ts, face_fps)?;
+                            if let (Some(ft), Some(rgb)) = (&mut face_tracker, &face_rgb) {
+                                if let Some(sample) = ft.detect(rgb, None)? {
+                                    last_face = Some((ts, sample));
                                 }
                             }
-                            latest_face_rgb = Some(face_rgb);
+                            latest_face_rgb = face_rgb;
+                        }
+                        if let Some((_, (lms, shapes))) =
+                            last_face.as_ref().filter(|(t, _)| ts - t <= 0.2)
+                        {
+                            if let Some((_, primary)) = people
+                                .iter_mut()
+                                .find(|(id, _)| Some(*id) == recorded_actor)
+                            {
+                                // A separate, uncalibrated camera drives expressions only.
+                                apply_face_bones_from_blendshapes(shapes, &rig, primary);
+                                primary.face_landmarks = Some(lms.clone());
+                                primary.face_blendshapes = Some(shapes.clone());
+                            }
                         }
                     }
 
@@ -401,8 +467,9 @@ impl KinaraApp {
                         srv.broadcast_actors(&batch);
                     }
 
-                    if !input_src.starts_with("camera:") {
-                        let target_dt = std::time::Duration::from_secs_f64(1.0 / fps);
+                    let preview_fps = fps.min(motion_fps);
+                    if !is_camera_source(&input_src) {
+                        let target_dt = std::time::Duration::from_secs_f64(1.0 / preview_fps);
                         if let Some(rem) = target_dt.checked_sub(t0.elapsed()) {
                             std::thread::sleep(rem);
                         }
@@ -412,16 +479,34 @@ impl KinaraApp {
                     if stop.load(Ordering::SeqCst) != 0 {
                         break;
                     }
-                    {
+                    let ui_ctx = {
                         let mut st = shared.lock().unwrap();
+                        if let Some((_, primary)) =
+                            people.iter().find(|(id, _)| Some(*id) == recorded_actor)
+                        {
+                            if !has_recorded {
+                                // Preserve the previous take if opening a backend or obtaining
+                                // the first pose fails (e.g. a missing HMR environment).
+                                st.recorded.clear();
+                                st.export_fps = motion_fps;
+                                st.recorded_backend = if is_synthetic {
+                                    "synthetic".to_owned()
+                                } else {
+                                    backend_str.clone()
+                                };
+                                st.latest_face_rgb = None;
+                                st.clear_face_tex = face_video.is_none();
+                                has_recorded = true;
+                            }
+                            st.recorded.push(primary.clone());
+                        }
                         st.latest_rgb = Some(rgb);
                         if latest_face_rgb.is_some() {
                             st.latest_face_rgb = latest_face_rgb;
-                        }
-                        if let Some((_, primary)) = people.first() {
-                            st.recorded.push(primary.clone());
+                            st.clear_face_tex = false;
                         }
                         st.latest_poses = people;
+                        st.live_playhead_sec = Some(ts);
                         st.fps_actual = 1.0 / dt;
                         st.status = format!(
                             "Live - frame {} - {} actor(s) - {:.1} fps",
@@ -429,6 +514,10 @@ impl KinaraApp {
                             st.latest_poses.len(),
                             st.fps_actual
                         );
+                        st.ui_ctx.clone()
+                    };
+                    if let Some(ctx) = ui_ctx {
+                        ctx.request_repaint();
                     }
                     frame_idx += 1;
                 }
@@ -445,14 +534,27 @@ impl KinaraApp {
                 Ok(())
             })();
 
-            let mut st = shared.lock().unwrap();
-            st.running = false;
-            st.paused = false;
-            if stop.load(Ordering::SeqCst) != 2 {
-                st.status = match res {
-                    Ok(()) => format!("Finished - {} frame(s) buffered", st.recorded.len()),
-                    Err(e) => format!("Error: {e}"),
-                };
+            let ui_ctx = {
+                let mut st = shared.lock().unwrap();
+                st.running = false;
+                st.paused = false;
+                if stop.load(Ordering::SeqCst) != 2 {
+                    st.status = match res {
+                        Ok(()) if has_recorded => {
+                            format!("Finished - {} frame(s) (buffered)", st.recorded.len())
+                        }
+                        Ok(()) => "No new poses recorded; previous take kept".to_owned(),
+                        Err(e) => {
+                            let msg = format!("Error: {e:#}");
+                            st.logs.push(format!("[Capture] {msg}"));
+                            msg
+                        }
+                    };
+                }
+                st.ui_ctx.clone()
+            };
+            if let Some(ctx) = ui_ctx {
+                ctx.request_repaint();
             }
         }));
     }
@@ -470,25 +572,44 @@ impl KinaraApp {
     }
 
     fn export_recorded(&self) -> String {
-        let frames = {
+        let (frames, export_fps, backend) = {
             let st = self.shared.lock().unwrap();
             if st.recorded.is_empty() {
                 return "No frames recorded yet.".to_string();
             }
-            st.recorded.clone()
+            let ef = if st.export_fps.is_finite() && st.export_fps > 0.0 {
+                st.export_fps
+            } else {
+                sanitized_fps(self.fps)
+            };
+            (st.recorded.clone(), ef, st.recorded_backend.clone())
         };
         let path = PathBuf::from(&self.export_path);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return format!(
+                "Output exists: {}. Choose a new export path.",
+                path.display()
+            );
+        }
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let fps = sanitized_fps(self.fps);
         let res = match ext.as_str() {
-            "fbx" => export_to_fbx_with_options(&path, &self.rig, &frames, fps, self.fbx_options()),
-            "bvh" => export_to_bvh(&path, &self.rig, &frames, fps),
-            "json" => CanonicalClip::from_frames(&self.rig, &frames, fps, &self.backend).save_json(&path),
-            _ => Err(anyhow::anyhow!("Unsupported extension '.{ext}' (use .fbx, .bvh, or .json)")),
+            "fbx" => export_to_fbx_with_options(
+                &path,
+                &self.rig,
+                &frames,
+                export_fps,
+                self.fbx_options(),
+            ),
+            "bvh" => export_to_bvh(&path, &self.rig, &frames, export_fps),
+            "json" => CanonicalClip::from_frames(&self.rig, &frames, export_fps, &backend)
+                .save_json(&path),
+            _ => Err(anyhow::anyhow!(
+                "Unsupported extension '.{ext}' (use .fbx, .bvh, or .json)"
+            )),
         };
         match res {
             Ok(()) => format!("Exported {} frames -> {}", frames.len(), path.display()),
@@ -497,17 +618,26 @@ impl KinaraApp {
     }
 
     fn fetch_models_bg(&self, preset: String) {
-        let dir = PathBuf::from(&self.model_dir);
+        let dir = resolve_model_dir(&self.model_dir);
         let mp_pose = self.mp_pose.clone();
         let hmr_model = self.hmr_model.clone();
         let shared = Arc::clone(&self.shared);
-        shared.lock().unwrap().logs.push(format!("[Models] Fetching preset '{preset}' into {}...", dir.display()));
+        shared.lock().unwrap().logs.push(format!(
+            "[Models] Fetching preset '{preset}' into {}...",
+            dir.display()
+        ));
         std::thread::spawn(move || {
             let res = (|| -> Result<usize> {
                 let mut count = 0usize;
                 let p = preset.trim().to_ascii_lowercase();
                 if p == "rtmpose" || p == "all" {
-                    for id in [ModelId::YoloxTinyHumanArt, ModelId::YoloxCoco, ModelId::RtmposeWholebody, ModelId::RtmposeBody, ModelId::RtmposeHand] {
+                    for id in [
+                        ModelId::YoloxTinyHumanArt,
+                        ModelId::YoloxCoco,
+                        ModelId::RtmposeWholebody,
+                        ModelId::RtmposeBody,
+                        ModelId::RtmposeHand,
+                    ] {
                         ensure_model(&dir, id)?;
                         count += 1;
                     }
@@ -518,20 +648,29 @@ impl KinaraApp {
                         "heavy" => ModelId::MpPoseHeavy,
                         _ => ModelId::MpPoseFull,
                     };
-                    for id in [ModelId::MpPersonDet, pose_id, ModelId::MpPalmDet, ModelId::MpHand, ModelId::MpFaceDet, ModelId::MpFaceMesh] {
+                    for id in [
+                        ModelId::MpPersonDet,
+                        pose_id,
+                        ModelId::MpPalmDet,
+                        ModelId::MpHand,
+                        ModelId::MpFaceDet,
+                        ModelId::MpFaceMesh,
+                    ] {
                         ensure_model(&dir, id)?;
                         count += 1;
                     }
                 }
                 if p == "hmr" || p == "all" {
-                    fetch_hmr_weights(HmrModel::parse(&hmr_model)?)?;
+                    fetch_hmr_weights_in(HmrModel::parse(&hmr_model)?, &dir)?;
                     count += 1;
                 }
                 Ok(count)
             })();
             let mut st = shared.lock().unwrap();
             match res {
-                Ok(n) => st.logs.push(format!("[Models] Ready ({n} model(s) verified).")),
+                Ok(n) => st
+                    .logs
+                    .push(format!("[Models] Ready ({n} model(s) verified).")),
                 Err(e) => st.logs.push(format!("[Models] Error: {e}")),
             }
         });
@@ -543,34 +682,80 @@ impl KinaraApp {
             return;
         }
         let cmd = tokens[0].to_ascii_lowercase();
-        let flag_start = if matches!(cmd.as_str(), "process" | "stream" | "set" | "fetch-models") { 1 } else { 0 };
+        let flag_start = if matches!(cmd.as_str(), "process" | "stream" | "set" | "fetch-models") {
+            1
+        } else {
+            0
+        };
         let mut start_after = matches!(cmd.as_str(), "process" | "stream" | "start");
         if cmd == "stream" {
             self.stream_blender = true;
         }
 
         if let Ok(f) = <TerminalFlags as clap::Parser>::try_parse_from(&tokens[flag_start..]) {
-            if let Some(v) = f.input { self.input_source = v; }
-            if let Some(v) = f.face_input { self.face_input_source = v; }
-            if let Some(v) = f.output { self.export_path = v; }
-            if let Some(v) = f.fps { self.fps = v.max(1.0); }
-            if let Some(v) = f.backend { self.backend = v; }
-            if let Some(v) = f.mediapipe_pose { self.mp_pose = v; }
-            if f.no_mediapipe_hand { self.mp_hand = false; }
-            if f.mediapipe_face { self.mp_face = true; }
-            if let Some(v) = f.hmr_model { self.hmr_model = v; }
-            if let Some(v) = f.device { self.device = v; }
-            if let Some(v) = f.model_dir { self.model_dir = v; }
-            if let Some(v) = f.filter_strength { self.filter_strength = v.clamp(1.0, 100.0); }
-            if let Some(v) = f.max_people { self.max_people = v.clamp(1, 16); }
-            if f.no_body_ik { self.body_ik = false; }
-            if f.no_hand_ik { self.hand_ik = false; }
-            if f.no_foot_lock { self.foot_lock = false; }
-            if let Some(v) = f.port { self.stream_port = v; }
-            if f.hold { self.hold_stream = true; }
-            if let Some(v) = f.rest_pose { self.rest_pose = v; }
-            if f.prepend_tpose { self.prepend_tpose = true; }
-            if let Some(v) = f.preset { self.fetch_preset = v; }
+            if let Some(v) = f.input {
+                self.input_source = v;
+            }
+            if let Some(v) = f.face_input {
+                self.face_input_source = v;
+            }
+            if let Some(v) = f.output {
+                self.export_path = v;
+            }
+            if let Some(v) = f.fps {
+                self.fps = v.max(1.0);
+            }
+            if let Some(v) = f.backend {
+                self.backend = v;
+            }
+            if let Some(v) = f.mediapipe_pose {
+                self.mp_pose = v;
+            }
+            if f.no_mediapipe_hand {
+                self.mp_hand = false;
+            }
+            if f.mediapipe_face {
+                self.mp_face = true;
+            }
+            if let Some(v) = f.hmr_model {
+                self.hmr_model = v;
+            }
+            if let Some(v) = f.device {
+                self.device = v;
+            }
+            if let Some(v) = f.model_dir {
+                self.model_dir = v;
+            }
+            if let Some(v) = f.filter_strength {
+                self.filter_strength = v.clamp(1.0, 100.0);
+            }
+            if let Some(v) = f.max_people {
+                self.max_people = v.clamp(1, 16);
+            }
+            if f.no_body_ik {
+                self.body_ik = false;
+            }
+            if f.no_hand_ik {
+                self.hand_ik = false;
+            }
+            if f.no_foot_lock {
+                self.foot_lock = false;
+            }
+            if let Some(v) = f.port {
+                self.stream_port = v;
+            }
+            if f.hold {
+                self.hold_stream = true;
+            }
+            if let Some(v) = f.rest_pose {
+                self.rest_pose = v;
+            }
+            if f.prepend_tpose {
+                self.prepend_tpose = true;
+            }
+            if let Some(v) = f.preset {
+                self.fetch_preset = v;
+            }
         }
 
         match cmd.as_str() {
@@ -593,7 +778,11 @@ impl KinaraApp {
             }
             "export" => {
                 let msg = self.export_recorded();
-                self.shared.lock().unwrap().logs.push(format!("[Export] {msg}"));
+                self.shared
+                    .lock()
+                    .unwrap()
+                    .logs
+                    .push(format!("[Export] {msg}"));
                 start_after = false;
             }
             "pause" => {
@@ -641,6 +830,8 @@ fn update_texture(
     name: &str,
     rgb: Option<RgbImage>,
 ) {
+    // Only overwrite when a new frame arrived; `latest_rgb.take()` yields `None` on
+    // intermediate UI repaints, so clearing here would make the feed flicker on and off.
     if let Some(img) = rgb {
         let size = [img.width() as usize, img.height() as usize];
         let color_img = egui::ColorImage::from_rgb(size, img.as_raw());
@@ -652,33 +843,71 @@ fn update_texture(
     }
 }
 
-impl eframe::App for KinaraApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl KinaraApp {
+    fn render_ui(&mut self, ctx: &egui::Context) {
         self.apply_studio_theme(ctx);
 
-        let (running, paused, status, latest_rgb, latest_face_rgb, latest_poses, rec_len) = {
+        let (
+            running,
+            paused,
+            status,
+            latest_rgb,
+            latest_face_rgb,
+            clear_face_tex,
+            latest_poses,
+            rec_len,
+        ) = {
             let mut st = self.shared.lock().unwrap();
+            if st.ui_ctx.is_none() {
+                st.ui_ctx = Some(ctx.clone());
+            }
+            if let Some(t) = st.live_playhead_sec.take() {
+                self.timeline.playhead_sec = t;
+                self.latest_capture_sec = t;
+            }
+            let t = self.timeline.playhead_sec;
+            let scrubbed = if !st.running && t != self.latest_capture_sec {
+                let i = st.recorded.partition_point(|p| p.timestamp < t);
+                let before = i.checked_sub(1).and_then(|j| st.recorded.get(j));
+                let after = st.recorded.get(i);
+                match (before, after) {
+                    (Some(a), Some(b)) if t - a.timestamp > b.timestamp - t => Some(b),
+                    (a, b) => a.or(b),
+                }
+            } else {
+                None
+            };
+            let poses = scrubbed.map_or_else(|| st.latest_poses.clone(), |p| vec![(1, p.clone())]);
             (
                 st.running,
                 st.paused,
                 st.status.clone(),
                 st.latest_rgb.take(),
                 st.latest_face_rgb.take(),
-                st.latest_poses.clone(),
+                std::mem::take(&mut st.clear_face_tex),
+                poses,
                 st.recorded.len(),
             )
         };
 
         update_texture(ctx, &mut self.video_tex, "kinara_cam", latest_rgb);
+        if clear_face_tex && latest_face_rgb.is_none() {
+            self.face_tex = None;
+        }
         update_texture(ctx, &mut self.face_tex, "kinara_face_cam", latest_face_rgb);
 
         if running {
-            ctx.request_repaint();
+            let delay_ms = if paused { 100 } else { 33 };
+            ctx.request_repaint_after(std::time::Duration::from_millis(delay_ms));
         }
 
         egui::TopBottomPanel::top("kinara_header").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
-                ui.strong(egui::RichText::new("Kinara").size(15.0).color(egui::Color32::from_rgb(96, 195, 255)));
+                ui.strong(
+                    egui::RichText::new("Kinara")
+                        .size(15.0)
+                        .color(egui::Color32::from_rgb(96, 195, 255)),
+                );
                 ui.separator();
 
                 ui.menu_button("File", |ui| {
@@ -722,10 +951,8 @@ impl eframe::App for KinaraApp {
                         ui.close_menu();
                     }
                     if ui.button("Reload Mannequin").clicked() {
-                        self.mannequin = MannequinMesh::load_from_fbx(
-                            std::path::Path::new("assets/dummy.fbx"),
-                            &self.rig,
-                        );
+                        let dummy_path = resolve_studio_path("assets/dummy.fbx");
+                        self.mannequin = MannequinMesh::load_from_fbx(&dummy_path, &self.rig);
                         if let Ok(mut st) = self.shared.lock() {
                             st.logs.push(if self.mannequin.is_some() {
                                 "[Kinara] Reloaded assets/dummy.fbx.".to_string()
@@ -738,7 +965,11 @@ impl eframe::App for KinaraApp {
                 });
 
                 ui.menu_button("Terminal", |ui| {
-                    let label = if self.show_terminal { "Hide Terminal" } else { "Open Terminal" };
+                    let label = if self.show_terminal {
+                        "Hide Terminal"
+                    } else {
+                        "Open Terminal"
+                    };
                     if ui.button(label).clicked() {
                         self.show_terminal = !self.show_terminal;
                         ui.close_menu();
@@ -779,8 +1010,14 @@ impl eframe::App for KinaraApp {
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let pill_color = if running {
+                    let max_pill_w = (ui.available_width() - 8.0).max(80.0);
+                    let pill_color = if status.starts_with("Error") || status.starts_with("Killed")
+                    {
+                        egui::Color32::from_rgb(165, 45, 60)
+                    } else if running {
                         egui::Color32::from_rgb(28, 110, 195)
+                    } else if status.starts_with("Finished") {
+                        egui::Color32::from_rgb(22, 105, 85)
                     } else {
                         egui::Color32::from_rgb(22, 42, 78)
                     };
@@ -789,7 +1026,16 @@ impl eframe::App for KinaraApp {
                         .corner_radius(10.0)
                         .inner_margin(egui::Margin::symmetric(10, 2))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new(&status).size(12.0).color(egui::Color32::WHITE));
+                            ui.set_max_width((max_pill_w - 20.0).max(60.0));
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&status)
+                                        .size(12.0)
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&status);
                         });
                 });
             });
@@ -799,79 +1045,91 @@ impl eframe::App for KinaraApp {
             egui::SidePanel::left("kinara_controls").min_width(280.0).show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.label(egui::RichText::new("CAPTURE SOURCES").small().strong().color(egui::Color32::from_rgb(130, 150, 175)));
-                ui.label("Body Camera / Video");
-                ui.text_edit_singleline(&mut self.input_source);
-                ui.label("Face Closeup Source (optional)");
-                ui.text_edit_singleline(&mut self.face_input_source);
+                ui.add_enabled_ui(!running, |ui| {
+                    ui.label("Body Camera / Video");
+                    ui.text_edit_singleline(&mut self.input_source)
+                        .on_hover_text(&self.input_source);
+                    ui.label("Face Closeup Source (optional)");
+                    ui.text_edit_singleline(&mut self.face_input_source)
+                        .on_hover_text(&self.face_input_source);
+                });
                 ui.separator();
 
                 ui.label(egui::RichText::new("SOLVER & BACKEND").small().strong().color(egui::Color32::from_rgb(130, 150, 175)));
-                ui.horizontal(|ui| {
-                    ui.label("Backend:");
-                    egui::ComboBox::from_id_salt("backend_cb")
-                        .selected_text(&self.backend)
-                        .show_ui(ui, |ui| {
-                            for b in ["rtmpose", "rtmpose-body", "mediapipe", "hmr"] {
-                                ui.selectable_value(&mut self.backend, b.to_string(), b);
-                            }
-                        });
-                });
-
-                if self.backend == "mediapipe" {
+                ui.add_enabled_ui(!running, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("MP Pose:");
-                        egui::ComboBox::from_id_salt("mp_pose_cb")
-                            .selected_text(&self.mp_pose)
+                        ui.label("Backend:");
+                        egui::ComboBox::from_id_salt("backend_cb")
+                            .selected_text(&self.backend)
                             .show_ui(ui, |ui| {
-                                for p in ["lite", "full", "heavy"] {
-                                    ui.selectable_value(&mut self.mp_pose, p.to_string(), p);
+                                for b in ["rtmpose", "rtmpose-body", "mediapipe", "hmr"] {
+                                    ui.selectable_value(&mut self.backend, b.to_string(), b);
                                 }
                             });
                     });
-                    ui.checkbox(&mut self.mp_hand, "MediaPipe Hands 3D");
-                    ui.checkbox(&mut self.mp_face, "MediaPipe FaceMesh 478");
-                } else if self.backend == "hmr" {
+
+                    if self.backend == "mediapipe" {
+                        ui.horizontal(|ui| {
+                            ui.label("MP Pose:");
+                            egui::ComboBox::from_id_salt("mp_pose_cb")
+                                .selected_text(&self.mp_pose)
+                                .show_ui(ui, |ui| {
+                                    for p in ["lite", "full", "heavy"] {
+                                        ui.selectable_value(&mut self.mp_pose, p.to_string(), p);
+                                    }
+                                });
+                        });
+                        ui.checkbox(&mut self.mp_hand, "MediaPipe Hands 3D");
+                        ui.checkbox(&mut self.mp_face, "MediaPipe FaceMesh 478");
+                    } else if self.backend == "hmr" {
+                        ui.horizontal(|ui| {
+                            ui.label("HMR Model:");
+                            egui::ComboBox::from_id_salt("hmr_cb")
+                                .selected_text(&self.hmr_model)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.hmr_model, "pear".to_owned(), "PEAR");
+                                });
+                        });
+                        ui.small("Requires an external PEAR checkout, CUDA PyTorch and model weights.")
+                            .on_hover_text("See docs/verification.md. RTMPose and MediaPipe work without HMR setup.");
+                    }
+
                     ui.horizontal(|ui| {
-                        ui.label("HMR Model:");
-                        egui::ComboBox::from_id_salt("hmr_cb")
-                            .selected_text(&self.hmr_model)
+                        ui.label("Device:");
+                        egui::ComboBox::from_id_salt("dev_cb")
+                            .selected_text(&self.device)
                             .show_ui(ui, |ui| {
-                                for m in ["pear", "exmr", "flowhmr", "gvhmr", "gemx", "prompthmr"] {
-                                    ui.selectable_value(&mut self.hmr_model, m.to_string(), m);
+                                for d in ["auto", "directml", "cuda", "cpu"] {
+                                    ui.selectable_value(&mut self.device, d.to_string(), d);
                                 }
                             });
                     });
-                }
-
-                ui.horizontal(|ui| {
-                    ui.label("Device:");
-                    egui::ComboBox::from_id_salt("dev_cb")
-                        .selected_text(&self.device)
-                        .show_ui(ui, |ui| {
-                            for d in ["auto", "directml", "cuda", "cpu"] {
-                                ui.selectable_value(&mut self.device, d.to_string(), d);
-                            }
-                        });
                 });
-
-                ui.add(egui::Slider::new(&mut self.fps, 1.0..=120.0).text("FPS"));
-                ui.add(egui::Slider::new(&mut self.filter_strength, 1.0..=100.0).text("Filter"));
-                ui.checkbox(&mut self.body_ik, "Hinge Constraints");
-                ui.checkbox(&mut self.hand_ik, "Hand / Finger Solver");
-                ui.checkbox(&mut self.foot_lock, "Live Foot Lock");
-                ui.checkbox(&mut self.stream_blender, "Blender Stream");
-                if self.stream_blender {
-                    ui.horizontal(|ui| {
-                        ui.label("Port:");
-                        ui.add(egui::DragValue::new(&mut self.stream_port).range(1024..=65535));
-                        ui.checkbox(&mut self.hold_stream, "Hold");
-                    });
+                if running {
+                    ui.label(egui::RichText::new("Stop capture to switch backend or sources.").small().color(egui::Color32::from_rgb(130, 150, 175)));
                 }
-                ui.add(egui::Slider::new(&mut self.max_people, 1..=16).text("Max Actors"));
 
-                ui.horizontal(|ui| {
-                    ui.label("Models:");
-                    ui.text_edit_singleline(&mut self.model_dir);
+                ui.add_enabled_ui(!running, |ui| {
+                    ui.add(egui::Slider::new(&mut self.fps, 1.0..=120.0).text("Preview FPS"))
+                        .on_hover_text("Maximum file preview speed and fallback capture rate. Pre-recorded videos use native FPS for motion timestamps & export when known.");
+                    ui.add(egui::Slider::new(&mut self.filter_strength, 1.0..=100.0).text("Filter"));
+                    ui.checkbox(&mut self.body_ik, "Hinge Constraints");
+                    ui.checkbox(&mut self.hand_ik, "Hand / Finger Solver");
+                    ui.checkbox(&mut self.foot_lock, "Live Foot Lock");
+                    ui.checkbox(&mut self.stream_blender, "Blender Stream");
+                    if self.stream_blender {
+                        ui.horizontal(|ui| {
+                            ui.label("Port:");
+                            ui.add(egui::DragValue::new(&mut self.stream_port).range(1024..=65535));
+                            ui.checkbox(&mut self.hold_stream, "Hold");
+                        });
+                    }
+                    ui.add(egui::Slider::new(&mut self.max_people, 1..=16).text("Max Actors"));
+
+                    ui.horizontal(|ui| {
+                        ui.label("Models:");
+                        ui.text_edit_singleline(&mut self.model_dir);
+                    });
                 });
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("fetch_cb")
@@ -888,30 +1146,27 @@ impl eframe::App for KinaraApp {
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if !running {
-                        let btn = egui::Button::new("Start Capture").fill(egui::Color32::from_rgb(35, 130, 185));
-                        if ui.add(btn).clicked() {
-                            self.start_worker();
+                    let start_btn = egui::Button::new("Start Capture").fill(egui::Color32::from_rgb(35, 130, 185));
+                    if ui.add_enabled(!running, start_btn).clicked() {
+                        self.start_worker();
+                    }
+                    let p_lbl = if paused { "Resume" } else { "Pause" };
+                    if ui.add_enabled(running, egui::Button::new(p_lbl)).clicked() {
+                        let next = !paused;
+                        self.pause_flag.store(next, Ordering::SeqCst);
+                        let mut st = self.shared.lock().unwrap();
+                        st.paused = next;
+                        if next {
+                            st.status = "Paused".to_string();
                         }
-                    } else {
-                        let p_lbl = if paused { "Resume" } else { "Pause" };
-                        if ui.button(p_lbl).clicked() {
-                            let next = !paused;
-                            self.pause_flag.store(next, Ordering::SeqCst);
-                            let mut st = self.shared.lock().unwrap();
-                            st.paused = next;
-                            if next {
-                                st.status = "Paused".to_string();
-                            }
-                        }
-                        let stop_btn = egui::Button::new("Stop").fill(egui::Color32::from_rgb(42, 85, 145));
-                        if ui.add(stop_btn).clicked() {
-                            self.stop_state.store(1, Ordering::SeqCst);
-                        }
-                        let kill_btn = egui::Button::new("Kill").fill(egui::Color32::from_rgb(165, 45, 60));
-                        if ui.add(kill_btn).clicked() {
-                            self.kill_all();
-                        }
+                    }
+                    let stop_btn = egui::Button::new("Stop").fill(egui::Color32::from_rgb(42, 85, 145));
+                    if ui.add_enabled(running, stop_btn).clicked() {
+                        self.stop_state.store(1, Ordering::SeqCst);
+                    }
+                    let kill_btn = egui::Button::new("Kill").fill(egui::Color32::from_rgb(165, 45, 60));
+                    if ui.add_enabled(running, kill_btn).clicked() {
+                        self.kill_all();
                     }
                 });
 
@@ -962,11 +1217,14 @@ impl eframe::App for KinaraApp {
                         }
                     });
                     let logs = self.shared.lock().unwrap().logs.clone();
-                    egui::ScrollArea::vertical().max_height(80.0).stick_to_bottom(true).show(ui, |ui| {
-                        for line in &logs {
-                            ui.monospace(egui::RichText::new(line).size(11.5));
-                        }
-                    });
+                    egui::ScrollArea::vertical()
+                        .max_height(80.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for line in &logs {
+                                ui.monospace(egui::RichText::new(line).size(11.5));
+                            }
+                        });
                     ui.horizontal(|ui| {
                         ui.monospace(">");
                         let resp = ui.text_edit_singleline(&mut self.terminal_input);
@@ -1009,53 +1267,78 @@ impl eframe::App for KinaraApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             let avail = ui.available_size();
             let half_w = (avail.x * 0.42 - 8.0).max(160.0);
-            let right_w = (avail.x - half_w - 16.0).max(220.0);
+            let right_w = (avail.x - half_w - 20.0).max(220.0);
 
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label("Body Camera Feed");
-                    let body_h = (if self.face_tex.is_some() { avail.y * 0.55 } else { avail.y - 36.0 }).max(1.0);
-                    if let Some(ref tex) = self.video_tex {
-                        let tsize = tex.size_vec2();
-                        let scale = (half_w / tsize.x).min(body_h / tsize.y).min(1.0);
-                        ui.image((tex.id(), tsize * scale));
-                    } else {
-                        ui.label("Drop a video onto the timeline below.");
-                    }
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(half_w, avail.y),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(half_w);
+                        ui.label("Body Camera Feed");
+                        let body_h = (if self.face_tex.is_some() {
+                            avail.y * 0.55
+                        } else {
+                            avail.y - 36.0
+                        })
+                        .max(1.0);
+                        if let Some(ref tex) = self.video_tex {
+                            let tsize = tex.size_vec2();
+                            let scale = (half_w / tsize.x).min(body_h / tsize.y).min(1.0);
+                            ui.image((tex.id(), tsize * scale));
+                        } else {
+                            ui.add(egui::Label::new("Drop a video onto the timeline below.").wrap());
+                        }
 
-                    if let Some(ref ftex) = self.face_tex {
-                        ui.separator();
-                        ui.label("Face Closeup Feed");
-                        let tsize = ftex.size_vec2();
-                        let scale = (half_w / tsize.x).min((avail.y * 0.35).max(1.0) / tsize.y).min(1.0);
-                        ui.image((ftex.id(), tsize * scale));
-                    }
-                });
+                        if let Some(ref ftex) = self.face_tex {
+                            ui.separator();
+                            ui.label("Face Closeup Feed");
+                            let tsize = ftex.size_vec2();
+                            let scale =
+                                (half_w / tsize.x).min((avail.y * 0.35).max(1.0) / tsize.y).min(1.0);
+                            ui.image((ftex.id(), tsize * scale));
+                        }
+                    },
+                );
 
                 ui.separator();
 
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("3D Figurine Viewport (Drag: Orbit | Right/Mid Drag: Pan | Scroll: Zoom)");
-                        ui.checkbox(&mut self.viewport_cam.show_bones, "Bones");
-                        if ui.small_button("Reset").clicked() {
-                            self.viewport_cam = ViewportCamera {
-                                show_bones: self.viewport_cam.show_bones,
-                                ..Default::default()
-                            };
-                        }
-                    });
-                    draw_3d_viewport(
-                        ui,
-                        &mut self.viewport_cam,
-                        &self.rig,
-                        self.mannequin.as_ref(),
-                        &latest_poses,
-                        egui::vec2(right_w, (avail.y - 36.0).max(200.0)),
-                    );
-                });
+                ui.allocate_ui_with_layout(
+                    egui::vec2(right_w, avail.y),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(right_w);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                "3D Figurine Viewport (Drag: Orbit | Right/Mid Drag: Pan | Scroll: Zoom)",
+                            );
+                            ui.checkbox(&mut self.viewport_cam.show_bones, "Bones");
+                            if ui.small_button("Reset").clicked() {
+                                self.viewport_cam = ViewportCamera {
+                                    show_bones: self.viewport_cam.show_bones,
+                                    ..Default::default()
+                                };
+                            }
+                        });
+                        let vp_h = ui.available_height().max(120.0);
+                        draw_3d_viewport(
+                            ui,
+                            &mut self.viewport_cam,
+                            &self.rig,
+                            self.mannequin.as_ref(),
+                            &latest_poses,
+                            egui::vec2(right_w, vp_h),
+                        );
+                    },
+                );
             });
         });
+    }
+}
+
+impl eframe::App for KinaraApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.render_ui(ctx);
     }
 }
 
@@ -1070,4 +1353,75 @@ pub fn launch_desktop_ui() -> Result<()> {
         Box::new(|_cc| Ok(Box::<KinaraApp>::default())),
     )
     .map_err(|e| anyhow::anyhow!("Desktop UI exited with error: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_capture_start_preserves_previous_take() {
+        let mut app = KinaraApp {
+            input_source: "synthetic:0:32x32".to_owned(),
+            ..KinaraApp::default()
+        };
+        {
+            let mut state = app.shared.lock().unwrap();
+            state
+                .recorded
+                .push(PoseFrame::neutral(&app.rig, 7, 0.2, app.rig.rest[0]));
+            state.export_fps = 60.0;
+            state.recorded_backend = "previous".to_owned();
+        }
+        app.start_worker();
+        app.worker_handle.take().unwrap().join().unwrap();
+        let state = app.shared.lock().unwrap();
+        assert!(state.status.starts_with("Error:"));
+        assert_eq!(state.recorded.len(), 1);
+        assert_eq!(state.recorded[0].frame_index, 7);
+        assert_eq!(state.export_fps, 60.0);
+        assert_eq!(state.recorded_backend, "previous");
+    }
+
+    #[test]
+    fn update_texture_keeps_frame_between_worker_ticks() {
+        let ctx = egui::Context::default();
+        let mut slot: Option<egui::TextureHandle> = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let img = RgbImage::new(16, 12);
+            update_texture(ctx, &mut slot, "cam", Some(img));
+            assert!(slot.is_some());
+            // Intermediate UI repaint where latest_rgb.take() was None must keep the texture.
+            update_texture(ctx, &mut slot, "cam", None);
+            assert!(slot.is_some());
+        });
+    }
+
+    #[test]
+    fn long_error_status_does_not_overflow_header_or_shift_viewport() {
+        let ctx = egui::Context::default();
+        let mut app = KinaraApp::default();
+        {
+            let mut st = app.shared.lock().unwrap();
+            st.status = "Error: Missing /SMPLX/smpl_mean_params.npz. Get the complete upstream source from https://github.com/Pixel-Talk/PEAR in a separate directory and set KINARA_PEAR_ENGINE_DIR to that directory. The bundled PEAR files are not a complete engine.".to_owned();
+        }
+        let raw = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1240.0, 740.0),
+            )),
+            ..Default::default()
+        };
+        let mut used = egui::Rect::NOTHING;
+        for _ in 0..2 {
+            let _ = ctx.run(raw(), |ctx| {
+                app.render_ui(ctx);
+                used = ctx.used_rect();
+            });
+        }
+        assert!(
+            used.is_finite() && used.min.x >= -0.5 && used.max.x <= 1240.5,
+            "UI overflowed window horizontally: {used:?}"
+        );
+    }
 }

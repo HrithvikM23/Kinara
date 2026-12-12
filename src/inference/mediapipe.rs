@@ -11,9 +11,11 @@ use crate::inference::models::{
     letterbox_rgb_hwc, nms_boxes, sigmoid, ExecutionBackend, ModelId,
 };
 use crate::skeleton::{BoundingBox, MixamoRig, Point, PoseFrame};
-use crate::solver::{apply_hand_landmarks, PoseRetargeter, SolveContext};
+use crate::solver::hand_constraints::try_apply_hand_landmarks;
+use crate::solver::{HandRotationCache, PoseRetargeter, SolveContext};
 
 type FaceMeshResult = (Vec<[f32; 3]>, Vec<(String, f32)>);
+type PoseLandmarks = ([Point; 33], Option<[Point; 33]>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaPipePoseVariant {
@@ -56,7 +58,8 @@ impl FaceMeshTracker {
         head_hint: Option<(f32, f32, f32)>,
     ) -> Result<Option<FaceMeshResult>> {
         let (img_w, img_h) = (img.width() as f32, img.height() as f32);
-        let (hwc, pad_x, pad_y, det_scale) = letterbox_rgb_hwc(img, 128, 128, [127.5, 127.5, 127.5]);
+        let (hwc, pad_x, pad_y, det_scale) =
+            letterbox_rgb_hwc(img, 128, 128, [127.5, 127.5, 127.5]);
         let mut nhwc = Vec::with_capacity(128 * 128 * 3);
         for [r, g, b] in hwc {
             nhwc.push(r / 127.5 - 1.0);
@@ -70,13 +73,21 @@ impl FaceMeshTracker {
         }
         let (s0, d0) = fd_out[0].try_extract_tensor::<f32>()?;
         let (_s1, d1) = fd_out[1].try_extract_tensor::<f32>()?;
-        let (scores, regs) = if s0.last() == Some(&1) { (d0, d1) } else { (d1, d0) };
+        let (scores, regs) = if s0.last() == Some(&1) {
+            (d0, d1)
+        } else {
+            (d1, d0)
+        };
 
         let max_dim = img_w.max(img_h);
         let pad_px_x = pad_x / det_scale;
         let pad_px_y = pad_y / det_scale;
         let mut best: Option<(f32, f32, f32, f32)> = None;
-        let max_anchors = self.face_anchors.len().min(scores.len()).min(regs.len() / 16);
+        let max_anchors = self
+            .face_anchors
+            .len()
+            .min(scores.len())
+            .min(regs.len() / 16);
         for (i, &(ax, ay)) in self.face_anchors[..max_anchors].iter().enumerate() {
             let sc = sigmoid(scores[i]);
             if sc < 0.35 || best.map(|b| b.0).unwrap_or(0.0) >= sc {
@@ -91,7 +102,8 @@ impl FaceMeshTracker {
         }
 
         // For dedicated closeup face cameras with no body hint, fall back to a centered crop if detector misses
-        let closeup_fallback = head_hint.unwrap_or((img_w * 0.5, img_h * 0.5, img_w.min(img_h) * 0.9));
+        let closeup_fallback =
+            head_hint.unwrap_or((img_w * 0.5, img_h * 0.5, img_w.min(img_h) * 0.9));
         let candidates: Vec<(f32, f32, f32)> = best
             .into_iter()
             .map(|(_, cx, cy, side)| (cx, cy, side))
@@ -157,7 +169,8 @@ pub struct MediaPipePipeline {
     hand_landmarker: Option<Session>,
     face_tracker: Option<FaceMeshTracker>,
     retargeter: PoseRetargeter,
-    last_good_world: Option<[Point; 33]>,
+    last_good_world_raw: Option<[Point; 33]>,
+    hand_cache: HandRotationCache,
 }
 
 impl MediaPipePipeline {
@@ -205,7 +218,8 @@ impl MediaPipePipeline {
             hand_landmarker,
             face_tracker,
             retargeter: PoseRetargeter::new(),
-            last_good_world: None,
+            last_good_world_raw: None,
+            hand_cache: HandRotationCache::default(),
         })
     }
 
@@ -244,8 +258,17 @@ impl MediaPipePipeline {
             if hands.is_empty() && self.palm_det.is_some() {
                 hands = self.detect_hands_3d(img, img_w, img_h)?;
             }
+            let mut seen = [false, false];
             for (world_hand, is_right) in hands {
-                apply_hand_landmarks(&world_hand, is_right, rig, &mut pose, 0.35);
+                if try_apply_hand_landmarks(&world_hand, is_right, rig, &mut pose, 0.35, false) {
+                    self.hand_cache.accept(is_right, rig, &mut pose);
+                    seen[usize::from(is_right)] = true;
+                }
+            }
+            for (side, is_seen) in seen.into_iter().enumerate() {
+                if !is_seen {
+                    self.hand_cache.apply_decay(side == 1, rig, &mut pose);
+                }
             }
         }
 
@@ -254,8 +277,14 @@ impl MediaPipePipeline {
                 let nose = Vec2::new(scr[0].x, scr[0].y);
                 let l_ear = Vec2::new(scr[7].x, scr[7].y);
                 let r_ear = Vec2::new(scr[8].x, scr[8].y);
-                let span = (l_ear - r_ear).length().max((scr[11].x - scr[12].x).abs() * 0.65);
-                (nose.x, nose.y, (span * 1.8).clamp(48.0, img_w.max(img_h)))
+                let span = (l_ear - r_ear)
+                    .length()
+                    .max((scr[11].x - scr[12].x).abs() * 0.65);
+                (
+                    nose.x,
+                    nose.y,
+                    (span * 1.8).clamp(48.0, img_w.max(img_h).max(48.0)),
+                )
             });
             if let Some((lms, shapes)) = face_tracker.detect(img, head_hint)? {
                 crate::solver::apply_head_from_facemesh(&lms, rig, &mut pose);
@@ -273,9 +302,10 @@ impl MediaPipePipeline {
         img: &RgbImage,
         img_w: f32,
         img_h: f32,
-    ) -> Result<Option<([Point; 33], Option<[Point; 33]>)>> {
+    ) -> Result<Option<PoseLandmarks>> {
         // 1. Run MPPersonDet (NCHW [1, 3, 224, 224], RGB [-1, 1])
-        let (hwc, pad_x, pad_y, det_scale) = letterbox_rgb_hwc(img, 224, 224, [127.5, 127.5, 127.5]);
+        let (hwc, pad_x, pad_y, det_scale) =
+            letterbox_rgb_hwc(img, 224, 224, [127.5, 127.5, 127.5]);
         let plane = 224 * 224;
         let mut nchw = vec![0.0_f32; 3 * plane];
         for (i, &[r, g, b]) in hwc.iter().enumerate() {
@@ -290,14 +320,22 @@ impl MediaPipePipeline {
         }
         let (s0, d0) = det_out[0].try_extract_tensor::<f32>()?;
         let (_s1, d1) = det_out[1].try_extract_tensor::<f32>()?;
-        let (scores, regs) = if s0.last() == Some(&1) { (d0, d1) } else { (d1, d0) };
+        let (scores, regs) = if s0.last() == Some(&1) {
+            (d0, d1)
+        } else {
+            (d1, d0)
+        };
 
         let max_dim = img_w.max(img_h);
         let pad_px_x = pad_x / det_scale;
         let pad_px_y = pad_y / det_scale;
 
         let mut best_det: Option<(f32, Vec2, Vec2)> = None;
-        let max_anchors = self.person_anchors.len().min(scores.len()).min(regs.len() / 12);
+        let max_anchors = self
+            .person_anchors
+            .len()
+            .min(scores.len())
+            .min(regs.len() / 12);
         for (i, &(ax, ay)) in self.person_anchors[..max_anchors].iter().enumerate() {
             let score = sigmoid(scores[i]);
             if score < 0.45 {
@@ -321,7 +359,7 @@ impl MediaPipePipeline {
         let (center, full_dist, up_dir) = if let Some((_, hip, full)) = best_det {
             let delta = full - hip;
             let r = delta.length().max(img_h * 0.25);
-            (hip, r * 2.5, (delta / delta.length().max(1e-4)))
+            (hip, r * 2.5, crop_up_direction(delta))
         } else {
             (
                 Vec2::new(img_w * 0.5, img_h * 0.5),
@@ -330,13 +368,13 @@ impl MediaPipePipeline {
             )
         };
 
-        // angle_rad = PI/2 - atan2(-up_dir.y, up_dir.x) -> crop top aligns along up_dir
+        // angle_rad = PI/2 - atan2(-up_dir.y, up_dir.x) -> crop top (-y) aligns along up_dir
         let angle_rad = std::f32::consts::FRAC_PI_2 - (-up_dir.y).atan2(up_dir.x);
         let crop = extract_rotated_crop_rgb(
             img,
             [center.x, center.y],
             [full_dist, full_dist],
-            -angle_rad,
+            angle_rad,
             [256, 256],
         );
         let mut nhwc = Vec::with_capacity(256 * 256 * 3);
@@ -364,15 +402,30 @@ impl MediaPipePipeline {
             }
         }
 
-        if conf < 0.35 || world_raw.is_none() {
-            return Ok(self.last_good_world.map(|prev| (prev, None)));
-        }
-
         let right_axis = Vec2::new(-up_dir.y, up_dir.x);
         let down_axis = Vec2::new(-up_dir.x, -up_dir.y);
 
+        if conf < 0.35 || world_raw.is_none() {
+            // Re-apply the *current* crop rotation to the last raw model-space landmarks
+            // instead of replaying coordinates rotated for a previous frame's crop.
+            return Ok(self.last_good_world_raw.map(|raw| {
+                let rotated = std::array::from_fn(|k| {
+                    let wx = raw[k].x;
+                    let wy = raw[k].y;
+                    Point::new(
+                        right_axis.x * wx + down_axis.x * wy,
+                        right_axis.y * wx + down_axis.y * wy,
+                        raw[k].z,
+                        raw[k].confidence,
+                    )
+                });
+                (rotated, None)
+            }));
+        }
+
         let w_buf = world_raw.unwrap_or_else(|| vec![0.0; 117]);
         let mut world_33 = [Point::zero(); 33];
+        let mut raw_33 = [Point::zero(); 33];
         let mut screen_33 = [Point::zero(); 33];
         let scale_scr = full_dist / 256.0;
 
@@ -395,11 +448,12 @@ impl MediaPipePipeline {
                 (img_w * 0.5, img_h * 0.5, 0.0, conf)
             };
             world_33[k] = Point::new(rx, ry, wz, k_conf * conf.clamp(0.0, 1.0));
+            raw_33[k] = Point::new(wx, wy, wz, k_conf * conf.clamp(0.0, 1.0));
             screen_33[k] = Point::new(sx, sy, sz, k_conf * conf.clamp(0.0, 1.0));
         }
 
         if conf >= 0.35 {
-            self.last_good_world = Some(world_33);
+            self.last_good_world_raw = Some(raw_33);
         }
         Ok(Some((world_33, scr_raw.map(|_| screen_33))))
     }
@@ -431,7 +485,11 @@ impl MediaPipePipeline {
         }
         let (s0, d0) = palm_out[0].try_extract_tensor::<f32>()?;
         let (_s1, d1) = palm_out[1].try_extract_tensor::<f32>()?;
-        let (scores, regs) = if s0.last() == Some(&1) { (d0, d1) } else { (d1, d0) };
+        let (scores, regs) = if s0.last() == Some(&1) {
+            (d0, d1)
+        } else {
+            (d1, d0)
+        };
 
         let max_dim = img_w.max(img_h);
         let pad_px_x = pad_x / det_scale;
@@ -439,7 +497,11 @@ impl MediaPipePipeline {
 
         let mut boxes = Vec::new();
         let mut palms = Vec::new();
-        let max_anchors = self.palm_anchors.len().min(scores.len()).min(regs.len() / 18);
+        let max_anchors = self
+            .palm_anchors
+            .len()
+            .min(scores.len())
+            .min(regs.len() / 18);
         for (i, &(ax, ay)) in self.palm_anchors[..max_anchors].iter().enumerate() {
             let score = sigmoid(scores[i]);
             if score < 0.5 {
@@ -476,15 +538,13 @@ impl MediaPipePipeline {
         for idx in keep.into_iter().take(2) {
             let (center, palm_sz, p0, p2) = palms[idx];
             let delta = p2 - p0;
-            let up_dir = if delta.length() > 1e-3 {
-                delta / delta.length()
-            } else {
-                Vec2::new(0.0, -1.0)
-            };
+            let up_dir = crop_up_direction(delta);
             let shift_center = center + up_dir * (palm_sz * 0.5);
             let crop_side = (palm_sz * 2.6).max(48.0);
-            if let Some(res) = run_hand_landmarker_crop(hand_lm, img, shift_center, up_dir, crop_side)? {
-                results.push(res);
+            if let Some(res) =
+                run_hand_landmarker_crop(hand_lm, img, shift_center, up_dir, crop_side)?
+            {
+                results.push((res.world, res.is_right));
             }
         }
         Ok(results)
@@ -524,17 +584,34 @@ impl MediaPipePipeline {
             };
             let delta = hand_mid - w_pt;
             let palm_span = delta.length().max(18.0);
-            let up_dir = delta.normalize_or_zero();
-            let up_dir = if up_dir.length_squared() > 0.5 { up_dir } else { Vec2::new(0.0, -1.0) };
+            let up_dir = crop_up_direction(delta);
             let center = w_pt + up_dir * (palm_span * 0.75);
-            let crop_side = (palm_span * 3.4).clamp(72.0, max_side);
-            if let Some((pts, _)) = run_hand_landmarker_crop(hand_lm, img, center, up_dir, crop_side)? {
-                // Trust known pose-side handedness rather than crop classifier when wrist is tracked.
-                results.push((pts, is_right));
+            let crop_side = (palm_span * 3.4).clamp(72.0, max_side.max(72.0));
+            if let Some(result) = run_hand_landmarker_crop(hand_lm, img, center, up_dir, crop_side)?
+            {
+                if result.wrist_px.distance(w_pt) <= crop_side * 0.28 {
+                    // Trust known pose-side handedness rather than crop classifier when wrist is tracked.
+                    results.push((result.world, is_right));
+                }
             }
         }
         Ok(results)
     }
+}
+
+fn crop_up_direction(delta: Vec2) -> Vec2 {
+    if delta.length_squared() > 1e-6 {
+        delta.try_normalize().unwrap_or(Vec2::NEG_Y)
+    } else {
+        Vec2::NEG_Y
+    }
+}
+
+pub(crate) struct HandCropDetection {
+    pub world: [Point; 21],
+    pub is_right: bool,
+    pub wrist_px: Vec2,
+    pub palm_span_px: f32,
 }
 
 /// Runs `mp_hand_cv.onnx` on an oriented square crop and un-rotates 3D world landmarks to Y-up meters.
@@ -544,13 +621,13 @@ pub(crate) fn run_hand_landmarker_crop(
     center: Vec2,
     up_dir: Vec2,
     crop_side: f32,
-) -> Result<Option<([Point; 21], bool)>> {
+) -> Result<Option<HandCropDetection>> {
     let angle_rad = std::f32::consts::FRAC_PI_2 - (-up_dir.y).atan2(up_dir.x);
     let crop = extract_rotated_crop_rgb(
         img,
         [center.x, center.y],
         [crop_side, crop_side],
-        -angle_rad,
+        angle_rad,
         [224, 224],
     );
     let mut h_in_buf = Vec::with_capacity(224 * 224 * 3);
@@ -566,14 +643,15 @@ pub(crate) fn run_hand_landmarker_crop(
     }
 
     // mp_hand_cv outputs: Identity(63 screen), Identity_1(1 conf), Identity_2(1 handedness), Identity_3(63 world)
+    let (_, screen) = h_out[0].try_extract_tensor::<f32>()?;
     let (_, conf_d) = h_out[1].try_extract_tensor::<f32>()?;
     let (_, hand_d) = h_out[2].try_extract_tensor::<f32>()?;
     let (_, w_d) = h_out[3].try_extract_tensor::<f32>()?;
-    if conf_d.is_empty() || hand_d.is_empty() || w_d.len() < 63 {
+    if conf_d.is_empty() || hand_d.is_empty() || w_d.len() < 63 || screen.len() < 29 {
         return Ok(None);
     }
     let conf = conf_d[0];
-    if conf < 0.35 {
+    if !(conf >= 0.35 && conf.is_finite()) {
         return Ok(None);
     }
     let is_right = hand_d[0] >= 0.5;
@@ -590,7 +668,20 @@ pub(crate) fn run_hand_landmarker_crop(
         let sy = right_axis.y * wx + down_axis.y * wy;
         world_21[k] = Point::new(sx, -sy, -wz, conf);
     }
-    Ok(Some((world_21, is_right)))
+    let wrist_in_crop = (Vec2::new(screen[0], screen[1]) / 224.0 - Vec2::splat(0.5)) * crop_side;
+    let wrist_px = center + right_axis * wrist_in_crop.x + down_axis * wrist_in_crop.y;
+    let palm_span_px = Vec2::new(screen[27], screen[28]).distance(Vec2::new(screen[0], screen[1]))
+        * crop_side
+        / 224.0;
+    if !wrist_px.is_finite() || !palm_span_px.is_finite() {
+        return Ok(None);
+    }
+    Ok(Some(HandCropDetection {
+        world: world_21,
+        is_right,
+        wrist_px,
+        palm_span_px,
+    }))
 }
 
 /// Computes 25 detailed ARKit-compatible facial blendshapes from FaceMesh-468/478 landmarks.
@@ -617,39 +708,49 @@ pub fn compute_geometric_blendshapes(pts: &[[f32; 3]]) -> Vec<(String, f32)> {
     let eye_wide_left = ((l_eye_h - 0.32) / 0.14).clamp(0.0, 1.0);
     let eye_wide_right = ((r_eye_h - 0.32) / 0.14).clamp(0.0, 1.0);
     let eye_squint_left = ((0.24 - l_eye_h) / 0.10).clamp(0.0, 1.0) * (1.0 - eye_blink_left * 0.5);
-    let eye_squint_right = ((0.24 - r_eye_h) / 0.10).clamp(0.0, 1.0) * (1.0 - eye_blink_right * 0.5);
+    let eye_squint_right =
+        ((0.24 - r_eye_h) / 0.10).clamp(0.0, 1.0) * (1.0 - eye_blink_right * 0.5);
 
     // Iris gaze (landmarks 468 & 473 when 478-point model output is present)
-    let (look_in_l, look_out_l, look_up_l, look_down_l, look_in_r, look_out_r, look_up_r, look_down_r) =
-        if pts.len() >= 478 {
-            let l_cx = (pts[33][0] + pts[133][0]) * 0.5;
-            let l_cy = (pts[159][1] + pts[145][1]) * 0.5;
-            let l_dx = (pts[468][0] - l_cx) / l_eye_w;
-            let l_dy = (pts[468][1] - l_cy) / l_eye_w;
+    let (
+        look_in_l,
+        look_out_l,
+        look_up_l,
+        look_down_l,
+        look_in_r,
+        look_out_r,
+        look_up_r,
+        look_down_r,
+    ) = if pts.len() >= 478 {
+        let l_cx = (pts[33][0] + pts[133][0]) * 0.5;
+        let l_cy = (pts[159][1] + pts[145][1]) * 0.5;
+        let l_dx = (pts[468][0] - l_cx) / l_eye_w;
+        let l_dy = (pts[468][1] - l_cy) / l_eye_w;
 
-            let r_cx = (pts[362][0] + pts[263][0]) * 0.5;
-            let r_cy = (pts[386][1] + pts[374][1]) * 0.5;
-            let r_dx = (pts[473][0] - r_cx) / r_eye_w;
-            let r_dy = (pts[473][1] - r_cy) / r_eye_w;
+        let r_cx = (pts[362][0] + pts[263][0]) * 0.5;
+        let r_cy = (pts[386][1] + pts[374][1]) * 0.5;
+        let r_dx = (pts[473][0] - r_cx) / r_eye_w;
+        let r_dy = (pts[473][1] - r_cy) / r_eye_w;
 
-            (
-                (-l_dx * 4.0).clamp(0.0, 1.0),
-                (l_dx * 4.0).clamp(0.0, 1.0),
-                (-l_dy * 5.0).clamp(0.0, 1.0),
-                (l_dy * 5.0).clamp(0.0, 1.0),
-                (r_dx * 4.0).clamp(0.0, 1.0),
-                (-r_dx * 4.0).clamp(0.0, 1.0),
-                (-r_dy * 5.0).clamp(0.0, 1.0),
-                (r_dy * 5.0).clamp(0.0, 1.0),
-            )
-        } else {
-            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-        };
+        (
+            (-l_dx * 4.0).clamp(0.0, 1.0),
+            (l_dx * 4.0).clamp(0.0, 1.0),
+            (-l_dy * 5.0).clamp(0.0, 1.0),
+            (l_dy * 5.0).clamp(0.0, 1.0),
+            (r_dx * 4.0).clamp(0.0, 1.0),
+            (-r_dx * 4.0).clamp(0.0, 1.0),
+            (-r_dy * 5.0).clamp(0.0, 1.0),
+            (r_dy * 5.0).clamp(0.0, 1.0),
+        )
+    } else {
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    };
 
     // Brows
     let l_brow_h = dist(105, 159) / face_h;
     let r_brow_h = dist(334, 386) / face_h;
-    let brow_inner_up = (((dist(107, 159) + dist(336, 386)) * 0.5 / face_h - 0.085) / 0.055).clamp(0.0, 1.0);
+    let brow_inner_up =
+        (((dist(107, 159) + dist(336, 386)) * 0.5 / face_h - 0.085) / 0.055).clamp(0.0, 1.0);
     let brow_outer_up_l = ((l_brow_h - 0.09) / 0.055).clamp(0.0, 1.0);
     let brow_outer_up_r = ((r_brow_h - 0.09) / 0.055).clamp(0.0, 1.0);
     let brow_down_l = ((0.078 - l_brow_h) / 0.035).clamp(0.0, 1.0);
@@ -659,11 +760,9 @@ pub fn compute_geometric_blendshapes(pts: &[[f32; 3]]) -> Vec<(String, f32)> {
     let mouth_open_raw = dist(13, 14) / face_h;
     let jaw_open = ((mouth_open_raw - 0.02) / 0.22).clamp(0.0, 1.0);
     let mouth_w = dist(61, 291) / eye_span;
-    let mouth_smile_l = ((-((pts[61][1] - pts[13][1]) / face_h) + 0.02) / 0.05)
-        .clamp(0.0, 1.0)
+    let mouth_smile_l = ((-((pts[61][1] - pts[13][1]) / face_h) + 0.02) / 0.05).clamp(0.0, 1.0)
         * ((mouth_w - 0.44) / 0.22).clamp(0.2, 1.0);
-    let mouth_smile_r = ((-((pts[291][1] - pts[13][1]) / face_h) + 0.02) / 0.05)
-        .clamp(0.0, 1.0)
+    let mouth_smile_r = ((-((pts[291][1] - pts[13][1]) / face_h) + 0.02) / 0.05).clamp(0.0, 1.0)
         * ((mouth_w - 0.44) / 0.22).clamp(0.2, 1.0);
     let mouth_frown_l = (((pts[61][1] - pts[13][1]) / face_h - 0.03) / 0.04).clamp(0.0, 1.0);
     let mouth_frown_r = (((pts[291][1] - pts[13][1]) / face_h - 0.03) / 0.04).clamp(0.0, 1.0);
@@ -720,11 +819,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn degenerate_pose_crop_uses_upright_rotation() {
+        assert_eq!(crop_up_direction(Vec2::ZERO), Vec2::NEG_Y);
+        assert_eq!(crop_up_direction(Vec2::new(0.0, 1e-7)), Vec2::NEG_Y);
+        assert_eq!(crop_up_direction(Vec2::new(3.0, 0.0)), Vec2::X);
+    }
+
+    #[test]
+    fn face_blendshapes_require_a_complete_mesh() {
+        assert!(compute_geometric_blendshapes(&[[0.0; 3]; 467]).is_empty());
+        let shapes = compute_geometric_blendshapes(&[[0.0; 3]; 478]);
+        assert!(!shapes.is_empty());
+        assert!(shapes.iter().all(|(_, value)| (0.0..=1.0).contains(value)));
+    }
+
+    #[test]
+    #[ignore = "requires KINARA_MEDIAPIPE_TEST_IMAGE and KINARA_MEDIAPIPE_TEST_MODELS (local fixtures)"]
     fn test_mediapipe_face_and_pose_real_sample() {
-        let model_dir = Path::new("models");
-        let img = image::open("ref/docs/samples/motion-capture.jpg")
-            .expect("open sample jpg")
-            .to_rgb8();
+        use crate::inference::models::{model_status, ModelStatus};
+
+        let model_dir = std::env::var_os("KINARA_MEDIAPIPE_TEST_MODELS")
+            .expect("set KINARA_MEDIAPIPE_TEST_MODELS to a prepopulated model directory");
+        let model_dir = Path::new(&model_dir);
+        for model in [
+            ModelId::MpPersonDet,
+            ModelId::MpPoseFull,
+            ModelId::MpPalmDet,
+            ModelId::MpHand,
+            ModelId::MpFaceDet,
+            ModelId::MpFaceMesh,
+        ] {
+            assert!(
+                matches!(model_status(model_dir, model), ModelStatus::Ready(_)),
+                "missing or incomplete test model {model:?} in {model_dir:?}"
+            );
+        }
+        let image_path = std::env::var_os("KINARA_MEDIAPIPE_TEST_IMAGE")
+            .expect("set KINARA_MEDIAPIPE_TEST_IMAGE to a full-body image with a visible face");
+        let img = image::open(image_path).expect("open test image").to_rgb8();
         let mut pipe = MediaPipePipeline::load(
             model_dir,
             ExecutionBackend::Cpu,

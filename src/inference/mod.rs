@@ -81,6 +81,14 @@ pub struct InferenceOptions {
     pub hand_ik: bool,
 }
 
+fn hmr_device(execution: ExecutionBackend) -> &'static str {
+    match execution {
+        ExecutionBackend::Cpu => "cpu",
+        ExecutionBackend::Cuda => "cuda",
+        ExecutionBackend::Auto | ExecutionBackend::DirectMl => "auto",
+    }
+}
+
 pub enum MotionInferenceSession {
     Rtmpose(Box<RtmposePipeline>),
     MediaPipe(Box<MediaPipePipeline>),
@@ -90,24 +98,32 @@ pub enum MotionInferenceSession {
 impl MotionInferenceSession {
     pub fn open(opts: &InferenceOptions) -> Result<Self> {
         match &opts.kind {
-            InferenceBackendKind::Rtmpose { wholebody, detector } => Ok(Self::Rtmpose(Box::new(
-                RtmposePipeline::load(&opts.model_dir, opts.execution, *detector, *wholebody, opts.hand_ik)?,
-            ))),
-            InferenceBackendKind::MediaPipe { pose, hands, face } => Ok(Self::MediaPipe(Box::new(
-                MediaPipePipeline::load(
+            InferenceBackendKind::Rtmpose {
+                wholebody,
+                detector,
+            } => Ok(Self::Rtmpose(Box::new(RtmposePipeline::load(
+                &opts.model_dir,
+                opts.execution,
+                *detector,
+                *wholebody,
+                opts.hand_ik,
+            )?))),
+            InferenceBackendKind::MediaPipe { pose, hands, face } => {
+                Ok(Self::MediaPipe(Box::new(MediaPipePipeline::load(
                     &opts.model_dir,
                     opts.execution,
                     *pose,
                     *hands && opts.hand_ik,
                     *face,
-                )?,
-            ))),
+                )?)))
+            }
             InferenceBackendKind::Hmr { model } => {
-                let dev = match opts.execution {
-                    ExecutionBackend::Cuda => "cuda",
-                    _ => "auto",
-                };
-                Ok(Self::Hmr(HmrIpcClient::spawn(*model, dev, false)?))
+                Ok(Self::Hmr(HmrIpcClient::spawn_with_model_dir(
+                    *model,
+                    hmr_device(opts.execution),
+                    false,
+                    &opts.model_dir,
+                )?))
             }
         }
     }
@@ -124,11 +140,32 @@ impl MotionInferenceSession {
         max_people: usize,
     ) -> Result<Vec<(u64, PoseFrame)>> {
         match self {
-            Self::Rtmpose(p) => p.infer_people(img, rig, frame_index, timestamp, body_ik, hand_ik, max_people),
-            Self::MediaPipe(m) => {
-                Ok(vec![(1, m.process_frame(img, rig, frame_index, timestamp, body_ik, hand_ik)?)])
-            }
+            Self::Rtmpose(p) => p.infer_people(
+                img,
+                rig,
+                frame_index,
+                timestamp,
+                body_ik,
+                hand_ik,
+                max_people,
+            ),
+            Self::MediaPipe(m) => Ok(vec![(
+                1,
+                m.process_frame(img, rig, frame_index, timestamp, body_ik, hand_ik)?,
+            )]),
             Self::Hmr(h) => Ok(vec![(1, h.infer_frame(img, rig, frame_index, timestamp)?)]),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hmr_preserves_explicit_cpu_and_cuda() {
+        assert_eq!(hmr_device(ExecutionBackend::parse("cpu")), "cpu");
+        assert_eq!(hmr_device(ExecutionBackend::parse("cuda")), "cuda");
+        assert_eq!(hmr_device(ExecutionBackend::parse("auto")), "auto");
     }
 }

@@ -65,8 +65,8 @@ impl StreamRig {
             heads[j] = rig.rest[j] - origin;
             let dir = rig.bone_direction(j);
             lengths[j] = dir.length().max(0.01);
-            display[j] = reference_frame(DVec3::new(dir.x as f64, dir.y as f64, dir.z as f64))
-                .as_mat3();
+            display[j] =
+                reference_frame(DVec3::new(dir.x as f64, dir.y as f64, dir.z as f64)).as_mat3();
         }
 
         let mut bones = Vec::with_capacity(BONE_COUNT);
@@ -74,9 +74,18 @@ impl StreamRig {
             let z_rot = Y_TO_Z * display[j];
             let z_head = Y_TO_Z * heads[j];
             let rows = [
-                z_rot.x_axis.x, z_rot.y_axis.x, z_rot.z_axis.x, z_head.x,
-                z_rot.x_axis.y, z_rot.y_axis.y, z_rot.z_axis.y, z_head.y,
-                z_rot.x_axis.z, z_rot.y_axis.z, z_rot.z_axis.z, z_head.z,
+                z_rot.x_axis.x,
+                z_rot.y_axis.x,
+                z_rot.z_axis.x,
+                z_head.x,
+                z_rot.x_axis.y,
+                z_rot.y_axis.y,
+                z_rot.z_axis.y,
+                z_head.y,
+                z_rot.x_axis.z,
+                z_rot.y_axis.z,
+                z_rot.z_axis.z,
+                z_head.z,
             ];
             bones.push((rig.names[j].clone(), rig.parents[j], rows, lengths[j]));
         }
@@ -94,16 +103,25 @@ impl StreamRig {
         }
     }
 
-    /// Encodes a live Z-up rigid pose (`52 * 48` little-endian bytes) matching `bone_stream.py::pose`.
+    /// Encodes a live Z-up rigid pose (`BONE_COUNT * 48` little-endian bytes) matching `bone_stream.py::pose`.
     pub fn encode_pose(&self, frame: &PoseFrame) -> Vec<u8> {
         let mut out = Vec::with_capacity(BONE_COUNT * 48);
         for j in 0..BONE_COUNT {
             let rot = Y_TO_Z * frame.world_rotations[j] * self.display[j];
             let pos = Y_TO_Z * frame.world_positions[j];
             let rows = [
-                rot.x_axis.x, rot.y_axis.x, rot.z_axis.x, pos.x,
-                rot.x_axis.y, rot.y_axis.y, rot.z_axis.y, pos.y,
-                rot.x_axis.z, rot.y_axis.z, rot.z_axis.z, pos.z,
+                rot.x_axis.x,
+                rot.y_axis.x,
+                rot.z_axis.x,
+                pos.x,
+                rot.x_axis.y,
+                rot.y_axis.y,
+                rot.z_axis.y,
+                pos.y,
+                rot.x_axis.z,
+                rot.y_axis.z,
+                rot.z_axis.z,
+                pos.z,
             ];
             for v in rows {
                 out.extend_from_slice(&v.to_le_bytes());
@@ -112,7 +130,12 @@ impl StreamRig {
         out
     }
 
-    pub fn build_rig_packet(&self, actor_hex: &str, actor_name: &str, slot: u32) -> Result<Vec<u8>> {
+    pub fn build_rig_packet(
+        &self,
+        actor_hex: &str,
+        actor_name: &str,
+        slot: u32,
+    ) -> Result<Vec<u8>> {
         let schema = StreamRigSchema {
             version: 2,
             actor: actor_hex,
@@ -128,6 +151,15 @@ impl StreamRig {
     }
 }
 
+const BAKE_QUEUE_WATERMARK: usize = 256 * 1024;
+
+struct BakeCursor {
+    actor: String,
+    next: usize,
+    end: usize,
+    base_frame: u32,
+}
+
 struct ClientConn {
     stream: TcpStream,
     declared_slots: HashMap<String, (u32, String)>,
@@ -135,7 +167,8 @@ struct ClientConn {
     detached: HashSet<String>,
     rx_buf: Vec<u8>,
     tx_buf: Vec<u8>,
-    pending_bakes: Vec<String>,
+    pending_bake: Option<String>,
+    bake: Option<BakeCursor>,
     closed: bool,
 }
 
@@ -203,6 +236,13 @@ impl BlenderStreamServer {
         self.local_addr
     }
 
+    /// Set the rate used to index recorded poses before capture begins.
+    pub fn set_capture_fps(&mut self, fps: f64) {
+        if self.recorded_actors.is_empty() && fps.is_finite() && fps > 0.0 {
+            self.fps = fps;
+        }
+    }
+
     pub fn client_count(&self) -> usize {
         self.clients.len()
     }
@@ -219,7 +259,8 @@ impl BlenderStreamServer {
                 detached: HashSet::new(),
                 rx_buf: Vec::new(),
                 tx_buf: Vec::new(),
-                pending_bakes: Vec::new(),
+                pending_bake: None,
+                bake: None,
                 closed: false,
             });
             added = true;
@@ -287,18 +328,20 @@ impl BlenderStreamServer {
             let mut snap = Vec::with_capacity(10 + encoded.len() * (8 + BONE_COUNT * 48) + 64);
             snap.extend_from_slice(&seq.to_le_bytes());
 
-            let mut visible_entries: Vec<_> = encoded
+            let visible_entries: Vec<_> = encoded
                 .iter()
                 .filter(|e| !c.detached.contains(&e.ahex))
                 .take(MAX_ACTORS)
                 .collect();
-            let visible_hexes: HashSet<&str> = visible_entries.iter().map(|e| e.ahex.as_str()).collect();
+            let visible_hexes: HashSet<&str> =
+                visible_entries.iter().map(|e| e.ahex.as_str()).collect();
 
             let mut actor_slots = Vec::with_capacity(visible_entries.len());
             for entry in &visible_entries {
                 let ahex = &entry.ahex;
                 let aname = entry.name;
-                let slot = if let Some(&(existing_slot, ref prev_key)) = c.declared_slots.get(ahex) {
+                let slot = if let Some(&(existing_slot, ref prev_key)) = c.declared_slots.get(ahex)
+                {
                     if prev_key != &rig.rig_key {
                         let Ok(rpkt) = rig.build_rig_packet(ahex, aname, existing_slot) else {
                             return false;
@@ -319,7 +362,11 @@ impl BlenderStreamServer {
                                 .declared_slots
                                 .keys()
                                 .find(|k| !active_hexes.contains(k.as_str()))
-                                .or_else(|| c.declared_slots.keys().find(|k| !visible_hexes.contains(k.as_str())))?
+                                .or_else(|| {
+                                    c.declared_slots
+                                        .keys()
+                                        .find(|k| !visible_hexes.contains(k.as_str()))
+                                })?
                                 .clone();
                             c.declared_slots.remove(&evict_key).map(|(s, _)| s)
                         });
@@ -338,7 +385,6 @@ impl BlenderStreamServer {
                 };
                 actor_slots.push((slot, *entry));
             }
-            visible_entries.truncate(actor_slots.len());
 
             snap.extend_from_slice(&(actor_slots.len() as u16).to_le_bytes());
             for (slot, entry) in &actor_slots {
@@ -411,8 +457,12 @@ impl BlenderStreamServer {
                         let req_actor = hex_encode(&client.rx_buf[1..33]);
                         let req_key = hex_encode(&client.rx_buf[33..65]);
                         client.rx_buf.drain(..65);
-                        if req_key == self.rig.rig_key && self.recorded_actors.contains_key(&req_actor) {
-                            client.pending_bakes.push(req_actor);
+                        if req_key == self.rig.rig_key
+                            && self.recorded_actors.contains_key(&req_actor)
+                        {
+                            if client.pending_bake.is_none() && client.bake.is_none() {
+                                client.pending_bake = Some(req_actor);
+                            }
                         } else if let Ok(err_pkt) =
                             encode_packet(b'F', b"Unexpected actor or rig key for bake.")
                         {
@@ -427,21 +477,20 @@ impl BlenderStreamServer {
         }
         self.clients.retain(|c| !c.closed);
 
-        let mut to_bake: Vec<(usize, String)> = Vec::new();
-        for (idx, client) in self.clients.iter_mut().enumerate() {
-            for actor_hex in client.pending_bakes.drain(..) {
-                to_bake.push((idx, actor_hex));
+        for idx in 0..self.clients.len() {
+            if let Some(actor) = self.clients[idx].pending_bake.take() {
+                if self.begin_bake(idx, &actor).is_err() {
+                    self.clients[idx].closed = true;
+                }
             }
-        }
-        for (idx, actor_hex) in to_bake {
-            if self.send_bake_to_client(idx, &actor_hex).is_err() {
+            if !self.clients[idx].closed && self.pump_bake(idx).is_err() {
                 self.clients[idx].closed = true;
             }
         }
         self.clients.retain(|c| !c.closed);
     }
 
-    fn send_bake_to_client(&mut self, idx: usize, actor_hex: &str) -> Result<()> {
+    fn begin_bake(&mut self, idx: usize, actor_hex: &str) -> Result<()> {
         let Some(poses) = self.recorded_actors.get(actor_hex) else {
             let err = encode_packet(b'F', b"No recorded frames available to bake.")?;
             self.clients[idx].queue_packet(&err);
@@ -472,28 +521,57 @@ impl BlenderStreamServer {
             anyhow::bail!("peer closed connection");
         }
 
-        for chunk in poses.chunks(16) {
-            let mut payload = Vec::with_capacity(chunk.len() * (4 + BONE_COUNT * 48));
-            for (frame_idx, pose) in chunk {
-                payload.extend_from_slice(&frame_idx.saturating_sub(base_frame).to_le_bytes());
+        self.clients[idx].bake = Some(BakeCursor {
+            actor: actor_hex.to_owned(),
+            next: 0,
+            end: poses.len(),
+            base_frame,
+        });
+        Ok(())
+    }
+
+    fn pump_bake(&mut self, idx: usize) -> Result<()> {
+        let client = &mut self.clients[idx];
+        let Some(mut cursor) = client.bake.take() else {
+            return Ok(());
+        };
+        let poses = &self.recorded_actors[&cursor.actor];
+        // Bound work per poll even on fast peers and never queue an entire take.
+        for _ in 0..4 {
+            if client.tx_buf.len() >= BAKE_QUEUE_WATERMARK {
+                break;
+            }
+            if cursor.next == cursor.end {
+                anyhow::ensure!(
+                    client.queue_packet(&encode_packet(b'Z', &[1])?),
+                    "peer closed connection"
+                );
+                return Ok(());
+            }
+            let end = (cursor.next + 16).min(cursor.end);
+            let mut payload = Vec::with_capacity((end - cursor.next) * (4 + BONE_COUNT * 48));
+            for (frame_idx, pose) in &poses[cursor.next..end] {
+                payload
+                    .extend_from_slice(&frame_idx.saturating_sub(cursor.base_frame).to_le_bytes());
                 payload.extend_from_slice(pose);
             }
-            let pkt = encode_packet(b'D', &payload)?;
-            if !self.clients[idx].queue_packet(&pkt) {
-                anyhow::bail!("peer closed connection");
-            }
+            anyhow::ensure!(
+                client.queue_packet(&encode_packet(b'D', &payload)?),
+                "peer closed connection"
+            );
+            cursor.next = end;
         }
-        let done_pkt = encode_packet(b'Z', &[1u8])?;
-        if !self.clients[idx].queue_packet(&done_pkt) {
-            anyhow::bail!("peer closed connection");
-        }
+        client.bake = Some(cursor);
         Ok(())
     }
 }
 
 pub fn encode_packet(tag: u8, payload: &[u8]) -> Result<Vec<u8>> {
     let size = 1 + payload.len();
-    anyhow::ensure!(size <= MAX_PACKET_SIZE, "Bone stream packet exceeds 1 MiB limit");
+    anyhow::ensure!(
+        size <= MAX_PACKET_SIZE,
+        "Bone stream packet exceeds 1 MiB limit"
+    );
     let mut out = Vec::with_capacity(4 + size);
     out.extend_from_slice(&(size as u32).to_le_bytes());
     out.push(tag);
@@ -514,17 +592,20 @@ fn hex_encode(bytes: &[u8]) -> String {
 /// Pure-Rust SHA-256 matching `hashlib.sha256` (zero extra crate dependency).
 fn sha256(input: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
     ];
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
     let mut msg = input.to_vec();
     let bit_len = (input.len() as u64) * 8;
@@ -542,13 +623,20 @@ fn sha256(input: &[u8]) -> [u8; 32] {
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);
@@ -587,6 +675,66 @@ mod tests {
     }
 
     #[test]
+    fn bake_sends_bounded_batches_and_freezes_the_requested_range() {
+        const FRAMES: u32 = 129;
+        let rig = MixamoRig::default();
+        let mut server = BlenderStreamServer::bind(0, &rig, "Actor", 30.0).unwrap();
+        server.set_capture_fps(59.94);
+        let mut peer = TcpStream::connect(server.local_addr()).unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        server.accept_new_connections();
+        let actor = hex_encode(&actor_id_bytes(1));
+        let pose = server
+            .rig
+            .encode_pose(&PoseFrame::neutral(&rig, 0, 0.0, rig.rest[0]));
+        let first_frame = 8;
+        server.recorded_actors.insert(
+            actor.clone(),
+            (first_frame..first_frame + FRAMES)
+                .map(|i| (i, pose.clone()))
+                .collect(),
+        );
+        server.begin_bake(0, &actor).unwrap();
+        server.pump_bake(0).unwrap();
+        let cursor = server.clients[0].bake.as_ref().unwrap();
+        assert!((1..=64).contains(&cursor.next));
+        server
+            .recorded_actors
+            .get_mut(&actor)
+            .unwrap()
+            .push((first_frame + FRAMES, pose));
+        let reader = std::thread::spawn(move || {
+            let (tag, payload) = read_packet(&mut peer);
+            assert_eq!(tag, b'H');
+            let header: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(header["fps"].as_f64(), Some(59.94));
+            assert_eq!(header["frames"].as_u64(), Some(u64::from(FRAMES)));
+            let mut frames = 0;
+            loop {
+                let (tag, payload) = read_packet(&mut peer);
+                match tag {
+                    b'D' => {
+                        for frame in payload.as_chunks::<{ 4 + BONE_COUNT * 48 }>().0 {
+                            assert_eq!(u32::from_le_bytes(frame[..4].try_into().unwrap()), frames);
+                            frames += 1;
+                        }
+                    }
+                    b'Z' => break,
+                    _ => panic!("unexpected bake tag: {tag}"),
+                }
+            }
+            assert_eq!(frames, FRAMES);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !reader.is_finished() && std::time::Instant::now() < deadline {
+            server.poll_client_commands();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        reader.join().unwrap();
+    }
+
+    #[test]
     fn test_sha256_and_multi_actor_stream_bake_roundtrip() {
         assert_eq!(
             hex_encode(&sha256(b"abc")),
@@ -597,7 +745,9 @@ mod tests {
         let mut server = BlenderStreamServer::bind(0, &rig, "Actor 1", 30.0).unwrap();
         let addr = server.local_addr();
         let mut client = TcpStream::connect(addr).unwrap();
-        client.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
 
         let f1 = PoseFrame::neutral(&rig, 0, 0.0, Vec3::new(0.0, 0.94, 0.0));
         let f2 = PoseFrame::neutral(&rig, 0, 0.0, Vec3::new(0.8, 0.94, 0.0));

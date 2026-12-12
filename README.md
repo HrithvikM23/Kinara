@@ -59,10 +59,10 @@ flowchart LR
 
 | Backend | Flag | Models (JIT auto-fetched to `models/`) | Capabilities |
 | :--- | :--- | :--- | :--- |
-| **RTMPose WholeBody** (default) | `--backend rtmpose` | `yolox_tiny_humanart.onnx` + `rtmpose_m_wholebody.onnx` | Single-pass 133-keypoint body, feet & L/R hands with depth-lifted 3D solving |
+| **RTMPose WholeBody** (default) | `--backend rtmpose` | `yolox_tiny_humanart.onnx` + `rtmpose_m_wholebody.onnx` | Single-pass 133-keypoint body, feet & L/R hands with inferred 3D rotations from 2D observations |
 | **RTMPose Modular** | `--backend rtmpose-body` | `yolox_tiny_humanart.onnx` + `rtmpose_m_body.onnx` + `rtmpose_m_hand.onnx` | 17-keypoint body + forearm-guided 21-keypoint hand crops |
 | **MediaPipe ONNX** | `--backend mediapipe` | `mp_person_det.onnx` + `blaze_pose_{lite,full,heavy}.onnx` + `mp_palm_det.onnx` + `mp_hand_cv.onnx` + `mp_face_det.onnx` + `mp_face_mesh.onnx` | Direct 3D metric world landmarks (`33` body, `21` per hand) + optional 478-point FaceMesh & geometric blendshapes |
-| **PyTorch HMR IPC** | `--backend hmr[:model]` | Python worker (`tools/hmr_worker.py`) over binary stdin/stdout pipe | Integration bridge for PyTorch HMR weights (`pear`, `exmr`, `flowhmr`, `gvhmr`, `gemx`, `prompthmr`) |
+| **PyTorch HMR IPC** | `--backend hmr[:model]` | Python worker (`tools/hmr_worker.py`) over binary stdin/stdout pipe | Optional PEAR CUDA backend; requires an external engine, Python dependencies, and weights. Other HMR models are not integrated. |
 
 ---
 
@@ -77,10 +77,14 @@ flowchart LR
 
 ## ✦ Quick Start
 
+### Local setup and verification
+
+See [Setup and verification](./docs/verification.md) for Windows, FFmpeg, optional HMR dependencies, and real-image inference tests. ONNX backends do not need Python.
+
 ### Pre-fetch ONNX Models
 Models are downloaded automatically on first run into `models/`, or can be fetched ahead of time:
 ```bash
-cargo run --release -- fetch-models --preset all --mediapipe-pose full
+cargo run --release -- fetch-models --preset mediapipe --mediapipe-pose full
 ```
 
 ### Offline Video / Image to Binary FBX 7.4 or JSON
@@ -96,12 +100,16 @@ cargo run --release -- process --input path/to/video.mp4 --output out.json \
 cargo run --release -- export --input out.json --output converted.fbx --fps 30
 ```
 
+CLI exports refuse existing output files unless `--overwrite` is passed. The desktop exporter asks you to choose a new path. Video capture uses the source's nominal FPS (resampling variable-rate footage to that timeline); `process --fps` is the fallback for sources without a probed rate. `export --fps` explicitly changes playback speed.
+
 ### Live Blender TCP Stream (`49168`)
 ```bash
 cargo run --release -- stream --input camera:0 --port 49168 --backend mediapipe --hold
 ```
 
 ---
+
+The TCP stream is a localhost Blender protocol. It does not replace the former Unreal-facing UDP JSON feed. An offline FBX can be imported into Unreal with an appropriate target skeleton/retargeter; live Unreal streaming is not implemented by this branch.
 
 ## ⬡ Blender 4.x / 5.x Pipeline
 
@@ -129,7 +137,7 @@ Kinara/
  │    ├── export/               # coords.rs, fbx.rs (Binary FBX 7.4), bvh.rs, canonical.rs (JSON v2)
  │    ├── network/mod.rs        # BlenderStreamServer (TCP 49168, R/S/V/B/A/H/D/Z/F)
  │    ├── ui/                   # Native egui studio, 3D mannequin viewport, multi-track timeline
- │    ├── video/io.rs           # VideoInputSource (FFmpeg, dir, image, camera, synthetic)
+ │    ├── video.rs              # VideoInputSource (FFmpeg, dir, image, camera, synthetic)
  │    └── main.rs               # CLI (process, stream, export, fetch-models, ui, info)
  └── tools/
       └── hmr_worker.py         # PyTorch HMR IPC worker (binary stdin/stdout pipe)

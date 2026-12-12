@@ -8,11 +8,12 @@ use std::path::Path;
 
 use crate::inference::mediapipe::run_hand_landmarker_crop;
 use crate::inference::models::{
-    build_ort_session, decode_simcc_2d, ensure_model, nms_boxes,
-    top_left_letterbox_rgb, ExecutionBackend, IoUTracker, ModelId,
+    build_ort_session, decode_simcc_2d, ensure_model, nms_boxes, top_left_letterbox_rgb,
+    ExecutionBackend, IoUTracker, ModelId,
 };
 use crate::skeleton::{BoundingBox, MixamoRig, Point, PoseFrame};
-use crate::solver::{apply_hand_landmarks, PoseRetargeter, SolveContext};
+use crate::solver::hand_constraints::try_apply_hand_landmarks;
+use crate::solver::{HandRotationCache, PoseRetargeter, SolveContext};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +30,11 @@ pub struct YoloxDetector {
 }
 
 impl YoloxDetector {
-    pub fn load(model_dir: &Path, backend: ExecutionBackend, variant: YoloxVariant) -> Result<Self> {
+    pub fn load(
+        model_dir: &Path,
+        backend: ExecutionBackend,
+        variant: YoloxVariant,
+    ) -> Result<Self> {
         let id = match variant {
             YoloxVariant::TinyHumanArt => ModelId::YoloxTinyHumanArt,
             YoloxVariant::Coco => ModelId::YoloxCoco,
@@ -47,7 +52,13 @@ impl YoloxDetector {
                 }
             }
         }
-        let is_nms_baked = session.outputs().len() >= 2;
+        // NMS-baked YOLOX exports emit a float detection tensor plus an Int64 label tensor.
+        // Relying on the output count alone misparsed two-output raw exports; keying off the
+        // integer label tensor is unambiguous.
+        let is_nms_baked = session
+            .outputs()
+            .iter()
+            .any(|o| o.dtype().tensor_type() == Some(ort::value::TensorElementType::Int64));
         Ok(Self {
             session,
             input_w,
@@ -62,7 +73,8 @@ impl YoloxDetector {
         score_thresh: f32,
         max_people: usize,
     ) -> Result<Vec<BoundingBox>> {
-        let (hwc, scale) = top_left_letterbox_rgb(img, self.input_w, self.input_h, [114.0, 114.0, 114.0]);
+        let (hwc, scale) =
+            top_left_letterbox_rgb(img, self.input_w, self.input_h, [114.0, 114.0, 114.0]);
         let mut nchw = vec![0.0_f32; 3 * self.input_h * self.input_w];
         let plane = self.input_h * self.input_w;
         // MMDeploy / OpenCV YOLOX expects BGR [0..255] float32 NCHW
@@ -109,8 +121,16 @@ impl YoloxDetector {
                 return Ok(candidates);
             }
             let (shape, data) = outputs[0].try_extract_tensor::<f32>()?;
-            let num_anchors = if shape.len() >= 2 && shape[1] > 0 { shape[1] as usize } else { 0 };
-            let stride = if shape.len() >= 3 && shape[2] > 0 { shape[2] as usize } else { 85 };
+            let num_anchors = if shape.len() >= 2 && shape[1] > 0 {
+                shape[1] as usize
+            } else {
+                0
+            };
+            let stride = if shape.len() >= 3 && shape[2] > 0 {
+                shape[2] as usize
+            } else {
+                85
+            };
             let mut grids: Vec<(f32, f32, f32)> = Vec::with_capacity(num_anchors);
             for &s_val in &[8usize, 16, 32] {
                 let gw = self.input_w / s_val;
@@ -153,18 +173,30 @@ impl YoloxDetector {
         let img_h = img.height() as f32;
         let mut valid: Vec<BoundingBox> = candidates
             .into_iter()
-            .filter_map(|mut b| {
-                b.x = b.x.clamp(0.0, img_w);
-                b.y = b.y.clamp(0.0, img_h);
-                b.width = b.width.clamp(0.0, img_w - b.x);
-                b.height = b.height.clamp(0.0, img_h - b.y);
-                (b.width >= 16.0 && b.height >= 16.0).then_some(b)
-            })
+            .filter_map(|b| clip_person_box(b, img_w, img_h))
             .collect();
-        valid.sort_by(|a, b| (b.score * b.width * b.height).total_cmp(&(a.score * a.width * a.height)));
+        valid.sort_by(|a, b| {
+            (b.score * b.width * b.height).total_cmp(&(a.score * a.width * a.height))
+        });
         valid.truncate(max_people);
         Ok(valid)
     }
+}
+
+fn clip_person_box(b: BoundingBox, img_w: f32, img_h: f32) -> Option<BoundingBox> {
+    let x2 = b.x + b.width;
+    let y2 = b.y + b.height;
+    if ![b.x, b.y, x2, y2, b.score].into_iter().all(f32::is_finite) {
+        return None;
+    }
+    let clipped = BoundingBox::from_xyxy(
+        b.x.clamp(0.0, img_w),
+        b.y.clamp(0.0, img_h),
+        x2.clamp(0.0, img_w),
+        y2.clamp(0.0, img_h),
+        b.score,
+    );
+    (clipped.width >= 16.0 && clipped.height >= 16.0).then_some(clipped)
 }
 
 pub struct RtmposePipeline {
@@ -178,6 +210,7 @@ pub struct RtmposePipeline {
     tracker: IoUTracker,
     retargeters: HashMap<u64, PoseRetargeter>,
     last_good_coco: HashMap<u64, [Point; 17]>,
+    hand_caches: HashMap<u64, HandRotationCache>,
 }
 
 impl RtmposePipeline {
@@ -206,16 +239,16 @@ impl RtmposePipeline {
             }
         }
 
-        let hand_session = if !wholebody && hands {
-            let hand_path = ensure_model(model_dir, ModelId::RtmposeHand)?;
-            Some(build_ort_session(&hand_path, backend)?)
-        } else {
-            None
-        };
         let hand_3d_session = if hands {
             ensure_model(model_dir, ModelId::MpHand)
                 .ok()
                 .and_then(|p| build_ort_session(&p, backend).ok())
+        } else {
+            None
+        };
+        let hand_session = if !wholebody && hands && hand_3d_session.is_none() {
+            let hand_path = ensure_model(model_dir, ModelId::RtmposeHand)?;
+            Some(build_ort_session(&hand_path, backend)?)
         } else {
             None
         };
@@ -231,6 +264,7 @@ impl RtmposePipeline {
             tracker: IoUTracker::default(),
             retargeters: HashMap::new(),
             last_good_coco: HashMap::new(),
+            hand_caches: HashMap::new(),
         })
     }
 
@@ -248,7 +282,14 @@ impl RtmposePipeline {
             .into_iter()
             .next()
             .map(|(_, p)| p)
-            .unwrap_or_else(|| PoseFrame::neutral(rig, frame_index, timestamp, Vec3::new(0.0, rig.rest[0].y, 0.0))))
+            .unwrap_or_else(|| {
+                PoseFrame::neutral(
+                    rig,
+                    frame_index,
+                    timestamp,
+                    Vec3::new(0.0, rig.rest[0].y, 0.0),
+                )
+            }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -268,11 +309,23 @@ impl RtmposePipeline {
             let _ = self.tracker.assign(&[]);
             self.retargeters.retain(|id, _| self.tracker.has_id(*id));
             self.last_good_coco.retain(|id, _| self.tracker.has_id(*id));
+            self.hand_caches.retain(|id, _| self.tracker.has_id(*id));
             return Ok(Vec::new());
         }
         let track_ids = self.tracker.assign(&detections);
+        // Preserve continuity across a mid-clip identity change (single-subject case):
+        // if one retargeter is about to vanish, carry its placement state to the new id
+        // instead of snapping the root back to the origin.
+        let continuity_source = if self.retargeters.len() == 1
+            && self.retargeters.keys().any(|id| !self.tracker.has_id(*id))
+        {
+            self.retargeters.values().next().cloned()
+        } else {
+            None
+        };
         self.retargeters.retain(|id, _| self.tracker.has_id(*id));
         self.last_good_coco.retain(|id, _| self.tracker.has_id(*id));
+        self.hand_caches.retain(|id, _| self.tracker.has_id(*id));
         let mut results = Vec::with_capacity(detections.len());
 
         for (bbox, track_id) in detections.into_iter().zip(track_ids) {
@@ -289,7 +342,15 @@ impl RtmposePipeline {
             let crop_x = cx - crop_w * 0.5;
             let crop_y = cy - crop_h * 0.5;
 
-            let nchw = prepare_imagenet_crop_nchw(img, crop_x, crop_y, crop_w, crop_h, self.pose_w, self.pose_h);
+            let nchw = prepare_imagenet_crop_nchw(
+                img,
+                crop_x,
+                crop_y,
+                crop_w,
+                crop_h,
+                self.pose_w,
+                self.pose_h,
+            );
             let input = ort::value::Tensor::from_array(([1, 3, self.pose_h, self.pose_w], nchw))?;
             let outputs = self.pose_session.run(ort::inputs![input])?;
             if outputs.len() < 2 {
@@ -297,10 +358,17 @@ impl RtmposePipeline {
             }
             let (sx_shape, sx_data) = outputs[0].try_extract_tensor::<f32>()?;
             let (sy_shape, sy_data) = outputs[1].try_extract_tensor::<f32>()?;
-            if sx_shape.len() < 3 || sy_shape.len() < 3
-                || sx_shape[1] <= 0 || sx_shape[2] <= 0 || sy_shape[2] <= 0
+            if sx_shape.len() < 3
+                || sy_shape.len() < 3
+                || sx_shape[1] <= 0
+                || sx_shape[2] <= 0
+                || sy_shape[2] <= 0
             {
-                anyhow::bail!("Unexpected SimCC tensor shape: {:?} / {:?}", sx_shape, sy_shape);
+                anyhow::bail!(
+                    "Unexpected SimCC tensor shape: {:?} / {:?}",
+                    sx_shape,
+                    sy_shape
+                );
             }
             let kpts = decode_simcc_2d(
                 sx_data,
@@ -312,11 +380,14 @@ impl RtmposePipeline {
             );
 
             let coco: [Point; 17] = if kpts.len() >= 17 {
-                let c: [Point; 17] = std::array::from_fn(|i| kpts[i]);
+                let mut c: [Point; 17] = std::array::from_fn(|i| kpts[i]);
                 let avg_conf = c.iter().map(|p| p.confidence).sum::<f32>() / 17.0;
                 if avg_conf < 0.08 {
                     self.last_good_coco.get(&track_id).copied().unwrap_or(c)
                 } else {
+                    if let Some(&prev) = self.last_good_coco.get(&track_id) {
+                        sanitize_coco_frame(&mut c, &prev);
+                    }
                     self.last_good_coco.insert(track_id, c);
                     c
                 }
@@ -338,7 +409,13 @@ impl RtmposePipeline {
                 None
             };
 
+            let is_new_track = !self.retargeters.contains_key(&track_id);
             let retargeter = self.retargeters.entry(track_id).or_default();
+            if is_new_track {
+                if let Some(ref src) = continuity_source {
+                    retargeter.inherit_continuity_from(src);
+                }
+            }
             let mut pose = retargeter.retarget_coco_2d(
                 &coco,
                 feet6.as_ref(),
@@ -357,66 +434,119 @@ impl RtmposePipeline {
                     (false, 7usize, 9usize, 91usize),
                     (true, 8usize, 10usize, 112usize),
                 ] {
-                    let wb_hand: Option<[Point; 21]> = if self.is_wholebody && kpts.len() >= wb_offset + 21 {
-                        Some(std::array::from_fn(|i| kpts[wb_offset + i]))
-                    } else {
-                        None
-                    };
+                    let wb_hand: Option<[Point; 21]> =
+                        if self.is_wholebody && kpts.len() >= wb_offset + 21 {
+                            Some(std::array::from_fn(|i| kpts[wb_offset + i]))
+                        } else {
+                            None
+                        };
 
                     // Prefer 3D hand crop inference (`mp_hand_cv.onnx`) for true Z depth; fall back to 2D.
                     let mut solved_3d = false;
                     if let Some(ref mut h3d) = self.hand_3d_session {
-                        let hint = if let Some(ref hpts) = wb_hand {
+                        let wholebody_hint = wb_hand.as_ref().and_then(|hpts| {
                             let avg_c = hpts.iter().map(|p| p.confidence).sum::<f32>() / 21.0;
-                            if avg_c >= 0.15 {
-                                let w_pt = Vec2::new(hpts[0].x, hpts[0].y);
-                                let m_pt = Vec2::new(hpts[9].x, hpts[9].y);
-                                let delta = m_pt - w_pt;
-                                let span = delta.length().max(18.0);
+                            let w_pt = Vec2::new(hpts[0].x, hpts[0].y);
+                            let m_pt = Vec2::new(hpts[9].x, hpts[9].y);
+                            let delta = m_pt - w_pt;
+                            let span = delta.length();
+                            if avg_c >= 0.30 && span >= 12.0 {
                                 let up = delta.normalize_or_zero();
-                                let up = if up.length_squared() > 0.5 { up } else { Vec2::new(0.0, -1.0) };
-                                Some((w_pt + up * (span * 0.8), up, (span * 3.0).clamp(64.0, img_w.max(img_h))))
+                                let up = if up.length_squared() > 0.5 {
+                                    up
+                                } else {
+                                    Vec2::new(0.0, -1.0)
+                                };
+                                Some((
+                                    w_pt + up * (span * 0.8),
+                                    up,
+                                    (span * 3.0).clamp(64.0, img_w.max(img_h).max(64.0)),
+                                    w_pt,
+                                ))
                             } else {
                                 None
                             }
-                        } else if coco[wrist_idx].confidence >= 0.15 {
+                        });
+                        let hint = wholebody_hint.or_else(|| {
+                            if coco[wrist_idx].confidence < 0.30 {
+                                return None;
+                            }
                             let elbow = Vec2::new(coco[elbow_idx].x, coco[elbow_idx].y);
                             let wrist = Vec2::new(coco[wrist_idx].x, coco[wrist_idx].y);
                             let delta = wrist - elbow;
-                            let len = delta.length().max(24.0);
-                            let up = delta.normalize_or_zero();
-                            let up = if up.length_squared() > 0.5 { up } else { Vec2::new(0.0, -1.0) };
-                            Some((wrist + up * (len * 0.35), up, (len * 1.4).clamp(64.0, img_w.max(img_h))))
-                        } else {
-                            None
-                        };
-                        if let Some((center, up, side)) = hint {
-                            if let Some((world_21, _)) = run_hand_landmarker_crop(h3d, img, center, up, side)? {
-                                apply_hand_landmarks(&world_21, is_right, rig, &mut pose, 0.35);
-                                solved_3d = true;
+                            let len = delta.length();
+                            if len >= 24.0 {
+                                let up = delta.normalize_or_zero();
+                                let up = if up.length_squared() > 0.5 {
+                                    up
+                                } else {
+                                    Vec2::new(0.0, -1.0)
+                                };
+                                Some((
+                                    wrist + up * (len * 0.35),
+                                    up,
+                                    (len * 1.4).clamp(64.0, img_w.max(img_h).max(64.0)),
+                                    wrist,
+                                ))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((center, up, side, expected_wrist)) = hint {
+                            if let Some(hand) =
+                                run_hand_landmarker_crop(h3d, img, center, up, side)?
+                            {
+                                // A high score on an upscaled crop is not reliable 3D evidence
+                                // when the source palm occupies only a few pixels.
+                                if hand.palm_span_px >= 20.0
+                                    && hand.wrist_px.distance(expected_wrist) <= side * 0.28
+                                {
+                                    solved_3d = try_apply_hand_landmarks(
+                                        &hand.world,
+                                        is_right,
+                                        rig,
+                                        &mut pose,
+                                        0.35,
+                                        false,
+                                    );
+                                }
                             }
                         }
                     }
+                    let mut solved_2d = false;
                     if !solved_3d {
                         if let Some(ref hpts) = wb_hand {
-                            apply_hand_2d_lifted(hpts, is_right, rig, &mut pose);
+                            let avg_c = hpts.iter().map(|p| p.confidence).sum::<f32>() / 21.0;
+                            let px_palm = (hpts[9].x - hpts[0].x).hypot(hpts[9].y - hpts[0].y);
+                            if avg_c >= 0.30 && px_palm >= 12.0 {
+                                solved_2d = apply_hand_2d(hpts, is_right, rig, &mut pose);
+                            }
                         } else if let Some(ref mut hand_sess) = self.hand_session {
                             let elbow = coco[elbow_idx];
                             let wrist = coco[wrist_idx];
                             if wrist.confidence >= 0.15 {
                                 let delta = Vec2::new(wrist.x - elbow.x, wrist.y - elbow.y);
                                 let len = delta.length().max(24.0);
-                                let h_center = Vec2::new(wrist.x, wrist.y) + delta.normalize_or_zero() * (len * 0.35);
-                                let h_side = (len * 1.4).clamp(48.0, img_w.max(img_h));
+                                let h_center = Vec2::new(wrist.x, wrist.y)
+                                    + delta.normalize_or_zero() * (len * 0.35);
+                                let h_side = (len * 1.4).clamp(48.0, img_w.max(img_h).max(48.0));
                                 let hx = h_center.x - h_side * 0.5;
                                 let hy = h_center.y - h_side * 0.5;
-                                let h_nchw = prepare_imagenet_crop_nchw(img, hx, hy, h_side, h_side, 256, 256);
-                                let h_in = ort::value::Tensor::from_array(([1, 3, 256, 256], h_nchw))?;
+                                let h_nchw = prepare_imagenet_crop_nchw(
+                                    img, hx, hy, h_side, h_side, 256, 256,
+                                );
+                                let h_in =
+                                    ort::value::Tensor::from_array(([1, 3, 256, 256], h_nchw))?;
                                 let h_out = hand_sess.run(ort::inputs![h_in])?;
                                 if h_out.len() >= 2 {
                                     let (hsx_s, hsx) = h_out[0].try_extract_tensor::<f32>()?;
                                     let (hsy_s, hsy) = h_out[1].try_extract_tensor::<f32>()?;
-                                    if hsx_s.len() >= 3 && hsy_s.len() >= 3 && hsx_s[1] > 0 && hsx_s[2] > 0 && hsy_s[2] > 0 {
+                                    if hsx_s.len() >= 3
+                                        && hsy_s.len() >= 3
+                                        && hsx_s[1] > 0
+                                        && hsx_s[2] > 0
+                                        && hsy_s[2] > 0
+                                    {
                                         let h_pts = decode_simcc_2d(
                                             hsx,
                                             hsy,
@@ -426,13 +556,21 @@ impl RtmposePipeline {
                                             [256, 256],
                                         );
                                         if h_pts.len() >= 21 {
-                                            let arr: [Point; 21] = std::array::from_fn(|i| h_pts[i]);
-                                            apply_hand_2d_lifted(&arr, is_right, rig, &mut pose);
+                                            let arr: [Point; 21] =
+                                                std::array::from_fn(|i| h_pts[i]);
+                                            solved_2d =
+                                                apply_hand_2d(&arr, is_right, rig, &mut pose);
                                         }
                                     }
                                 }
                             }
                         }
+                    }
+                    let cache = self.hand_caches.entry(track_id).or_default();
+                    if solved_3d || solved_2d {
+                        cache.accept(is_right, rig, &mut pose);
+                    } else {
+                        cache.apply_decay(is_right, rig, &mut pose);
                     }
                 }
             }
@@ -470,45 +608,154 @@ fn prepare_imagenet_crop_nchw(
     nchw
 }
 
-/// Converts 2D WholeBody/RTMPose-Hand pixel coordinates into Y-up local meter space around wrist and applies IK.
-fn apply_hand_2d_lifted(
-    pts_2d: &[Point; 21],
+/// Retargets only the observed hand projections. Short apparent segments do
+/// not establish finger curl or tell us which direction the palm faces in depth.
+fn apply_hand_2d(
+    pts: &[Point; 21],
     is_right: bool,
     rig: &MixamoRig,
     frame: &mut PoseFrame,
-) {
-    let px_palm = ((pts_2d[9].x - pts_2d[0].x).hypot(pts_2d[9].y - pts_2d[0].y)).max(6.0);
-    let meters_per_px = (0.095 * rig.scale) / px_palm;
-    let mut lifted = [Point::zero(); 21];
-    for i in 0..21 {
-        let dx = (pts_2d[i].x - pts_2d[0].x) * meters_per_px;
-        let dy = -(pts_2d[i].y - pts_2d[0].y) * meters_per_px;
-        lifted[i] = Point::new(dx, dy, 0.0, pts_2d[i].confidence);
+) -> bool {
+    let px_palm = (pts[9].x - pts[0].x).hypot(pts[9].y - pts[0].y);
+    if !px_palm.is_finite() || px_palm < 12.0 {
+        return false;
     }
-    // Synthesize foreshortening Z curl so 2D-lifted fingers bend toward palm-curl direction (+Z palm-facing, -Z dorsal).
-    let fwd_x = lifted[9].x - lifted[0].x;
-    let fwd_y = lifted[9].y - lifted[0].y;
-    let across_x = lifted[5].x - lifted[17].x;
-    let across_y = lifted[5].y - lifted[17].y;
-    let cross_z = across_x * fwd_y - across_y * fwd_x;
-    let dorsal_z = if is_right { -cross_z } else { cross_z };
-    let curl_sign = if dorsal_z <= 0.0 { 1.0_f32 } else { -1.0_f32 };
-    for base in [1usize, 5, 9, 13, 17] {
-        let mut z_acc = 0.0_f32;
-        for step in 0..4 {
-            let expected_seg = if step == 0 {
-                if base == 1 { 0.045 * rig.scale } else { 0.090 * rig.scale }
+    let meters_per_px = (0.095 * rig.scale) / px_palm;
+    let planar = pts.map(|p| {
+        Point::new(
+            (p.x - pts[0].x) * meters_per_px,
+            -(p.y - pts[0].y) * meters_per_px,
+            0.0,
+            p.confidence,
+        )
+    });
+    try_apply_hand_landmarks(&planar, is_right, rig, frame, 0.30, true)
+}
+
+/// Suppresses single-joint dropouts, limb phantom spikes, and contralateral wrist stealing.
+fn sanitize_coco_frame(c: &mut [Point; 17], prev: &[Point; 17]) {
+    let sh_mid_p = Vec2::new((prev[5].x + prev[6].x) * 0.5, (prev[5].y + prev[6].y) * 0.5);
+    let hip_mid_p = Vec2::new(
+        (prev[11].x + prev[12].x) * 0.5,
+        (prev[11].y + prev[12].y) * 0.5,
+    );
+    let torso_px = (sh_mid_p - hip_mid_p).length().max(24.0);
+    let raw_c = *c;
+    for i in 0..17 {
+        let hold_prev = if c[i].confidence < 0.22 && prev[i].confidence >= 0.25 {
+            true
+        } else if matches!(i, 7..=10 | 13..=16) {
+            let jump = Vec2::new(c[i].x - prev[i].x, c[i].y - prev[i].y).length();
+            let spike = jump > torso_px * 0.55 && c[i].confidence < 0.60;
+            let wrist_steal = if matches!(i, 9 | 10) {
+                let opp = if i == 9 { 10 } else { 9 };
+                let elb = if i == 9 { 7 } else { 8 };
+                let dist_opp =
+                    Vec2::new(raw_c[i].x - raw_c[opp].x, raw_c[i].y - raw_c[opp].y).length();
+                let dist_elb = Vec2::new(raw_c[i].x - c[elb].x, raw_c[i].y - c[elb].y).length();
+                let prev_elb = Vec2::new(prev[i].x - c[elb].x, prev[i].y - c[elb].y).length();
+                c[i].confidence < 0.45
+                    && ((raw_c[opp].confidence > 0.50
+                        && dist_opp < torso_px * 0.30
+                        && jump > torso_px * 0.40)
+                        || (dist_elb > torso_px * 1.45 && prev_elb < torso_px * 1.25))
             } else {
-                0.030 * rig.scale
+                false
             };
-            let p_idx = if step == 0 { 0 } else { base + step - 1 };
-            let c_idx = base + step;
-            let len_2d = (lifted[c_idx].x - lifted[p_idx].x).hypot(lifted[c_idx].y - lifted[p_idx].y);
-            if len_2d < expected_seg {
-                z_acc += curl_sign * (expected_seg * expected_seg - len_2d * len_2d).sqrt() * 0.65;
-            }
-            lifted[c_idx].z = z_acc;
+            spike || wrist_steal
+        } else {
+            false
+        };
+        if hold_prev {
+            c[i] = Point::new(
+                prev[i].x,
+                prev[i].y,
+                prev[i].z,
+                (prev[i].confidence * 0.96).max(0.26),
+            );
         }
     }
-    apply_hand_landmarks(&lifted, is_right, rig, frame, 0.15);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires KINARA_RTMPOSE_TEST_IMAGE and KINARA_RTMPOSE_TEST_MODELS (local fixtures)"]
+    fn rtmpose_detects_and_tracks_a_person_in_a_real_frame() {
+        use crate::inference::models::{model_status, ModelStatus};
+
+        let dir = std::env::var_os("KINARA_RTMPOSE_TEST_MODELS")
+            .expect("set KINARA_RTMPOSE_TEST_MODELS to a prepopulated model directory");
+        let dir = Path::new(&dir);
+        for model in [
+            ModelId::YoloxTinyHumanArt,
+            ModelId::YoloxCoco,
+            ModelId::RtmposeWholebody,
+            ModelId::MpHand,
+        ] {
+            assert!(
+                matches!(model_status(dir, model), ModelStatus::Ready(_)),
+                "missing or incomplete test model {model:?} in {dir:?}"
+            );
+        }
+        let path = std::env::var_os("KINARA_RTMPOSE_TEST_IMAGE")
+            .expect("set KINARA_RTMPOSE_TEST_IMAGE to a full-body image");
+        let img = image::open(path).unwrap().to_rgb8();
+        let rig = MixamoRig::default();
+        for detector in [YoloxVariant::TinyHumanArt, YoloxVariant::Coco] {
+            let mut pipeline =
+                RtmposePipeline::load(dir, ExecutionBackend::Cpu, detector, true, true).unwrap();
+            let first = pipeline
+                .infer_people(&img, &rig, 0, 0.0, true, true, 1)
+                .unwrap();
+            let second = pipeline
+                .infer_people(&img, &rig, 1, 1.0 / 30.0, true, true, 1)
+                .unwrap();
+            assert_eq!(first.len(), 1, "{detector:?} missed the subject");
+            assert_eq!(second.len(), 1);
+            assert_eq!(first[0].0, second[0].0);
+            assert!(second[0].1.confidence > 0.3);
+        }
+    }
+
+    #[test]
+    fn detector_clips_edges_without_moving_the_box() {
+        let bbox = BoundingBox::from_xyxy(-20.0, -8.0, 36.0, 72.0, 0.8);
+        assert_eq!(
+            clip_person_box(bbox, 64.0, 64.0),
+            Some(BoundingBox::from_xyxy(0.0, 0.0, 36.0, 64.0, 0.8))
+        );
+        let outside = BoundingBox::from_xyxy(-40.0, 10.0, -20.0, 40.0, 0.8);
+        assert!(clip_person_box(outside, 64.0, 64.0).is_none());
+        let invalid = BoundingBox::from_xyxy(0.0, 0.0, 32.0, 32.0, f32::NAN);
+        assert!(clip_person_box(invalid, 64.0, 64.0).is_none());
+    }
+
+    #[test]
+    fn test_sanitize_coco_suppresses_wrist_steal_and_occlusion_spikes() {
+        let mut prev = [Point::new(200.0, 300.0, 0.0, 0.75); 17];
+        prev[5] = Point::new(210.0, 285.0, 0.0, 0.75);
+        prev[6] = Point::new(185.0, 295.0, 0.0, 0.68);
+        prev[7] = Point::new(220.0, 245.0, 0.0, 0.65); // L elbow up
+        prev[8] = Point::new(186.0, 365.0, 0.0, 0.35); // R elbow down
+        prev[9] = Point::new(200.0, 200.0, 0.0, 0.65); // L wrist up
+        prev[10] = Point::new(182.0, 415.0, 0.0, 0.35); // R wrist down
+        prev[11] = Point::new(207.0, 420.0, 0.0, 0.70);
+        prev[12] = Point::new(184.0, 420.0, 0.0, 0.70);
+
+        let mut curr = prev;
+        // Occluded R wrist snaps 210px up onto the raised L wrist across 12 frames
+        for _ in 0..12 {
+            curr[10] = Point::new(195.0, 205.0, 0.0, 0.25);
+            sanitize_coco_frame(&mut curr, &prev);
+            assert!(
+                (curr[10].y - 415.0).abs() < 1e-3,
+                "R wrist stole L wrist: y={}",
+                curr[10].y
+            );
+            prev = curr;
+        }
+    }
 }

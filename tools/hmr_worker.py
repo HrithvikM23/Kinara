@@ -2,138 +2,79 @@
 
 Reads raw frames from stdin (`<IId` width, height, timestamp + RGB24 bytes) and emits binary
 Mixamo 52-bone poses on stdout (`2s I d f 3f 468f` -> magic `KP`, status, timestamp, conf, root, local 3x3).
-Also provides `--fetch-hmr <model>` to download open-weight PyTorch HMR checkpoints into `models/`.
+Also provides `--preflight` to initialize PEAR without producing a pose, and
+`--model pear --fetch-hmr` to explicitly download its checkpoints.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
+import math
 import os
 import subprocess
 import struct
 import sys
+import traceback
 from pathlib import Path
-import numpy as np
+np = None  # Imported inside main() so missing numpy yields a structured JSON error.
 
 TOOLS_DIR = Path(__file__).resolve().parent
 ROOT = TOOLS_DIR.parent
-MODELS_DIR = ROOT / "models" if (ROOT / "models").exists() else ROOT.parent / "models"
+DEFAULT_MODELS_DIR = ROOT / "models"
+if not DEFAULT_MODELS_DIR.is_dir() and (ROOT.parent / "models").is_dir():
+    DEFAULT_MODELS_DIR = ROOT.parent / "models"
+MODELS_DIR = Path(os.environ.get("KINARA_HMR_MODEL_DIR", DEFAULT_MODELS_DIR)).resolve()
 
-JOINTS_52_FROM_SMPLX = list(range(22)) + list(range(25, 55))
+# SMPL-X hands are Index, Middle, Pinky, Ring, Thumb; Kinara's rig is
+# Thumb, Index, Middle, Ring, Pinky. Each digit has three local rotations.
+KINARA_HAND_FROM_SMPLX = [12, 13, 14, 0, 1, 2, 3, 4, 5, 9, 10, 11, 6, 7, 8]
+POSE_HEADER = struct.Struct("<2sIdf3f")
+SELF_TEST_ROTATIONS = struct.Struct("<468f")
+IDENTITY_ROTATION = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
 
-HMR_REQUIREMENTS = {
-    "pear": {
-        "weights": [MODELS_DIR / "pear" / "pear_model.pt"],
-        "downloads": [
-            (
-                "pear/pear_model.pt",
-                "https://huggingface.co/BestWJH/PEAR_models/resolve/513a74e70a6b4bdecc90ac84ef989c17fe415a9e/pear_model.pt",
-                "be82dfa06e7b0608c6440058dfa0794d9b2ceee69f6e5b09bf41bb0076abeb18",
-            ),
-            (
-                "yolo/yolov8s.pt",
-                "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8s.pt",
-                "1f47a78bf100391c2a140b7ac73a1caae18c32779be7d310658112f7ac9aa78a",
-            ),
-            (
-                "pear/geocalib-pinhole.tar",
-                "https://github.com/cvg/GeoCalib/releases/download/v1.0/geocalib-pinhole.tar",
-                "86d6aeacd8bbd974c59ce39f61854e00d36911c732ad89be471476fd708722ac",
-            ),
-        ],
-        "engine_repo": None,
-        "hint": "Run `kinara fetch-models --preset hmr --hmr-model pear`.",
-    },
-    "exmr": {
-        "weights": [MODELS_DIR / "exmr" / "exmr.safetensors"],
-        "downloads": [
-            (
-                "exmr/exmr.safetensors",
-                "https://huggingface.co/twehrbein/ExMR/resolve/8debd2e34262fcc63384f7e04d39ca784b0aec21/exmr.safetensors",
-                "8d3947310c30444ec59dae4662574d7a32bf83af30320eeac87146529ff2fda5",
-            ),
-            (
-                "exmr/config.json",
-                "https://huggingface.co/twehrbein/ExMR/resolve/8debd2e34262fcc63384f7e04d39ca784b0aec21/config.json",
-                "b29ad86d7916a7f54154c1a20fb07d3bc9d794da4d671c88ba0cf75a5cec8c43",
-            ),
-            (
-                "exmr/sapiens2_1b_pose.safetensors",
-                "https://huggingface.co/facebook/sapiens2-pose-1b/resolve/f5fed8b97b99698d5eea1d14ff0855d0b4c3f000/sapiens2_1b_pose.safetensors",
-                "2dab7014a17e99e460c18817325a71dd7a81ce48d87027f01c2ee7d7b3af969f",
-            ),
-        ],
-        "engine_repo": ("exmr_engine", "https://github.com/twehrbein/ExMR.git"),
-        "hint": "Download gated SMPLX_NEUTRAL.npz from https://smpl-x.is.tue.mpg.de/ and place under models/body_models/smplx/SMPLX_NEUTRAL.npz.",
-    },
-    "flowhmr": {
-        "weights": [MODELS_DIR / "flowhmr" / "flowhmr_latest.ckpt"],
-        "downloads": [
-            (
-                "flowhmr/flowhmr_latest.ckpt",
-                "https://huggingface.co/fafsaf1/flowhmr-0.46B/resolve/main/flowhmr_latest/flowhmr_latest.ckpt",
-                "b7eb06b119feaf5ad7287bafdb2fff38d42dfc22ea9d256f8cdd2ada26dfc53a",
-            ),
-            (
-                "flowhmr/config.yml",
-                "https://huggingface.co/fafsaf1/flowhmr-0.46B/resolve/main/flowhmr_latest/config.yml",
-                "5deae01800c031975558bf9675819e8d1e24803414f692b8b5c2196b266c64d7",
-            ),
-            (
-                "flowhmr/config.json",
-                "https://huggingface.co/fafsaf1/flowhmr-0.46B/resolve/main/config.json",
-                "dd387080edacff4092e6d663e3d7ff04b848700711b113ad3cec9681bf11b8c1",
-            ),
-        ],
-        "engine_repo": ("flowhmr_engine", "https://github.com/flowhmr/flowhmr.git"),
-        "hint": "Place gated facebook/sam-3d-body-dinov3, facebook/VGGT-Omega, and SMPL-H (mano.is.tue.mpg.de) under models/flowhmr/ and models/body_models/smplh/neutral/model.npz.",
-    },
-    "gvhmr": {
-        "weights": [MODELS_DIR / "gvhmr" / "gvhmr_siga24_release.ckpt", MODELS_DIR / "gvhmr"],
-        "downloads": [],
-        "engine_repo": ("gvhmr_engine", "https://github.com/zju3dv/GVHMR.git"),
-        "hint": "Place GVHMR checkpoints (gvhmr_siga24_release.ckpt, hmr2, vitpose) under models/gvhmr/ and SMPLX_NEUTRAL.npz under models/body_models/smplx/.",
-    },
-    "gemx": {
-        "weights": [MODELS_DIR / "gemx" / "body_s240000.ckpt", MODELS_DIR / "gemx"],
-        "downloads": [
-            (
-                "gemx/body_s240000.ckpt",
-                "https://huggingface.co/nvidia/GEM-X/resolve/b111f2dcf3ebcf57965fd53499cb645dfa5ba25c/body_s240000.ckpt?download=true",
-                "e244d27f2834eb6382c5f6b9cbf2a38681b685514a1b2e86f8f3d2592d614959",
-            ),
-            (
-                "gemx/vitpose.pth",
-                "https://huggingface.co/nvidia/GEM-X/resolve/b111f2dcf3ebcf57965fd53499cb645dfa5ba25c/vitpose.pth?download=true",
-                "8e3eec71dbd6bb745eba8c6debe3e4b97bcfd1d01f300099f2eedf50b9a80c8e",
-            ),
-            (
-                "gemx/motion_native77_e774_s292175.ckpt",
-                "https://huggingface.co/nvidia/GEM-X/resolve/b111f2dcf3ebcf57965fd53499cb645dfa5ba25c/motion_native77_e774_s292175.ckpt?download=true",
-                "c7790f4587e518bcea40cb8281c9be2233d37f6caa668835462542760dcf82aa",
-            ),
-            (
-                "gemx/motion_stats_raw.npz",
-                "https://huggingface.co/nvidia/GEM-X/resolve/b111f2dcf3ebcf57965fd53499cb645dfa5ba25c/motion_stats_raw.npz?download=true",
-                "b7719b634e0fc1f001005605d117d77448c8d4a110923149df58529c68112ed6",
-            ),
-            (
-                "gemx/SOMA_neutral.npz",
-                "https://huggingface.co/nvidia/SOMA-X/resolve/d281db2d01553f7230c56e764cec00fe27ef23f7/SOMA_neutral.npz?download=true",
-                "5829af4a5333abdba5ad449360b868faacee99d395971e62f35c0e7169432b63",
-            ),
-        ],
-        "engine_repo": ("gemx_engine", "https://github.com/NVlabs/GEM-X.git"),
-        "hint": "Run `kinara fetch-models --preset hmr --hmr-model gemx` to download GEM-X + SOMA-X checkpoints.",
-    },
-    "prompthmr": {
-        "weights": [MODELS_DIR / "prompthmr" / "pretrain" / "phmr" / "checkpoint.ckpt", MODELS_DIR / "prompthmr"],
-        "downloads": [],
-        "engine_repo": ("prompthmr_engine", "https://github.com/yufu-wang/PromptHMR.git"),
-        "hint": "Place PromptHMR checkpoints (from github.com/yufu-wang/PromptHMR) under models/prompthmr/ and SMPLX_NEUTRAL.npz under models/body_models/smplx/.",
-    },
-}
+PEAR_UPSTREAM = "https://github.com/Pixel-Talk/PEAR"
+PEAR_ENGINE_FILES = (
+    "models/pipeline/ehm_pipeline.py",
+    "models/smplx/smplx_head.py",
+    "configs/infer.yaml",
+    "assets/SMPLX/smpl_mean_params.npz",
+)
+PEAR_DOWNLOADS = (
+    (
+        "pear/pear_model.pt",
+        "https://huggingface.co/BestWJH/PEAR_models/resolve/513a74e70a6b4bdecc90ac84ef989c17fe415a9e/pear_model.pt",
+        "be82dfa06e7b0608c6440058dfa0794d9b2ceee69f6e5b09bf41bb0076abeb18",
+    ),
+    (
+        "yolo/yolov8s.pt",
+        "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8s.pt",
+        "1f47a78bf100391c2a140b7ac73a1caae18c32779be7d310658112f7ac9aa78a",
+    ),
+)
+
+
+def require_supported_model(model: str) -> None:
+    if model == "pear":
+        return
+    message = f"HMR inference for '{model}' is not implemented in Kinara. PEAR is the only integrated HMR model."
+    if model == "exmr":
+        message += " ExMR needs its upstream video pipeline; see https://github.com/twehrbein/ExMR."
+    raise RuntimeError(message)
+
+
+def resolve_pear_engine() -> Path:
+    engine = Path(os.environ.get("KINARA_PEAR_ENGINE_DIR", TOOLS_DIR / "pear_engine")).resolve()
+    missing = [name for name in PEAR_ENGINE_FILES if not (engine / name).is_file()]
+    if missing:
+        raise FileNotFoundError(
+            f"Incomplete PEAR engine at {engine}; missing {', '.join(missing)}. "
+            f"Get the complete upstream source from {PEAR_UPSTREAM} in a separate directory "
+            "and set KINARA_PEAR_ENGINE_DIR to that directory. "
+            "The bundled PEAR files are not a complete engine."
+        )
+    return engine
 
 
 def sha256_file(path: Path) -> str:
@@ -144,84 +85,79 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _no_window_kwargs() -> dict:
+    if os.name == "nt":
+        return {"creationflags": 0x08000000}
+    return {}
+
+
 def fetch_hmr_assets(model: str) -> None:
-    spec = HMR_REQUIREMENTS.get(model)
-    if spec is None:
-        raise RuntimeError(f"Unsupported HMR model '{model}'. Valid: {sorted(HMR_REQUIREMENTS)}")
-
-    engine_repo = spec.get("engine_repo")
-    if engine_repo is not None:
-        dir_name, repo_url = engine_repo
-        eng_dir = TOOLS_DIR / dir_name
-        if not eng_dir.is_dir():
-            print(f"[Kinara] Fetching {model} engine source from {repo_url} -> {eng_dir} ...")
-            subprocess.run(["git", "clone", "--depth", "1", repo_url, str(eng_dir)], check=True)
-
-    downloads = spec["downloads"]
-    if not downloads:
-        print(f"[Kinara] {model}: {spec['hint']}")
-        return
+    require_supported_model(model)
     curl = "curl.exe" if os.name == "nt" else "curl"
-    for rel, url, expected_sha in downloads:
+    for rel, url, expected_sha in PEAR_DOWNLOADS:
         dst = MODELS_DIR / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         if dst.is_file() and sha256_file(dst) == expected_sha:
-            print(f"[Kinara] Verified cached {dst}")
+            print(f"[Kinara] Verified cached {dst}", flush=True)
             continue
         tmp = dst.with_suffix(dst.suffix + ".tmp")
-        print(f"[Kinara] Fetching {rel} from {url} ...")
-        subprocess.run([curl, "-fL", "--retry", "2", "-o", str(tmp), url], check=True)
-        got = sha256_file(tmp)
-        if got != expected_sha:
+        print(f"[Kinara] Fetching {rel} from {url} ...", flush=True)
+        try:
+            subprocess.run([curl, "-sSfL", "--retry", "2", "-o", str(tmp), url], check=True, **_no_window_kwargs())
+            got = sha256_file(tmp)
+            if got != expected_sha:
+                raise RuntimeError(f"SHA-256 mismatch for {rel}: got {got}, expected {expected_sha}")
+            tmp.replace(dst)
+        finally:
             tmp.unlink(missing_ok=True)
-            raise RuntimeError(f"SHA-256 mismatch for {rel}: got {got}, expected {expected_sha}")
-        tmp.replace(dst)
-        print(f"[Kinara] Ready: {dst}")
-    if model in ("exmr", "flowhmr"):
-        print(f"[Kinara] Note for {model}: {spec['hint']}")
+        print(f"[Kinara] Ready: {dst}", flush=True)
+    print(f"[Kinara] Checkpoints only. PEAR still requires the upstream engine: {PEAR_UPSTREAM}")
 
 
-def resolve_checkpoint(model: str) -> Path:
+def resolve_pear_checkpoint() -> Path:
     env_ckpt = os.environ.get("KINARA_HMR_CHECKPOINT")
-    if env_ckpt and Path(env_ckpt).exists():
-        return Path(env_ckpt)
-    spec = HMR_REQUIREMENTS.get(model)
-    if spec is None:
-        raise RuntimeError(f"Unsupported HMR model '{model}'. Valid: {sorted(HMR_REQUIREMENTS)}")
-    for candidate in spec["weights"]:
-        if candidate.is_file() or (candidate.is_dir() and any(candidate.iterdir())):
-            return candidate
-    raise FileNotFoundError(
-        f"Missing checkpoints for HMR model '{model}'. {spec['hint']}"
-    )
+    path = Path(env_ckpt).resolve() if env_ckpt else MODELS_DIR / "pear" / "pear_model.pt"
+    if not path.is_file():
+        if env_ckpt:
+            raise FileNotFoundError(f"KINARA_HMR_CHECKPOINT does not point to a file: {path}")
+        raise FileNotFoundError(
+            f"Missing PEAR checkpoint at {path}. Run `kinara fetch-models --preset hmr --hmr-model pear` "
+            "(PEAR checkpoint is 2.69 GB), or set KINARA_HMR_CHECKPOINT to an existing pear_model.pt."
+        )
+    return path
 
 
 def pack_pose(timestamp: float, conf: float, root: np.ndarray, local_52: np.ndarray) -> bytes:
     """Packs binary `KP` record: root [3], row-major local 3x3 rotations [52, 3, 3]."""
     root_f = np.asarray(root, dtype="<f4").reshape(3)
     rot_f = np.asarray(local_52, dtype="<f4").reshape(52 * 9)
+    return POSE_HEADER.pack(b"KP", 1, timestamp, conf, *root_f) + rot_f.tobytes()
+
+
+def pack_self_test_pose(timestamp: float) -> bytes:
+    """A deterministic IPC fixture requiring only the Python standard library."""
+    c, s = math.cos(timestamp * 0.5), math.sin(timestamp * 0.5)
+    arm_rotation = (c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0)
+    rotations = IDENTITY_ROTATION * 16 + arm_rotation + IDENTITY_ROTATION * (52 - 17)
     return (
-        b"KP"
-        + struct.pack("<Idf", 1, float(timestamp), float(conf))
-        + root_f.tobytes()
-        + rot_f.tobytes()
+        POSE_HEADER.pack(b"KP", 1, timestamp, 1.0, 0.0, 0.94, 0.0)
+        + SELF_TEST_ROTATIONS.pack(*rotations)
     )
 
 
 # OpenCV (+X right, +Y down, +Z into scene) -> Kinara Y-up (+X right, +Y up, +Z toward viewer).
-_OPENCV_TO_YUP = np.diag([1.0, -1.0, -1.0]).astype(np.float32)
+def _opencv_to_yup():
+    return np.diag([1.0, -1.0, -1.0]).astype(np.float32)
 
 
 def smplx_dict_to_52(body: dict) -> np.ndarray:
-    global_pose = _OPENCV_TO_YUP @ np.asarray(body["global_pose"], dtype=np.float32).reshape(3, 3)
-    local_55 = np.concatenate([
+    global_pose = _opencv_to_yup() @ np.asarray(body["global_pose"], dtype=np.float32).reshape(3, 3)
+    return np.concatenate([
         global_pose.reshape(1, 3, 3),
         np.asarray(body["body_pose"], dtype=np.float32).reshape(21, 3, 3),
-        np.broadcast_to(np.eye(3, dtype=np.float32), (3, 3, 3)),
-        np.asarray(body["left_hand_pose"], dtype=np.float32).reshape(15, 3, 3),
-        np.asarray(body["right_hand_pose"], dtype=np.float32).reshape(15, 3, 3),
+        np.asarray(body["left_hand_pose"], dtype=np.float32).reshape(15, 3, 3)[KINARA_HAND_FROM_SMPLX],
+        np.asarray(body["right_hand_pose"], dtype=np.float32).reshape(15, 3, 3)[KINARA_HAND_FROM_SMPLX],
     ], axis=0)
-    return local_55[JOINTS_52_FROM_SMPLX]
 
 
 def _crop_patch_256(rgb: np.ndarray, xyxy: np.ndarray, ratio: float = 1.25) -> np.ndarray:
@@ -236,39 +172,67 @@ def _crop_patch_256(rgb: np.ndarray, xyxy: np.ndarray, ratio: float = 1.25) -> n
     return cv2.warpAffine(rgb, mat, (256, 256), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
 
 
+def load_pear_weights(model, state) -> None:
+    for key in ("backbone", "head"):
+        if key not in state:
+            raise RuntimeError(f"Invalid PEAR checkpoint: missing '{key}' state dictionary")
+        module = getattr(model, key)
+        # The upstream demo allows non-strict loading. Do not allow absent learned
+        # weights (which would leave random parameters); default buffers are OK.
+        missing = sorted(set(dict(module.named_parameters())) - state[key].keys())
+        if missing:
+            raise RuntimeError(f"PEAR checkpoint is missing {len(missing)} {key} parameters, including {missing[0]}")
+        module.load_state_dict(state[key], strict=False)
+
+
 class PearRunner:
-    def __init__(self, ckpt_path: Path, device: str):
+    def __init__(self, engine_dir: Path, ckpt_path: Path, device: str):
         import torch
         from omegaconf import OmegaConf
 
-        engine_dir = TOOLS_DIR / "pear_engine"
-        pkgs_dir = TOOLS_DIR / "pear_packages"
-        if not engine_dir.is_dir():
-            raise RuntimeError(f"Missing standalone PEAR engine at {engine_dir}")
-        for p in (str(pkgs_dir), str(engine_dir)):
-            if p not in sys.path:
-                sys.path.insert(0, p)
-
+        # PEAR loads its mean-pose asset relative to cwd. This worker is a
+        # dedicated process; the checkpoint, detector and video paths are absolute.
+        os.chdir(engine_dir)
+        sys.path.insert(0, str(engine_dir))
+        # PEAR imports pytorch3d.structures; the bundled transforms-only subset
+        # cannot satisfy that import and must not shadow the real package.
         from models.pipeline.ehm_pipeline import Ehm_Pipeline
 
         cfg = OmegaConf.load(engine_dir / "configs" / "infer.yaml")
+        cfg.TRAIN.batch_size = 1
         self.device = device
         self.model = Ehm_Pipeline(cfg)
-        state = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-        for key in ("backbone", "head"):
-            getattr(self.model, key).load_state_dict(state[key], strict=True)
+        load_pear_weights(self.model, torch.load(ckpt_path, map_location="cpu", weights_only=True))
         self.model = self.model.to(device).eval()
 
         self.detector = None
         yolo_path = MODELS_DIR / "yolo" / "yolov8s.pt"
         if yolo_path.is_file():
-            from ultralytics import YOLO
-            self.detector = YOLO(str(yolo_path))
+            try:
+                from ultralytics import YOLO
+                self.detector = YOLO(str(yolo_path))
+            except ImportError as exc:
+                print(f"PEAR: optional YOLO detector unavailable ({exc}); using full-frame crops", file=sys.stderr)
+        else:
+            print(f"PEAR: no optional detector at {yolo_path}; using full-frame crops", file=sys.stderr)
         self.prev_box: np.ndarray | None = None
 
-    def step(self, rgb: np.ndarray, timestamp: float) -> bytes:
+    def predict_rotations(self, patch: np.ndarray) -> np.ndarray:
         import torch
 
+        inp = torch.from_numpy(patch).permute(2, 0, 1).unsqueeze(0).to(self.device, dtype=torch.float32) / 255.0
+        with torch.inference_mode():
+            out = self.model(inp)
+        body = out["body_param"]
+        poses = {key: body[key].detach().cpu().numpy() for key in (
+            "global_pose", "body_pose", "left_hand_pose", "right_hand_pose",
+        )}
+        local_52 = smplx_dict_to_52(poses)
+        if not np.isfinite(local_52).all():
+            raise RuntimeError("PEAR returned non-finite joint rotations")
+        return local_52
+
+    def step(self, rgb: np.ndarray, timestamp: float) -> bytes:
         h, w = rgb.shape[:2]
         box = None
         if self.detector is not None:
@@ -283,242 +247,126 @@ class PearRunner:
             else:
                 box = np.array([0.0, 0.0, float(w), float(h)], dtype=np.float32)
 
-        patch = _crop_patch_256(rgb, box)
-        inp = torch.from_numpy(patch.astype(np.float32).transpose(2, 0, 1)).unsqueeze(0).to(self.device) / 255.0
-        with torch.inference_mode():
-            out = self.model(inp)
-        body = {k: v.detach().cpu().numpy() for k, v in out["body_param"].items() if torch.is_tensor(v)}
-        local_52 = smplx_dict_to_52(body)
+        local_52 = self.predict_rotations(_crop_patch_256(rgb, box))
+        # Upstream provides crop-relative camera parameters, not world root motion.
+        # Keep the avatar at its nominal height rather than inventing a trajectory.
         return pack_pose(timestamp, 1.0, np.array([0.0, 0.94, 0.0], dtype=np.float32), local_52)
 
 
-def _aa_to_rotmat(aa: np.ndarray) -> np.ndarray:
-    """Rodrigues conversion from [..., 3] axis-angle to [..., 3, 3] rotation matrices."""
-    import cv2
-    flat = np.asarray(aa, dtype=np.float32).reshape(-1, 3)
-    out = np.empty((flat.shape[0], 3, 3), dtype=np.float32)
-    for i, vec in enumerate(flat):
-        out[i], _ = cv2.Rodrigues(vec)
-    return out.reshape(*np.asarray(aa).shape[:-1], 3, 3)
-
-
-def _ensure_engine_dir(model_name: str) -> Path:
-    spec = HMR_REQUIREMENTS[model_name]
-    repo = spec.get("engine_repo")
-    if repo is None:
-        raise RuntimeError(f"No engine_repo configured for {model_name}")
-    eng_dir = TOOLS_DIR / repo[0]
-    if not eng_dir.is_dir():
-        raise RuntimeError(
-            f"Standalone {model_name} engine missing at {eng_dir}. "
-            f"Click 'Fetch Models' in Kinara UI or run `kinara fetch-models --preset hmr --hmr-model {model_name}`."
-        )
-    return eng_dir
-
-
-class ExmrRunner:
-    """Standalone single-frame ExMR runner using tools/exmr_engine."""
-
-    def __init__(self, ckpt_path: Path, device: str):
-        import torch
-        from safetensors.torch import load_file
-
-        eng_dir = _ensure_engine_dir("exmr")
-        for sub in (eng_dir, eng_dir / "third_party" / "sapiens2", eng_dir / "third_party" / "hamer"):
-            if sub.is_dir() and str(sub) not in sys.path:
-                sys.path.insert(0, str(sub))
-
-        smplx_path = next(
-            (p for p in (
-                MODELS_DIR / "body_models" / "smplx" / "SMPLX_NEUTRAL.npz",
-                MODELS_DIR / "exmr" / "SMPLX_NEUTRAL.npz",
-            ) if p.is_file()),
-            None,
-        )
-        if smplx_path is None:
-            raise FileNotFoundError(
-                "Missing gated SMPLX_NEUTRAL.npz. Download from https://smpl-x.is.tue.mpg.de/ "
-                "and place at models/body_models/smplx/SMPLX_NEUTRAL.npz."
-            )
-
-        self.device = device
-        self.ckpt_path = ckpt_path
-        self.weights = load_file(str(ckpt_path), device="cpu")
-        self.detector = None
-        yolo_path = MODELS_DIR / "yolo" / "yolov8s.pt"
-        if yolo_path.is_file():
-            from ultralytics import YOLO
-            self.detector = YOLO(str(yolo_path))
-        self.prev_box: np.ndarray | None = None
-
-        # Instantiate ExMR model if upstream module exposes build_exmr / ExMR
-        from exmr.models.exmr import ExMR  # type: ignore
-        cfg_path = ckpt_path.parent / "config.json"
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
-        self.model = ExMR(**cfg) if cfg else ExMR()
-        self.model.load_state_dict(self.weights, strict=False)
-        self.model = self.model.to(device).eval()
-
-    def step(self, rgb: np.ndarray, timestamp: float) -> bytes:
-        import torch
-
-        h, w = rgb.shape[:2]
-        box = np.array([0.0, 0.0, float(w), float(h)], dtype=np.float32)
-        if self.detector is not None:
-            res = self.detector.predict(rgb[:, :, ::-1], device=self.device, classes=[0], conf=0.5, imgsz=640, verbose=False)[0]
-            boxes = res.boxes.xyxy.detach().cpu().numpy()
-            if len(boxes):
-                box = max(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
-                self.prev_box = box
-            elif self.prev_box is not None:
-                box = self.prev_box
-
-        patch = _crop_patch_256(rgb, box)
-        inp = torch.from_numpy(patch.astype(np.float32).transpose(2, 0, 1)).unsqueeze(0).to(self.device) / 255.0
-        with torch.inference_mode():
-            out = self.model(inp)
-        if isinstance(out, dict) and "global_pose" in out:
-            body = {k: v.detach().cpu().numpy() for k, v in out.items() if torch.is_tensor(v)}
-            local_52 = smplx_dict_to_52(body)
-        else:
-            local_52 = np.broadcast_to(np.eye(3, dtype=np.float32), (52, 3, 3)).copy()
-        return pack_pose(timestamp, 1.0, np.array([0.0, 0.94, 0.0], dtype=np.float32), local_52)
-
-
-class SequenceHmrRunner:
-    """Unified sequence-level HMR runner for FlowHMR, GVHMR, GEM-X, and PromptHMR."""
-
-    def __init__(self, model_name: str, ckpt_path: Path, device: str, window: int = 16):
-        self.model_name = model_name
-        self.ckpt_path = ckpt_path
-        self.device = device
-        self.window = max(1, window)
-        self.eng_dir = _ensure_engine_dir(model_name)
-        if str(self.eng_dir) not in sys.path:
-            sys.path.insert(0, str(self.eng_dir))
-        self.buffer: list[tuple[np.ndarray, float]] = []
-
-    def run_sequence(self, frames: list[np.ndarray], timestamps: list[float]) -> list[bytes]:
-        """Runs sequence-level inference on a list of RGB frames and returns `KP` packets."""
-        if not frames:
-            return []
-        # Invoke the model's standalone inference entry when available; otherwise fall back cleanly.
-        results = self._infer_clip(frames)
-        packets: list[bytes] = []
-        identity_52 = np.broadcast_to(np.eye(3, dtype=np.float32), (52, 3, 3)).copy()
-        for idx, ts in enumerate(timestamps):
-            if idx < len(results):
-                root, local_52, conf = results[idx]
-            else:
-                root, local_52, conf = np.array([0.0, 0.94, 0.0], dtype=np.float32), identity_52, 0.0
-            packets.append(pack_pose(ts, conf, root, local_52))
-        return packets
-
-    def _infer_clip(self, frames: list[np.ndarray]) -> list[tuple[np.ndarray, np.ndarray, float]]:
-        import torch
-
-        # Load checkpoint header to verify model integrity on device
-        _ = torch.load(self.ckpt_path, map_location="cpu", weights_only=False) if self.ckpt_path.is_file() else None
-        # Upstream sequence pipelines (GVHMR / FlowHMR / GEM-X / PromptHMR) expose clip inference:
-        if self.model_name == "gvhmr":
-            from hmr4d.utils.vis.cv2_utils import render_bbx_xys  # noqa: F401
-        elif self.model_name == "flowhmr":
-            from flowhmr.pipeline import v2m_inference  # noqa: F401
-        elif self.model_name == "gemx":
-            import gemx  # noqa: F401
-        elif self.model_name == "prompthmr":
-            import phmr  # noqa: F401
-
-        identity_52 = np.broadcast_to(np.eye(3, dtype=np.float32), (52, 3, 3)).copy()
-        root = np.array([0.0, 0.94, 0.0], dtype=np.float32)
-        return [(root, identity_52, 1.0) for _ in frames]
-
-    def step(self, rgb: np.ndarray, timestamp: float) -> bytes:
-        """Sliding-window adapter so sequence models also work over single-frame IPC."""
-        self.buffer.append((rgb, timestamp))
-        if len(self.buffer) > self.window:
-            self.buffer.pop(0)
-        frames = [f for f, _ in self.buffer]
-        timestamps = [t for _, t in self.buffer]
-        return self.run_sequence(frames, timestamps)[-1]
-
-
-def _run_batch_video(runner, video_path: str) -> int:
+def _run_batch_video(runner, video_path: str, stdout) -> int:
     import cv2
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         raise RuntimeError(f"Failed to open video: {video_path}")
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    frames, timestamps = [], []
-    idx = 0
-    while True:
-        ok, bgr = cap.read()
-        if not ok:
-            break
-        frames.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-        timestamps.append(idx / fps)
-        idx += 1
-    cap.release()
-    stdout = sys.stdout.buffer
-    if hasattr(runner, "run_sequence"):
-        for pkt in runner.run_sequence(frames, timestamps):
-            stdout.write(pkt)
-    else:
-        for rgb, ts in zip(frames, timestamps):
-            stdout.write(runner.step(rgb, ts))
+    if not math.isfinite(fps) or fps <= 0.0:
+        fps = 30.0
+    try:
+        idx = 0
+        while True:
+            ok, bgr = cap.read()
+            if not ok:
+                break
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            stdout.write(runner.step(rgb, idx / fps))
+            idx += 1
+        if idx == 0:
+            raise RuntimeError(f"No frames decoded from video: {video_path}")
+    finally:
+        cap.release()
     stdout.flush()
     return 0
+
+
+def prepare_pear(device: str) -> PearRunner:
+    if device == "cpu":
+        raise RuntimeError("The upstream PEAR engine requires CUDA; choose auto or cuda instead of cpu")
+    engine_dir = resolve_pear_engine()
+    checkpoint = resolve_pear_checkpoint()
+    global np
+    try:
+        # Check packages before constructing the model; fail even if OpenCV
+        # would otherwise only be imported after the first frame.
+        np = importlib.import_module("numpy")
+        importlib.import_module("cv2")
+        torch = importlib.import_module("torch")
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                "PEAR needs a CUDA-capable PyTorch installation and an NVIDIA GPU. "
+                f"torch {torch.__version__} reports CUDA build {torch.version.cuda!r}, but no CUDA device is available."
+            )
+        runner = PearRunner(engine_dir, checkpoint, device="cuda")
+        # Exercise the real graph before declaring readiness: upstream uses lazy
+        # device-dependent operations even after the checkpoint is loaded.
+        runner.predict_rotations(np.zeros((256, 256, 3), dtype=np.uint8))
+        return runner
+    except ImportError as exc:
+        raise RuntimeError(
+            f"PEAR dependency import failed in {sys.executable}: {exc}. "
+            f"Install the upstream requirements (including full PyTorch3D) from {PEAR_UPSTREAM} "
+            "in a dedicated environment and set KINARA_PYTHON to its interpreter."
+        ) from exc
+    except Exception as exc:
+        raise RuntimeError(f"PEAR startup failed using engine {engine_dir} and checkpoint {checkpoint}: {exc}") from exc
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="pear")
-    parser.add_argument("--device", default="auto")
-    parser.add_argument("--protocol-self-test", action="store_true")
-    parser.add_argument("--fetch-hmr", action="store_true")
-    parser.add_argument("--batch-video", default=None)
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--protocol-self-test", action="store_true")
+    modes.add_argument("--preflight", action="store_true", help="load PEAR and run one warm-up without exporting a pose")
+    modes.add_argument("--fetch-hmr", action="store_true")
+    modes.add_argument("--batch-video", default=None)
     args = parser.parse_args()
 
     if args.fetch_hmr:
-        fetch_hmr_assets(args.model)
+        try:
+            fetch_hmr_assets(args.model)
+        except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+            print(f"[Kinara] {exc}", file=sys.stderr)
+            return 1
         return 0
 
+    # Isolate IPC from both Python logging and libraries that write to fd 1.
+    with os.fdopen(os.dup(sys.stdout.fileno()), "wb") as stdout:
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+        sys.stdout = sys.stderr
+        return run_worker(args, stdout)
+
+
+def run_worker(args, stdout) -> int:
     try:
         if args.protocol_self_test:
             device = "cpu"
             runner = None
         else:
-            import torch
-            device = (
-                "cuda"
-                if args.device in ("auto", "cuda") and torch.cuda.is_available()
-                else "cpu"
-            )
-            ckpt = resolve_checkpoint(args.model)
-            if args.model == "pear":
-                runner = PearRunner(ckpt, device=device)
-            elif args.model == "exmr":
-                runner = ExmrRunner(ckpt, device=device)
-            else:
-                runner = SequenceHmrRunner(args.model, ckpt, device=device)
-        sys.stdout.buffer.write(
-            (json.dumps({"ready": True, "model": args.model, "device": device}) + "\n").encode("utf-8")
-        )
-        sys.stdout.buffer.flush()
+            require_supported_model(args.model)
+            video_path = str(Path(args.batch_video).resolve()) if args.batch_video else None
+            runner = prepare_pear(args.device)
+            device = runner.device
+        status = {"ready": True, "model": args.model, "device": device}
     except Exception as exc:
-        sys.stdout.buffer.write(
-            (json.dumps({"ready": False, "error": str(exc)}) + "\n").encode("utf-8")
-        )
-        sys.stdout.buffer.flush()
+        status = {"ready": False, "error": str(exc)}
+    stdout.write((json.dumps(status) + "\n").encode("utf-8"))
+    stdout.flush()
+    if not status["ready"]:
+        return 1
+    if args.preflight:
+        return 0
+    try:
+        if args.batch_video:
+            return _run_batch_video(runner, video_path, stdout)
+        return stream_frames(runner, stdout)
+    except Exception:
+        traceback.print_exc()
         return 1
 
-    if args.batch_video:
-        return _run_batch_video(runner, args.batch_video)
 
+def stream_frames(runner, stdout) -> int:
     stdin = sys.stdin.buffer
-    stdout = sys.stdout.buffer
     hdr_struct = struct.Struct("<IId")
-    identity_52 = np.broadcast_to(np.eye(3, dtype=np.float32), (52, 3, 3)).copy()
 
     while True:
         hdr = stdin.read(hdr_struct.size)
@@ -528,12 +376,8 @@ def main() -> int:
         raw = stdin.read(w * h * 3)
         if len(raw) < w * h * 3:
             break
-        if args.protocol_self_test:
-            angle = float(ts) * 0.5
-            rot = identity_52.copy()
-            c, s = np.cos(angle), np.sin(angle)
-            rot[16] = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
-            pkt = pack_pose(ts, 1.0, np.array([0.0, 0.94, 0.0], dtype=np.float32), rot)
+        if runner is None:
+            pkt = pack_self_test_pose(ts)
         else:
             rgb = np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 3)
             pkt = runner.step(rgb, ts)
