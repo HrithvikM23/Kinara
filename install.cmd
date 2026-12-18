@@ -1,5 +1,5 @@
 @echo off
-setlocal EnableDelayedExpansion
+setlocal
 title Kinara Installer
 
 echo ==================================================
@@ -42,8 +42,8 @@ set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 
 :: 2. Build Kinara release binary (UI + CLI + DirectML)
 echo.
-echo [2/4] Building Kinara release binary (cargo build --release)...
-cargo build --release
+echo [2/4] Building Kinara release binary (cargo build --release --locked)...
+cargo build --release --locked
 if errorlevel 1 (
     echo.
     echo ERROR: Build failed. If MSVC linker is missing, install Visual Studio C++ Build Tools:
@@ -55,41 +55,44 @@ if errorlevel 1 (
 :: 3. Assemble self-contained installation bundle in .\dist\
 echo.
 echo [3/4] Packaging installation bundle in .\dist\ ...
-if not exist "dist" mkdir "dist"
-copy /Y "target\release\kinara.exe" "dist\kinara.exe" >nul
-if errorlevel 1 (
-    echo   WARNING: Could not overwrite dist\kinara.exe - close Kinara if running.
+if not exist "dist" mkdir "dist" || goto :package_failed
+copy /Y "target\release\kinara.exe" "dist\kinara.exe" >nul || goto :package_failed
+for %%D in (onnxruntime.dll onnxruntime_providers_shared.dll DirectML.dll) do (
+    if exist "target\release\%%D" (
+        copy /Y "target\release\%%D" "dist\%%D" >nul || goto :package_failed
+    )
 )
-if exist "target\release\onnxruntime.dll" copy /Y "target\release\onnxruntime.dll" "dist\onnxruntime.dll" >nul
 if exist "assets\dummy.fbx" (
-    if not exist "dist\assets" mkdir "dist\assets"
-    copy /Y "assets\dummy.fbx" "dist\assets\dummy.fbx" >nul
+    if not exist "dist\assets" mkdir "dist\assets" || goto :package_failed
+    copy /Y "assets\dummy.fbx" "dist\assets\dummy.fbx" >nul || goto :package_failed
 )
 if exist "blender_addon" (
-    if not exist "dist\blender_addon" mkdir "dist\blender_addon"
-    xcopy /E /I /Y "blender_addon" "dist\blender_addon" >nul
+    if not exist "dist\blender_addon" mkdir "dist\blender_addon" || goto :package_failed
+    xcopy /E /I /Y "blender_addon" "dist\blender_addon" >nul || goto :package_failed
 )
 if exist "tools" (
-    if not exist "dist\tools" mkdir "dist\tools"
-    xcopy /E /I /Y "tools" "dist\tools" >nul
+    if not exist "dist\tools" mkdir "dist\tools" || goto :package_failed
+    xcopy /E /I /Y "tools" "dist\tools" >nul || goto :package_failed
 )
 
 :: 4. Bundle FFmpeg into .\dist\ (models are downloaded on-demand inside the app)
 echo.
 if exist "dist\ffmpeg.exe" (
-    echo [4/4] FFmpeg already present in .\dist\ffmpeg.exe.
-    goto :ffmpeg_done
-)
-where ffmpeg >nul 2>&1
-if not errorlevel 1 (
-    for /f "delims=" %%F in ('where ffmpeg') do (
-        echo [4/4] Copying system FFmpeg into .\dist\ffmpeg.exe ...
-        copy /Y "%%F" "dist\ffmpeg.exe" >nul
+    "dist\ffmpeg.exe" -version >nul 2>&1
+    if not errorlevel 1 (
+        echo [4/4] FFmpeg already usable in .\dist\ffmpeg.exe.
+        goto :ffmpeg_done
+    )
+    echo [4/4] Bundled FFmpeg did not start. Replacing it with the static build.
+) else (
+    ffmpeg -version >nul 2>&1
+    if not errorlevel 1 (
+        echo [4/4] Using the FFmpeg installation on PATH.
         goto :ffmpeg_done
     )
 )
 echo [4/4] Downloading static FFmpeg essentials (~85 MB)...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$zip='%TEMP%\ffmpeg-kinara.zip'; $req=[Net.HttpWebRequest]::Create('https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip'); $resp=$req.GetResponse(); $tot=$resp.ContentLength; $in=$resp.GetResponseStream(); $fs=[IO.File]::Create($zip); $buf=New-Object byte[] 65536; $done=0L; while(($n=$in.Read($buf,0,$buf.Length)) -gt 0){ $fs.Write($buf,0,$n); $done+=$n; if($tot -gt 0){ $pct=[int]($done*100/$tot); Write-Host -NoNewline (\"`r  ffmpeg-essentials.zip: $([math]::Round($done/1MB,1)) / $([math]::Round($tot/1MB,1)) MB ($pct%%)   \") } }; $fs.Close(); $in.Close(); $resp.Close(); Write-Host ''; Write-Host '  Extracting ffmpeg.exe...'; Expand-Archive -Path $zip -DestinationPath '%TEMP%\ffmpeg-kinara' -Force; $exe=Get-ChildItem '%TEMP%\ffmpeg-kinara' -Recurse -Filter 'ffmpeg.exe' | Select-Object -First 1; if($exe){ Copy-Item $exe.FullName 'dist\ffmpeg.exe' -Force }"
+powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $dir=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()); New-Item -ItemType Directory -Path $dir | Out-Null; try { $zip=Join-Path $dir 'ffmpeg.zip'; Invoke-WebRequest -UseBasicParsing -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $zip; $out=Join-Path $dir 'extract'; Expand-Archive -LiteralPath $zip -DestinationPath $out; $exe=Get-ChildItem $out -Recurse -Filter 'ffmpeg.exe' -File | Select-Object -First 1; if(-not $exe){ throw 'Archive did not contain ffmpeg.exe' }; Copy-Item -LiteralPath $exe.FullName -Destination 'dist\ffmpeg.exe' -Force } finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }" || goto :package_failed
 
 :ffmpeg_done
 
@@ -99,7 +102,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "$zip='%TEMP%\ffmpeg-kina
     echo cd /d "%%~dp0"
     echo set "PATH=%%~dp0;%%PATH%%"
     echo start "" "%%~dp0kinara.exe"
-) > "dist\Kinara.cmd"
+) > "dist\Kinara.cmd" || goto :package_failed || goto :package_failed
 
 echo.
 echo ==================================================
@@ -110,3 +113,10 @@ echo ==================================================
 echo.
 pause
 endlocal
+exit /b 0
+
+:package_failed
+echo ERROR: Could not assemble the Kinara bundle. Check disk space and close any running dist executables.
+pause
+endlocal
+exit /b 1

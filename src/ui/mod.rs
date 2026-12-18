@@ -1,8 +1,15 @@
 //! Native desktop studio UI and live 3D skeleton viewport (`kinara ui`).
 
+pub mod antigravity;
 pub mod mannequin;
 pub mod timeline;
 pub mod viewport3d;
+pub mod wave_effect;
+
+pub(crate) const ACCENT_PURPLE: egui::Color32 = egui::Color32::from_rgb(168, 85, 247);
+pub(crate) const ACCENT_PURPLE_SOFT: egui::Color32 = egui::Color32::from_rgb(192, 132, 252);
+pub(crate) const ACCENT_PURPLE_DEEP: egui::Color32 = egui::Color32::from_rgb(92, 52, 152);
+pub(crate) const GLINT_WHITE: egui::Color32 = egui::Color32::WHITE;
 
 use anyhow::Result;
 use eframe::egui;
@@ -16,26 +23,38 @@ use std::sync::{Arc, Mutex};
 use crate::export::bvh::export_to_bvh;
 use crate::export::canonical::CanonicalClip;
 use crate::export::fbx::{export_to_fbx_with_options, FbxExportOptions, RestPose};
-use crate::inference::hmr::{fetch_hmr_weights, HmrModel};
+use crate::inference::hmr::{fetch_hmr_weights_in, HmrModel};
 use crate::inference::mediapipe::FaceMeshTracker;
 use crate::inference::models::{ensure_model, ExecutionBackend, ModelId};
 use crate::inference::{InferenceBackendKind, InferenceOptions, MotionInferenceSession};
 use crate::network::{BlenderStreamServer, BLENDER_STREAM_PORT};
 use crate::skeleton::{MixamoRig, PoseFrame, BONE_COUNT};
-use crate::solver::{
-    apply_face_bones_from_blendshapes, apply_head_from_facemesh, LiveFootLock, PoseTemporalFilter,
-};
-use crate::video::VideoInputSource;
+use crate::solver::{apply_face_bones_from_blendshapes, LiveFootLock, PoseTemporalFilter};
+use crate::video::{is_camera_source, VideoInputSource};
+use antigravity::{AntigravityConfig, AntigravityEffect, ColorMode, ParticleShape};
 use mannequin::MannequinMesh;
 use timeline::{draw_timeline, ClipTarget, TimelineState};
 use viewport3d::{draw_3d_viewport, ViewportCamera};
+use wave_effect::{WaveFieldConfig, WaveFieldEffect};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackgroundEffect {
+    Antigravity,
+    WaveGlow,
+    Off,
+}
 
 #[derive(Default)]
 struct UiSharedState {
     latest_rgb: Option<RgbImage>,
     latest_face_rgb: Option<RgbImage>,
+    clear_face_tex: bool,
+    ui_ctx: Option<egui::Context>,
     latest_poses: Vec<(u64, PoseFrame)>,
     recorded: Vec<PoseFrame>,
+    export_fps: f64,
+    recorded_backend: String,
+    live_playhead_sec: Option<f64>,
     status: String,
     fps_actual: f32,
     running: bool,
@@ -78,6 +97,19 @@ pub struct KinaraApp {
     face_tex: Option<egui::TextureHandle>,
     viewport_cam: ViewportCamera,
     timeline: TimelineState,
+    header_wave: WaveFieldEffect,
+    controls_wave: WaveFieldEffect,
+    timeline_wave: WaveFieldEffect,
+    terminal_wave: WaveFieldEffect,
+    header_antigravity: AntigravityEffect,
+    controls_antigravity: AntigravityEffect,
+    timeline_antigravity: AntigravityEffect,
+    terminal_antigravity: AntigravityEffect,
+    feed_antigravity: AntigravityEffect,
+    bg_effect: BackgroundEffect,
+    antigravity_shape: ParticleShape,
+    antigravity_color_mode: ColorMode,
+    latest_capture_sec: f64,
     show_controls: bool,
     show_timeline: bool,
     show_terminal: bool,
@@ -85,10 +117,38 @@ pub struct KinaraApp {
     theme_applied: bool,
 }
 
+fn resolve_model_dir(path: &str) -> PathBuf {
+    if path == "models" {
+        resolve_studio_path(path)
+    } else {
+        PathBuf::from(path)
+    }
+}
+
+fn resolve_studio_path(rel: &str) -> PathBuf {
+    let p = PathBuf::from(rel);
+    if p.exists() {
+        return p;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for base in [exe.parent(), exe.parent().and_then(|d| d.parent())]
+            .into_iter()
+            .flatten()
+        {
+            let cand = base.join(rel);
+            if cand.exists() {
+                return cand;
+            }
+        }
+    }
+    p
+}
+
 impl Default for KinaraApp {
     fn default() -> Self {
         let rig = MixamoRig::default();
-        let mannequin = MannequinMesh::load_from_fbx(std::path::Path::new("assets/dummy.fbx"), &rig);
+        let dummy_path = resolve_studio_path("assets/dummy.fbx");
+        let mannequin = MannequinMesh::load_from_fbx(&dummy_path, &rig);
         let mut logs = vec!["[Kinara] Studio initialized.".to_string()];
         if mannequin.is_none() {
             logs.push("[Kinara] Warning: assets/dummy.fbx not found or unreadable; using capsule fallback.".to_string());
@@ -115,7 +175,7 @@ impl Default for KinaraApp {
             export_path: "output.fbx".to_string(),
             rest_pose: "none".to_string(),
             prepend_tpose: false,
-            fetch_preset: "all".to_string(),
+            fetch_preset: "rtmpose".to_string(),
             rig,
             mannequin,
             shared: Arc::new(Mutex::new(UiSharedState {
@@ -132,6 +192,19 @@ impl Default for KinaraApp {
             face_tex: None,
             viewport_cam: ViewportCamera::default(),
             timeline: TimelineState::default(),
+            header_wave: WaveFieldEffect::new(),
+            controls_wave: WaveFieldEffect::new(),
+            timeline_wave: WaveFieldEffect::new(),
+            terminal_wave: WaveFieldEffect::new(),
+            header_antigravity: AntigravityEffect::new(),
+            controls_antigravity: AntigravityEffect::new(),
+            timeline_antigravity: AntigravityEffect::new(),
+            terminal_antigravity: AntigravityEffect::new(),
+            feed_antigravity: AntigravityEffect::new(),
+            bg_effect: BackgroundEffect::Antigravity,
+            antigravity_shape: ParticleShape::Capsule,
+            antigravity_color_mode: ColorMode::Conic,
+            latest_capture_sec: 0.0,
             show_controls: true,
             show_timeline: true,
             show_terminal: false,
@@ -227,18 +300,57 @@ impl KinaraApp {
         self.theme_applied = true;
         let mut style = (*ctx.style()).clone();
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.button_padding = egui::vec2(12.0, 5.0);
         style.visuals = egui::Visuals::dark();
         style.visuals.panel_fill = egui::Color32::from_rgb(9, 16, 32);
         style.visuals.window_fill = egui::Color32::from_rgb(12, 21, 42);
         style.visuals.extreme_bg_color = egui::Color32::from_rgb(7, 13, 27);
         style.visuals.faint_bg_color = egui::Color32::from_rgb(14, 24, 48);
+        style.visuals.window_corner_radius = egui::CornerRadius::same(12);
+        style.visuals.menu_corner_radius = egui::CornerRadius::same(10);
+        style.visuals.window_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(88, 56, 148));
+        style.visuals.slider_trailing_fill = true;
+        style.visuals.hyperlink_color = ACCENT_PURPLE_SOFT;
+
+        let pill_radius = egui::CornerRadius::same(12);
+
         style.visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(15, 27, 52);
-        style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(28, 50, 92));
-        style.visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(20, 36, 68);
-        style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(30, 56, 104);
-        style.visuals.widgets.active.bg_fill = egui::Color32::from_rgb(42, 118, 210);
-        style.visuals.selection.bg_fill = egui::Color32::from_rgb(36, 102, 188);
+        style.visuals.widgets.noninteractive.weak_bg_fill = egui::Color32::from_rgb(15, 27, 52);
+        style.visuals.widgets.noninteractive.bg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 54, 98));
+        style.visuals.widgets.noninteractive.fg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(228, 234, 250));
+        style.visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(8);
+
+        style.visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(20, 32, 66);
+        style.visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(22, 34, 70);
+        style.visuals.widgets.inactive.bg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(96, 62, 158));
+        style.visuals.widgets.inactive.fg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(244, 242, 255));
+        style.visuals.widgets.inactive.corner_radius = pill_radius;
+
+        style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(58, 36, 108);
+        style.visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(68, 42, 126);
+        style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.2_f32, ACCENT_PURPLE);
+        style.visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.5_f32, GLINT_WHITE);
+        style.visuals.widgets.hovered.corner_radius = pill_radius;
+
+        style.visuals.widgets.active.bg_fill = ACCENT_PURPLE;
+        style.visuals.widgets.active.weak_bg_fill = ACCENT_PURPLE;
+        style.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.2_f32, GLINT_WHITE);
+        style.visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, GLINT_WHITE);
+        style.visuals.widgets.active.corner_radius = pill_radius;
+
+        style.visuals.widgets.open.bg_fill = egui::Color32::from_rgb(48, 30, 94);
+        style.visuals.widgets.open.weak_bg_fill = egui::Color32::from_rgb(48, 30, 94);
+        style.visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_PURPLE);
+        style.visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, GLINT_WHITE);
+        style.visuals.widgets.open.corner_radius = pill_radius;
+
+        style.visuals.selection.bg_fill = ACCENT_PURPLE;
+        style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, GLINT_WHITE);
         ctx.set_style(style);
     }
 
@@ -255,7 +367,8 @@ impl KinaraApp {
         st.latest_face_rgb = None;
         st.recorded.clear();
         st.status = "Killed - All tasks halted".to_string();
-        st.logs.push("[Kinara] Killed all active capture & stream tasks.".to_string());
+        st.logs
+            .push("[Kinara] Killed all active capture & stream tasks.".to_string());
     }
 
     fn start_worker(&mut self) {
@@ -276,7 +389,7 @@ impl KinaraApp {
         let mp_face = self.mp_face;
         let hmr_model = self.hmr_model.clone();
         let device = self.device.clone();
-        let model_dir = PathBuf::from(&self.model_dir);
+        let model_dir = resolve_model_dir(&self.model_dir);
         let fps = sanitized_fps(self.fps);
         let filter_strength = self.filter_strength;
         let body_ik = self.body_ik;
@@ -291,18 +404,19 @@ impl KinaraApp {
         {
             let mut s = shared.lock().unwrap();
             s.running = true;
-            s.recorded.clear();
-            s.fps_actual = 0.0;
+            s.paused = false;
             s.status = "Initializing capture & models...".to_string();
         }
 
         self.worker_handle = Some(std::thread::spawn(move || {
+            let mut has_recorded = false;
             let res = (|| -> Result<()> {
                 let mut video = VideoInputSource::open(&input_src, Some(fps))?;
+                let motion_fps = video.source_fps.unwrap_or(fps);
                 let mut face_video = if face_src.is_empty() {
                     None
                 } else {
-                    Some(VideoInputSource::open(&face_src, Some(fps))?)
+                    Some(VideoInputSource::open(&face_src, Some(motion_fps))?)
                 };
 
                 let is_synthetic = input_src.starts_with("synthetic:");
@@ -333,7 +447,12 @@ impl KinaraApp {
                 };
 
                 let mut server = if stream_on {
-                    Some(BlenderStreamServer::bind(stream_port, &rig, "Kinara Actor", fps)?)
+                    Some(BlenderStreamServer::bind(
+                        stream_port,
+                        &rig,
+                        "Kinara Actor",
+                        motion_fps,
+                    )?)
                 } else {
                     None
                 };
@@ -341,6 +460,8 @@ impl KinaraApp {
                 let mut filters: HashMap<u64, PoseTemporalFilter> = HashMap::new();
                 let mut foot_locks: HashMap<u64, LiveFootLock> = HashMap::new();
                 let mut frame_idx = 0usize;
+                let mut last_face = None;
+                let mut recorded_actor = None;
 
                 while stop.load(Ordering::SeqCst) == 0 {
                     while pause.load(Ordering::SeqCst) && stop.load(Ordering::SeqCst) == 0 {
@@ -353,11 +474,16 @@ impl KinaraApp {
                     let Some(rgb) = video.read_frame()? else {
                         break;
                     };
-                    let ts = frame_idx as f64 / fps;
+                    let ts = frame_idx as f64 / motion_fps;
                     let mut people = if let Some(ref mut sess) = session {
                         sess.infer_people(&rgb, &rig, frame_idx, ts, body_ik, hand_ik, max_people)?
                     } else {
-                        let mut f = PoseFrame::neutral(&rig, frame_idx, ts, Vec3::new(0.0, rig.rest[0].y, 0.0));
+                        let mut f = PoseFrame::neutral(
+                            &rig,
+                            frame_idx,
+                            ts,
+                            Vec3::new(0.0, rig.rest[0].y, 0.0),
+                        );
                         let ph = (ts as f32 * 2.5).sin();
                         f.local_rotations[16] = Mat3::from_rotation_z(-0.35 + 0.25 * ph);
                         f.local_rotations[17] = Mat3::from_rotation_z(0.35 - 0.25 * ph);
@@ -365,20 +491,38 @@ impl KinaraApp {
                         vec![(1, f)]
                     };
 
+                    if recorded_actor.is_none() {
+                        recorded_actor = people.first().map(|(id, _)| *id);
+                    }
                     let mut latest_face_rgb = None;
                     if let Some(ref mut fv) = face_video {
-                        if let Some(face_rgb) = fv.read_frame()? {
-                            if let Some(ref mut ft) = face_tracker {
-                                if let Some((lms, shapes)) = ft.detect(&face_rgb, None)? {
-                                    if let Some((_, primary)) = people.first_mut() {
-                                        apply_head_from_facemesh(&lms, &rig, primary);
-                                        apply_face_bones_from_blendshapes(&shapes, &rig, primary);
-                                        primary.face_landmarks = Some(lms);
-                                        primary.face_blendshapes = Some(shapes);
-                                    }
+                        let face_fps = fv
+                            .source_fps
+                            .filter(|f| f.is_finite() && *f > 0.0)
+                            .unwrap_or(motion_fps);
+                        let face_dt = 1.0 / face_fps;
+                        let frame_due = fv.current_index as f64 * face_dt <= ts + 0.5 * face_dt;
+                        if frame_due {
+                            let face_rgb = fv.read_frame_until(ts, face_fps)?;
+                            if let (Some(ft), Some(rgb)) = (&mut face_tracker, &face_rgb) {
+                                if let Some(sample) = ft.detect(rgb, None)? {
+                                    last_face = Some((ts, sample));
                                 }
                             }
-                            latest_face_rgb = Some(face_rgb);
+                            latest_face_rgb = face_rgb;
+                        }
+                        if let Some((_, (lms, shapes))) =
+                            last_face.as_ref().filter(|(t, _)| ts - t <= 0.2)
+                        {
+                            if let Some((_, primary)) = people
+                                .iter_mut()
+                                .find(|(id, _)| Some(*id) == recorded_actor)
+                            {
+                                // A separate, uncalibrated camera drives expressions only.
+                                apply_face_bones_from_blendshapes(shapes, &rig, primary);
+                                primary.face_landmarks = Some(lms.clone());
+                                primary.face_blendshapes = Some(shapes.clone());
+                            }
                         }
                     }
 
@@ -401,8 +545,9 @@ impl KinaraApp {
                         srv.broadcast_actors(&batch);
                     }
 
-                    if !input_src.starts_with("camera:") {
-                        let target_dt = std::time::Duration::from_secs_f64(1.0 / fps);
+                    let preview_fps = fps.min(motion_fps);
+                    if !is_camera_source(&input_src) {
+                        let target_dt = std::time::Duration::from_secs_f64(1.0 / preview_fps);
                         if let Some(rem) = target_dt.checked_sub(t0.elapsed()) {
                             std::thread::sleep(rem);
                         }
@@ -412,16 +557,34 @@ impl KinaraApp {
                     if stop.load(Ordering::SeqCst) != 0 {
                         break;
                     }
-                    {
+                    let ui_ctx = {
                         let mut st = shared.lock().unwrap();
+                        if let Some((_, primary)) =
+                            people.iter().find(|(id, _)| Some(*id) == recorded_actor)
+                        {
+                            if !has_recorded {
+                                // Preserve the previous take if opening a backend or obtaining
+                                // the first pose fails (e.g. a missing HMR environment).
+                                st.recorded.clear();
+                                st.export_fps = motion_fps;
+                                st.recorded_backend = if is_synthetic {
+                                    "synthetic".to_owned()
+                                } else {
+                                    backend_str.clone()
+                                };
+                                st.latest_face_rgb = None;
+                                st.clear_face_tex = face_video.is_none();
+                                has_recorded = true;
+                            }
+                            st.recorded.push(primary.clone());
+                        }
                         st.latest_rgb = Some(rgb);
                         if latest_face_rgb.is_some() {
                             st.latest_face_rgb = latest_face_rgb;
-                        }
-                        if let Some((_, primary)) = people.first() {
-                            st.recorded.push(primary.clone());
+                            st.clear_face_tex = false;
                         }
                         st.latest_poses = people;
+                        st.live_playhead_sec = Some(ts);
                         st.fps_actual = 1.0 / dt;
                         st.status = format!(
                             "Live - frame {} - {} actor(s) - {:.1} fps",
@@ -429,6 +592,10 @@ impl KinaraApp {
                             st.latest_poses.len(),
                             st.fps_actual
                         );
+                        st.ui_ctx.clone()
+                    };
+                    if let Some(ctx) = ui_ctx {
+                        ctx.request_repaint();
                     }
                     frame_idx += 1;
                 }
@@ -445,14 +612,27 @@ impl KinaraApp {
                 Ok(())
             })();
 
-            let mut st = shared.lock().unwrap();
-            st.running = false;
-            st.paused = false;
-            if stop.load(Ordering::SeqCst) != 2 {
-                st.status = match res {
-                    Ok(()) => format!("Finished - {} frame(s) buffered", st.recorded.len()),
-                    Err(e) => format!("Error: {e}"),
-                };
+            let ui_ctx = {
+                let mut st = shared.lock().unwrap();
+                st.running = false;
+                st.paused = false;
+                if stop.load(Ordering::SeqCst) != 2 {
+                    st.status = match res {
+                        Ok(()) if has_recorded => {
+                            format!("Finished - {} frame(s) (buffered)", st.recorded.len())
+                        }
+                        Ok(()) => "No new poses recorded; previous take kept".to_owned(),
+                        Err(e) => {
+                            let msg = format!("Error: {e:#}");
+                            st.logs.push(format!("[Capture] {msg}"));
+                            msg
+                        }
+                    };
+                }
+                st.ui_ctx.clone()
+            };
+            if let Some(ctx) = ui_ctx {
+                ctx.request_repaint();
             }
         }));
     }
@@ -470,25 +650,44 @@ impl KinaraApp {
     }
 
     fn export_recorded(&self) -> String {
-        let frames = {
+        let (frames, export_fps, backend) = {
             let st = self.shared.lock().unwrap();
             if st.recorded.is_empty() {
                 return "No frames recorded yet.".to_string();
             }
-            st.recorded.clone()
+            let ef = if st.export_fps.is_finite() && st.export_fps > 0.0 {
+                st.export_fps
+            } else {
+                sanitized_fps(self.fps)
+            };
+            (st.recorded.clone(), ef, st.recorded_backend.clone())
         };
         let path = PathBuf::from(&self.export_path);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return format!(
+                "Output exists: {}. Choose a new export path.",
+                path.display()
+            );
+        }
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let fps = sanitized_fps(self.fps);
         let res = match ext.as_str() {
-            "fbx" => export_to_fbx_with_options(&path, &self.rig, &frames, fps, self.fbx_options()),
-            "bvh" => export_to_bvh(&path, &self.rig, &frames, fps),
-            "json" => CanonicalClip::from_frames(&self.rig, &frames, fps, &self.backend).save_json(&path),
-            _ => Err(anyhow::anyhow!("Unsupported extension '.{ext}' (use .fbx, .bvh, or .json)")),
+            "fbx" => export_to_fbx_with_options(
+                &path,
+                &self.rig,
+                &frames,
+                export_fps,
+                self.fbx_options(),
+            ),
+            "bvh" => export_to_bvh(&path, &self.rig, &frames, export_fps),
+            "json" => CanonicalClip::from_frames(&self.rig, &frames, export_fps, &backend)
+                .save_json(&path),
+            _ => Err(anyhow::anyhow!(
+                "Unsupported extension '.{ext}' (use .fbx, .bvh, or .json)"
+            )),
         };
         match res {
             Ok(()) => format!("Exported {} frames -> {}", frames.len(), path.display()),
@@ -497,17 +696,26 @@ impl KinaraApp {
     }
 
     fn fetch_models_bg(&self, preset: String) {
-        let dir = PathBuf::from(&self.model_dir);
+        let dir = resolve_model_dir(&self.model_dir);
         let mp_pose = self.mp_pose.clone();
         let hmr_model = self.hmr_model.clone();
         let shared = Arc::clone(&self.shared);
-        shared.lock().unwrap().logs.push(format!("[Models] Fetching preset '{preset}' into {}...", dir.display()));
+        shared.lock().unwrap().logs.push(format!(
+            "[Models] Fetching preset '{preset}' into {}...",
+            dir.display()
+        ));
         std::thread::spawn(move || {
             let res = (|| -> Result<usize> {
                 let mut count = 0usize;
                 let p = preset.trim().to_ascii_lowercase();
                 if p == "rtmpose" || p == "all" {
-                    for id in [ModelId::YoloxTinyHumanArt, ModelId::YoloxCoco, ModelId::RtmposeWholebody, ModelId::RtmposeBody, ModelId::RtmposeHand] {
+                    for id in [
+                        ModelId::YoloxTinyHumanArt,
+                        ModelId::YoloxCoco,
+                        ModelId::RtmposeWholebody,
+                        ModelId::RtmposeBody,
+                        ModelId::RtmposeHand,
+                    ] {
                         ensure_model(&dir, id)?;
                         count += 1;
                     }
@@ -518,20 +726,29 @@ impl KinaraApp {
                         "heavy" => ModelId::MpPoseHeavy,
                         _ => ModelId::MpPoseFull,
                     };
-                    for id in [ModelId::MpPersonDet, pose_id, ModelId::MpPalmDet, ModelId::MpHand, ModelId::MpFaceDet, ModelId::MpFaceMesh] {
+                    for id in [
+                        ModelId::MpPersonDet,
+                        pose_id,
+                        ModelId::MpPalmDet,
+                        ModelId::MpHand,
+                        ModelId::MpFaceDet,
+                        ModelId::MpFaceMesh,
+                    ] {
                         ensure_model(&dir, id)?;
                         count += 1;
                     }
                 }
                 if p == "hmr" || p == "all" {
-                    fetch_hmr_weights(HmrModel::parse(&hmr_model)?)?;
+                    fetch_hmr_weights_in(HmrModel::parse(&hmr_model)?, &dir)?;
                     count += 1;
                 }
                 Ok(count)
             })();
             let mut st = shared.lock().unwrap();
             match res {
-                Ok(n) => st.logs.push(format!("[Models] Ready ({n} model(s) verified).")),
+                Ok(n) => st
+                    .logs
+                    .push(format!("[Models] Ready ({n} model(s) verified).")),
                 Err(e) => st.logs.push(format!("[Models] Error: {e}")),
             }
         });
@@ -543,34 +760,80 @@ impl KinaraApp {
             return;
         }
         let cmd = tokens[0].to_ascii_lowercase();
-        let flag_start = if matches!(cmd.as_str(), "process" | "stream" | "set" | "fetch-models") { 1 } else { 0 };
+        let flag_start = if matches!(cmd.as_str(), "process" | "stream" | "set" | "fetch-models") {
+            1
+        } else {
+            0
+        };
         let mut start_after = matches!(cmd.as_str(), "process" | "stream" | "start");
         if cmd == "stream" {
             self.stream_blender = true;
         }
 
         if let Ok(f) = <TerminalFlags as clap::Parser>::try_parse_from(&tokens[flag_start..]) {
-            if let Some(v) = f.input { self.input_source = v; }
-            if let Some(v) = f.face_input { self.face_input_source = v; }
-            if let Some(v) = f.output { self.export_path = v; }
-            if let Some(v) = f.fps { self.fps = v.max(1.0); }
-            if let Some(v) = f.backend { self.backend = v; }
-            if let Some(v) = f.mediapipe_pose { self.mp_pose = v; }
-            if f.no_mediapipe_hand { self.mp_hand = false; }
-            if f.mediapipe_face { self.mp_face = true; }
-            if let Some(v) = f.hmr_model { self.hmr_model = v; }
-            if let Some(v) = f.device { self.device = v; }
-            if let Some(v) = f.model_dir { self.model_dir = v; }
-            if let Some(v) = f.filter_strength { self.filter_strength = v.clamp(1.0, 100.0); }
-            if let Some(v) = f.max_people { self.max_people = v.clamp(1, 16); }
-            if f.no_body_ik { self.body_ik = false; }
-            if f.no_hand_ik { self.hand_ik = false; }
-            if f.no_foot_lock { self.foot_lock = false; }
-            if let Some(v) = f.port { self.stream_port = v; }
-            if f.hold { self.hold_stream = true; }
-            if let Some(v) = f.rest_pose { self.rest_pose = v; }
-            if f.prepend_tpose { self.prepend_tpose = true; }
-            if let Some(v) = f.preset { self.fetch_preset = v; }
+            if let Some(v) = f.input {
+                self.input_source = v;
+            }
+            if let Some(v) = f.face_input {
+                self.face_input_source = v;
+            }
+            if let Some(v) = f.output {
+                self.export_path = v;
+            }
+            if let Some(v) = f.fps {
+                self.fps = v.max(1.0);
+            }
+            if let Some(v) = f.backend {
+                self.backend = v;
+            }
+            if let Some(v) = f.mediapipe_pose {
+                self.mp_pose = v;
+            }
+            if f.no_mediapipe_hand {
+                self.mp_hand = false;
+            }
+            if f.mediapipe_face {
+                self.mp_face = true;
+            }
+            if let Some(v) = f.hmr_model {
+                self.hmr_model = v;
+            }
+            if let Some(v) = f.device {
+                self.device = v;
+            }
+            if let Some(v) = f.model_dir {
+                self.model_dir = v;
+            }
+            if let Some(v) = f.filter_strength {
+                self.filter_strength = v.clamp(1.0, 100.0);
+            }
+            if let Some(v) = f.max_people {
+                self.max_people = v.clamp(1, 16);
+            }
+            if f.no_body_ik {
+                self.body_ik = false;
+            }
+            if f.no_hand_ik {
+                self.hand_ik = false;
+            }
+            if f.no_foot_lock {
+                self.foot_lock = false;
+            }
+            if let Some(v) = f.port {
+                self.stream_port = v;
+            }
+            if f.hold {
+                self.hold_stream = true;
+            }
+            if let Some(v) = f.rest_pose {
+                self.rest_pose = v;
+            }
+            if f.prepend_tpose {
+                self.prepend_tpose = true;
+            }
+            if let Some(v) = f.preset {
+                self.fetch_preset = v;
+            }
         }
 
         match cmd.as_str() {
@@ -593,7 +856,11 @@ impl KinaraApp {
             }
             "export" => {
                 let msg = self.export_recorded();
-                self.shared.lock().unwrap().logs.push(format!("[Export] {msg}"));
+                self.shared
+                    .lock()
+                    .unwrap()
+                    .logs
+                    .push(format!("[Export] {msg}"));
                 start_after = false;
             }
             "pause" => {
@@ -641,6 +908,8 @@ fn update_texture(
     name: &str,
     rgb: Option<RgbImage>,
 ) {
+    // Only overwrite when a new frame arrived; `latest_rgb.take()` yields `None` on
+    // intermediate UI repaints, so clearing here would make the feed flicker on and off.
     if let Some(img) = rgb {
         let size = [img.width() as usize, img.height() as usize];
         let color_img = egui::ColorImage::from_rgb(size, img.as_raw());
@@ -652,33 +921,132 @@ fn update_texture(
     }
 }
 
-impl eframe::App for KinaraApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+struct PanelEffectTargets<'a> {
+    wave: &'a mut WaveFieldEffect,
+    antigravity: &'a mut AntigravityEffect,
+    wave_opacity: f32,
+    antigravity_opacity: f32,
+    particle_count: usize,
+    full_height: bool,
+}
+
+fn finish_panel_effect(
+    ui: &egui::Ui,
+    slot: egui::layers::ShapeIdx,
+    bg_effect: BackgroundEffect,
+    shape: ParticleShape,
+    color_mode: ColorMode,
+    targets: PanelEffectTargets<'_>,
+) {
+    if bg_effect == BackgroundEffect::Off {
+        return;
+    }
+    let min_r = ui.min_rect();
+    let max_r = ui.max_rect();
+    let rect = egui::Rect::from_min_max(
+        min_r.min,
+        egui::pos2(
+            max_r.max.x.max(min_r.max.x),
+            if targets.full_height {
+                max_r.max.y.max(min_r.max.y)
+            } else {
+                min_r.max.y
+            },
+        ),
+    )
+    .expand2(egui::vec2(8.0, 4.0))
+    .intersect(ui.clip_rect());
+
+    let built = match bg_effect {
+        BackgroundEffect::Antigravity => {
+            let cfg = AntigravityConfig::kinara_panel(
+                targets.antigravity_opacity,
+                targets.particle_count,
+                shape,
+                color_mode,
+            );
+            targets.antigravity.build_shape(ui, rect, &cfg)
+        }
+        BackgroundEffect::WaveGlow => {
+            let cfg = WaveFieldConfig::kinara_purple_swell(targets.wave_opacity);
+            targets.wave.build_shape(ui, rect, &cfg)
+        }
+        BackgroundEffect::Off => None,
+    };
+    if let Some(built_shape) = built {
+        ui.painter().set(slot, built_shape);
+    }
+}
+
+impl KinaraApp {
+    fn render_ui(&mut self, ctx: &egui::Context) {
         self.apply_studio_theme(ctx);
 
-        let (running, paused, status, latest_rgb, latest_face_rgb, latest_poses, rec_len) = {
+        let (
+            running,
+            paused,
+            status,
+            latest_rgb,
+            latest_face_rgb,
+            clear_face_tex,
+            latest_poses,
+            rec_len,
+        ) = {
             let mut st = self.shared.lock().unwrap();
+            if st.ui_ctx.is_none() {
+                st.ui_ctx = Some(ctx.clone());
+            }
+            if let Some(t) = st.live_playhead_sec.take() {
+                self.timeline.playhead_sec = t;
+                self.latest_capture_sec = t;
+            }
+            let t = self.timeline.playhead_sec;
+            let scrubbed = if !st.running && t != self.latest_capture_sec {
+                let i = st.recorded.partition_point(|p| p.timestamp < t);
+                let before = i.checked_sub(1).and_then(|j| st.recorded.get(j));
+                let after = st.recorded.get(i);
+                match (before, after) {
+                    (Some(a), Some(b)) if t - a.timestamp > b.timestamp - t => Some(b),
+                    (a, b) => a.or(b),
+                }
+            } else {
+                None
+            };
+            let poses = scrubbed.map_or_else(|| st.latest_poses.clone(), |p| vec![(1, p.clone())]);
             (
                 st.running,
                 st.paused,
                 st.status.clone(),
                 st.latest_rgb.take(),
                 st.latest_face_rgb.take(),
-                st.latest_poses.clone(),
+                std::mem::take(&mut st.clear_face_tex),
+                poses,
                 st.recorded.len(),
             )
         };
 
         update_texture(ctx, &mut self.video_tex, "kinara_cam", latest_rgb);
+        if clear_face_tex && latest_face_rgb.is_none() {
+            self.face_tex = None;
+        }
         update_texture(ctx, &mut self.face_tex, "kinara_face_cam", latest_face_rgb);
 
         if running {
-            ctx.request_repaint();
+            let delay_ms = if paused { 100 } else { 33 };
+            ctx.request_repaint_after(std::time::Duration::from_millis(delay_ms));
         }
 
         egui::TopBottomPanel::top("kinara_header").show(ctx, |ui| {
+            let header_slot = ui.painter().add(egui::Shape::Noop);
             egui::menu::bar(ui, |ui| {
-                ui.strong(egui::RichText::new("Kinara").size(15.0).color(egui::Color32::from_rgb(96, 195, 255)));
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(26, 24, 62))
+                    .stroke(egui::Stroke::new(1.0_f32, ACCENT_PURPLE))
+                    .corner_radius(12.0)
+                    .inner_margin(egui::Margin::symmetric(10, 2))
+                    .show(ui, |ui| {
+                        ui.strong(egui::RichText::new("Kinara").size(14.5).color(GLINT_WHITE));
+                    });
                 ui.separator();
 
                 ui.menu_button("File", |ui| {
@@ -714,6 +1082,35 @@ impl eframe::App for KinaraApp {
                     ui.checkbox(&mut self.show_terminal, "Terminal");
                     ui.separator();
                     ui.checkbox(&mut self.viewport_cam.show_bones, "3D Skeleton Overlay");
+                    ui.menu_button("Background Effect", |ui| {
+                        ui.radio_value(
+                            &mut self.bg_effect,
+                            BackgroundEffect::Antigravity,
+                            "Antigravity (Particles)",
+                        );
+                        ui.radio_value(
+                            &mut self.bg_effect,
+                            BackgroundEffect::WaveGlow,
+                            "Wave Glow (MicroSlats)",
+                        );
+                        ui.radio_value(&mut self.bg_effect, BackgroundEffect::Off, "Off");
+                        if self.bg_effect == BackgroundEffect::Antigravity {
+                            ui.separator();
+                            ui.label(egui::RichText::new("Particle Shape").small().strong());
+                            for shape in ParticleShape::ALL {
+                                ui.radio_value(&mut self.antigravity_shape, shape, shape.label());
+                            }
+                            ui.separator();
+                            ui.label(egui::RichText::new("Color Mode").small().strong());
+                            for mode in ColorMode::ALL {
+                                ui.radio_value(
+                                    &mut self.antigravity_color_mode,
+                                    mode,
+                                    mode.label(),
+                                );
+                            }
+                        }
+                    });
                     if ui.button("Reset 3D Camera").clicked() {
                         self.viewport_cam = ViewportCamera {
                             show_bones: self.viewport_cam.show_bones,
@@ -722,10 +1119,8 @@ impl eframe::App for KinaraApp {
                         ui.close_menu();
                     }
                     if ui.button("Reload Mannequin").clicked() {
-                        self.mannequin = MannequinMesh::load_from_fbx(
-                            std::path::Path::new("assets/dummy.fbx"),
-                            &self.rig,
-                        );
+                        let dummy_path = resolve_studio_path("assets/dummy.fbx");
+                        self.mannequin = MannequinMesh::load_from_fbx(&dummy_path, &self.rig);
                         if let Ok(mut st) = self.shared.lock() {
                             st.logs.push(if self.mannequin.is_some() {
                                 "[Kinara] Reloaded assets/dummy.fbx.".to_string()
@@ -738,7 +1133,11 @@ impl eframe::App for KinaraApp {
                 });
 
                 ui.menu_button("Terminal", |ui| {
-                    let label = if self.show_terminal { "Hide Terminal" } else { "Open Terminal" };
+                    let label = if self.show_terminal {
+                        "Hide Terminal"
+                    } else {
+                        "Open Terminal"
+                    };
                     if ui.button(label).clicked() {
                         self.show_terminal = !self.show_terminal;
                         ui.close_menu();
@@ -779,99 +1178,147 @@ impl eframe::App for KinaraApp {
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let pill_color = if running {
-                        egui::Color32::from_rgb(28, 110, 195)
-                    } else {
-                        egui::Color32::from_rgb(22, 42, 78)
-                    };
+                    let max_pill_w = (ui.available_width() - 12.0).max(80.0);
+                    let (pill_color, pill_stroke) =
+                        if status.starts_with("Error") || status.starts_with("Killed") {
+                            (
+                                egui::Color32::from_rgb(165, 45, 60),
+                                egui::Color32::from_rgb(240, 120, 135),
+                            )
+                        } else if running {
+                            (ACCENT_PURPLE, GLINT_WHITE)
+                        } else if status.starts_with("Finished") {
+                            (
+                                egui::Color32::from_rgb(22, 115, 92),
+                                egui::Color32::from_rgb(120, 235, 195),
+                            )
+                        } else {
+                            (egui::Color32::from_rgb(24, 28, 64), ACCENT_PURPLE)
+                        };
                     egui::Frame::new()
                         .fill(pill_color)
-                        .corner_radius(10.0)
-                        .inner_margin(egui::Margin::symmetric(10, 2))
+                        .stroke(egui::Stroke::new(1.0_f32, pill_stroke))
+                        .corner_radius(14.0)
+                        .inner_margin(egui::Margin::symmetric(12, 3))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new(&status).size(12.0).color(egui::Color32::WHITE));
+                            ui.set_max_width((max_pill_w - 26.0).max(60.0));
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&status).size(12.0).color(GLINT_WHITE),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&status);
                         });
                 });
             });
+            finish_panel_effect(
+                ui,
+                header_slot,
+                self.bg_effect,
+                self.antigravity_shape,
+                self.antigravity_color_mode,
+                PanelEffectTargets {
+                    wave: &mut self.header_wave,
+                    antigravity: &mut self.header_antigravity,
+                    wave_opacity: 0.38,
+                    antigravity_opacity: 0.55,
+                    particle_count: 140,
+                    full_height: false,
+                },
+            );
         });
 
         if self.show_controls {
             egui::SidePanel::left("kinara_controls").min_width(280.0).show(ctx, |ui| {
+            let controls_slot = ui.painter().add(egui::Shape::Noop);
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.label(egui::RichText::new("CAPTURE SOURCES").small().strong().color(egui::Color32::from_rgb(130, 150, 175)));
-                ui.label("Body Camera / Video");
-                ui.text_edit_singleline(&mut self.input_source);
-                ui.label("Face Closeup Source (optional)");
-                ui.text_edit_singleline(&mut self.face_input_source);
+                ui.label(egui::RichText::new("CAPTURE SOURCES").small().strong().color(ACCENT_PURPLE_SOFT));
+                ui.add_enabled_ui(!running, |ui| {
+                    ui.label("Body Camera / Video");
+                    ui.text_edit_singleline(&mut self.input_source)
+                        .on_hover_text(&self.input_source);
+                    ui.label("Face Closeup Source (optional)");
+                    ui.text_edit_singleline(&mut self.face_input_source)
+                        .on_hover_text(&self.face_input_source);
+                });
                 ui.separator();
 
-                ui.label(egui::RichText::new("SOLVER & BACKEND").small().strong().color(egui::Color32::from_rgb(130, 150, 175)));
-                ui.horizontal(|ui| {
-                    ui.label("Backend:");
-                    egui::ComboBox::from_id_salt("backend_cb")
-                        .selected_text(&self.backend)
-                        .show_ui(ui, |ui| {
-                            for b in ["rtmpose", "rtmpose-body", "mediapipe", "hmr"] {
-                                ui.selectable_value(&mut self.backend, b.to_string(), b);
-                            }
-                        });
-                });
-
-                if self.backend == "mediapipe" {
+                ui.label(egui::RichText::new("SOLVER & BACKEND").small().strong().color(ACCENT_PURPLE_SOFT));
+                ui.add_enabled_ui(!running, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("MP Pose:");
-                        egui::ComboBox::from_id_salt("mp_pose_cb")
-                            .selected_text(&self.mp_pose)
+                        ui.label("Backend:");
+                        egui::ComboBox::from_id_salt("backend_cb")
+                            .selected_text(&self.backend)
                             .show_ui(ui, |ui| {
-                                for p in ["lite", "full", "heavy"] {
-                                    ui.selectable_value(&mut self.mp_pose, p.to_string(), p);
+                                for b in ["rtmpose", "rtmpose-body", "mediapipe", "hmr"] {
+                                    ui.selectable_value(&mut self.backend, b.to_string(), b);
                                 }
                             });
                     });
-                    ui.checkbox(&mut self.mp_hand, "MediaPipe Hands 3D");
-                    ui.checkbox(&mut self.mp_face, "MediaPipe FaceMesh 478");
-                } else if self.backend == "hmr" {
+
+                    if self.backend == "mediapipe" {
+                        ui.horizontal(|ui| {
+                            ui.label("MP Pose:");
+                            egui::ComboBox::from_id_salt("mp_pose_cb")
+                                .selected_text(&self.mp_pose)
+                                .show_ui(ui, |ui| {
+                                    for p in ["lite", "full", "heavy"] {
+                                        ui.selectable_value(&mut self.mp_pose, p.to_string(), p);
+                                    }
+                                });
+                        });
+                        ui.checkbox(&mut self.mp_hand, "MediaPipe Hands 3D");
+                        ui.checkbox(&mut self.mp_face, "MediaPipe FaceMesh 478");
+                    } else if self.backend == "hmr" {
+                        ui.horizontal(|ui| {
+                            ui.label("HMR Model:");
+                            egui::ComboBox::from_id_salt("hmr_cb")
+                                .selected_text(&self.hmr_model)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.hmr_model, "pear".to_owned(), "PEAR");
+                                });
+                        });
+                        ui.small("Requires an external PEAR checkout, CUDA PyTorch and model weights.")
+                            .on_hover_text("See docs/verification.md. RTMPose and MediaPipe work without HMR setup.");
+                    }
+
                     ui.horizontal(|ui| {
-                        ui.label("HMR Model:");
-                        egui::ComboBox::from_id_salt("hmr_cb")
-                            .selected_text(&self.hmr_model)
+                        ui.label("Device:");
+                        egui::ComboBox::from_id_salt("dev_cb")
+                            .selected_text(&self.device)
                             .show_ui(ui, |ui| {
-                                for m in ["pear", "exmr", "flowhmr", "gvhmr", "gemx", "prompthmr"] {
-                                    ui.selectable_value(&mut self.hmr_model, m.to_string(), m);
+                                for d in ["auto", "directml", "cuda", "cpu"] {
+                                    ui.selectable_value(&mut self.device, d.to_string(), d);
                                 }
                             });
                     });
-                }
-
-                ui.horizontal(|ui| {
-                    ui.label("Device:");
-                    egui::ComboBox::from_id_salt("dev_cb")
-                        .selected_text(&self.device)
-                        .show_ui(ui, |ui| {
-                            for d in ["auto", "directml", "cuda", "cpu"] {
-                                ui.selectable_value(&mut self.device, d.to_string(), d);
-                            }
-                        });
                 });
-
-                ui.add(egui::Slider::new(&mut self.fps, 1.0..=120.0).text("FPS"));
-                ui.add(egui::Slider::new(&mut self.filter_strength, 1.0..=100.0).text("Filter"));
-                ui.checkbox(&mut self.body_ik, "Hinge Constraints");
-                ui.checkbox(&mut self.hand_ik, "Hand / Finger Solver");
-                ui.checkbox(&mut self.foot_lock, "Live Foot Lock");
-                ui.checkbox(&mut self.stream_blender, "Blender Stream");
-                if self.stream_blender {
-                    ui.horizontal(|ui| {
-                        ui.label("Port:");
-                        ui.add(egui::DragValue::new(&mut self.stream_port).range(1024..=65535));
-                        ui.checkbox(&mut self.hold_stream, "Hold");
-                    });
+                if running {
+                    ui.label(egui::RichText::new("Stop capture to switch backend or sources.").small().color(egui::Color32::from_rgb(175, 175, 210)));
                 }
-                ui.add(egui::Slider::new(&mut self.max_people, 1..=16).text("Max Actors"));
 
-                ui.horizontal(|ui| {
-                    ui.label("Models:");
-                    ui.text_edit_singleline(&mut self.model_dir);
+                ui.add_enabled_ui(!running, |ui| {
+                    ui.add(egui::Slider::new(&mut self.fps, 1.0..=120.0).text("Preview FPS"))
+                        .on_hover_text("Maximum file preview speed and fallback capture rate. Pre-recorded videos use native FPS for motion timestamps & export when known.");
+                    ui.add(egui::Slider::new(&mut self.filter_strength, 1.0..=100.0).text("Filter"));
+                    ui.checkbox(&mut self.body_ik, "Hinge Constraints");
+                    ui.checkbox(&mut self.hand_ik, "Hand / Finger Solver");
+                    ui.checkbox(&mut self.foot_lock, "Live Foot Lock");
+                    ui.checkbox(&mut self.stream_blender, "Blender Stream");
+                    if self.stream_blender {
+                        ui.horizontal(|ui| {
+                            ui.label("Port:");
+                            ui.add(egui::DragValue::new(&mut self.stream_port).range(1024..=65535));
+                            ui.checkbox(&mut self.hold_stream, "Hold");
+                        });
+                    }
+                    ui.add(egui::Slider::new(&mut self.max_people, 1..=16).text("Max Actors"));
+
+                    ui.horizontal(|ui| {
+                        ui.label("Models:");
+                        ui.text_edit_singleline(&mut self.model_dir);
+                    });
                 });
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("fetch_cb")
@@ -888,35 +1335,43 @@ impl eframe::App for KinaraApp {
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if !running {
-                        let btn = egui::Button::new("Start Capture").fill(egui::Color32::from_rgb(35, 130, 185));
-                        if ui.add(btn).clicked() {
-                            self.start_worker();
+                    let start_btn = egui::Button::new(
+                        egui::RichText::new("Start Capture").color(GLINT_WHITE),
+                    )
+                    .fill(ACCENT_PURPLE)
+                    .corner_radius(14.0);
+                    if ui.add_enabled(!running, start_btn).clicked() {
+                        self.start_worker();
+                    }
+                    let p_lbl = if paused { "Resume" } else { "Pause" };
+                    if ui
+                        .add_enabled(running, egui::Button::new(p_lbl).corner_radius(14.0))
+                        .clicked()
+                    {
+                        let next = !paused;
+                        self.pause_flag.store(next, Ordering::SeqCst);
+                        let mut st = self.shared.lock().unwrap();
+                        st.paused = next;
+                        if next {
+                            st.status = "Paused".to_string();
                         }
-                    } else {
-                        let p_lbl = if paused { "Resume" } else { "Pause" };
-                        if ui.button(p_lbl).clicked() {
-                            let next = !paused;
-                            self.pause_flag.store(next, Ordering::SeqCst);
-                            let mut st = self.shared.lock().unwrap();
-                            st.paused = next;
-                            if next {
-                                st.status = "Paused".to_string();
-                            }
-                        }
-                        let stop_btn = egui::Button::new("Stop").fill(egui::Color32::from_rgb(42, 85, 145));
-                        if ui.add(stop_btn).clicked() {
-                            self.stop_state.store(1, Ordering::SeqCst);
-                        }
-                        let kill_btn = egui::Button::new("Kill").fill(egui::Color32::from_rgb(165, 45, 60));
-                        if ui.add(kill_btn).clicked() {
-                            self.kill_all();
-                        }
+                    }
+                    let stop_btn = egui::Button::new(egui::RichText::new("Stop").color(GLINT_WHITE))
+                        .fill(ACCENT_PURPLE_DEEP)
+                        .corner_radius(14.0);
+                    if ui.add_enabled(running, stop_btn).clicked() {
+                        self.stop_state.store(1, Ordering::SeqCst);
+                    }
+                    let kill_btn = egui::Button::new(egui::RichText::new("Kill").color(GLINT_WHITE))
+                        .fill(egui::Color32::from_rgb(165, 45, 60))
+                        .corner_radius(14.0);
+                    if ui.add_enabled(running, kill_btn).clicked() {
+                        self.kill_all();
                     }
                 });
 
                 ui.separator();
-                ui.label(egui::RichText::new(format!("EXPORT ({rec_len} FRAMES)")).small().strong().color(egui::Color32::from_rgb(130, 150, 175)));
+                ui.label(egui::RichText::new(format!("EXPORT ({rec_len} FRAMES)")).small().strong().color(ACCENT_PURPLE_SOFT));
                 ui.text_edit_singleline(&mut self.export_path);
                 ui.horizontal(|ui| {
                     ui.label("Rest Pose:");
@@ -929,7 +1384,10 @@ impl eframe::App for KinaraApp {
                         });
                     ui.checkbox(&mut self.prepend_tpose, "Prepend T");
                 });
-                if ui.button("Save (.fbx / .bvh / .json)").clicked() {
+                let save_btn = egui::Button::new("Save (.fbx / .bvh / .json)")
+                    .stroke(egui::Stroke::new(1.0_f32, ACCENT_PURPLE))
+                    .corner_radius(14.0);
+                if ui.add(save_btn).clicked() {
                     let msg = self.export_recorded();
                     self.shared.lock().unwrap().status = msg;
                 }
@@ -937,13 +1395,32 @@ impl eframe::App for KinaraApp {
                 if let Some((_, primary)) = latest_poses.first() {
                     if let Some(ref shapes) = primary.face_blendshapes {
                         ui.separator();
-                        ui.label(egui::RichText::new("FACE EXPRESSIONS").small().strong().color(egui::Color32::from_rgb(110, 185, 255)));
+                        ui.label(egui::RichText::new("FACE EXPRESSIONS").small().strong().color(ACCENT_PURPLE_SOFT));
                         for (name, val) in shapes.iter().filter(|(_, v)| *v > 0.05).take(8) {
-                            ui.add(egui::ProgressBar::new(*val).text(format!("{name}: {:.0}%", val * 100.0)));
+                            ui.add(
+                                egui::ProgressBar::new(*val)
+                                    .fill(ACCENT_PURPLE)
+                                    .text(format!("{name}: {:.0}%", val * 100.0)),
+                            );
                         }
                     }
                 }
             });
+            finish_panel_effect(
+                ui,
+                controls_slot,
+                self.bg_effect,
+                self.antigravity_shape,
+                self.antigravity_color_mode,
+                PanelEffectTargets {
+                    wave: &mut self.controls_wave,
+                    antigravity: &mut self.controls_antigravity,
+                    wave_opacity: 0.34,
+                    antigravity_opacity: 0.52,
+                    particle_count: 360,
+                    full_height: true,
+                },
+            );
             });
         }
 
@@ -952,6 +1429,7 @@ impl eframe::App for KinaraApp {
                 .resizable(true)
                 .min_height(110.0)
                 .show(ctx, |ui| {
+                    let terminal_slot = ui.painter().add(egui::Shape::Noop);
                     ui.horizontal(|ui| {
                         ui.strong("TERMINAL");
                         if ui.small_button("Clear").clicked() {
@@ -962,11 +1440,14 @@ impl eframe::App for KinaraApp {
                         }
                     });
                     let logs = self.shared.lock().unwrap().logs.clone();
-                    egui::ScrollArea::vertical().max_height(80.0).stick_to_bottom(true).show(ui, |ui| {
-                        for line in &logs {
-                            ui.monospace(egui::RichText::new(line).size(11.5));
-                        }
-                    });
+                    egui::ScrollArea::vertical()
+                        .max_height(80.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for line in &logs {
+                                ui.monospace(egui::RichText::new(line).size(11.5));
+                            }
+                        });
                     ui.horizontal(|ui| {
                         ui.monospace(">");
                         let resp = ui.text_edit_singleline(&mut self.terminal_input);
@@ -979,6 +1460,21 @@ impl eframe::App for KinaraApp {
                             }
                         }
                     });
+                    finish_panel_effect(
+                        ui,
+                        terminal_slot,
+                        self.bg_effect,
+                        self.antigravity_shape,
+                        self.antigravity_color_mode,
+                        PanelEffectTargets {
+                            wave: &mut self.terminal_wave,
+                            antigravity: &mut self.terminal_antigravity,
+                            wave_opacity: 0.32,
+                            antigravity_opacity: 0.48,
+                            particle_count: 200,
+                            full_height: false,
+                        },
+                    );
                 });
         }
 
@@ -987,7 +1483,23 @@ impl eframe::App for KinaraApp {
                 .resizable(true)
                 .min_height(145.0)
                 .show(ctx, |ui| {
+                    let timeline_slot = ui.painter().add(egui::Shape::Noop);
                     draw_timeline(ui, &mut self.timeline);
+                    finish_panel_effect(
+                        ui,
+                        timeline_slot,
+                        self.bg_effect,
+                        self.antigravity_shape,
+                        self.antigravity_color_mode,
+                        PanelEffectTargets {
+                            wave: &mut self.timeline_wave,
+                            antigravity: &mut self.timeline_antigravity,
+                            wave_opacity: 0.42,
+                            antigravity_opacity: 0.62,
+                            particle_count: 380,
+                            full_height: true,
+                        },
+                    );
                 });
         }
 
@@ -1009,53 +1521,122 @@ impl eframe::App for KinaraApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             let avail = ui.available_size();
             let half_w = (avail.x * 0.42 - 8.0).max(160.0);
-            let right_w = (avail.x - half_w - 16.0).max(220.0);
 
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label("Body Camera Feed");
-                    let body_h = (if self.face_tex.is_some() { avail.y * 0.55 } else { avail.y - 36.0 }).max(1.0);
-                    if let Some(ref tex) = self.video_tex {
-                        let tsize = tex.size_vec2();
-                        let scale = (half_w / tsize.x).min(body_h / tsize.y).min(1.0);
-                        ui.image((tex.id(), tsize * scale));
-                    } else {
-                        ui.label("Drop a video onto the timeline below.");
-                    }
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(half_w, avail.y),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(half_w);
+                        ui.label("Body Camera Feed");
+                        let body_h = (if self.face_tex.is_some() {
+                            avail.y * 0.55
+                        } else {
+                            avail.y - 36.0
+                        })
+                        .max(1.0);
+                        if let Some(ref tex) = self.video_tex {
+                            let tsize = tex.size_vec2();
+                            let scale = (half_w / tsize.x).min(body_h / tsize.y).min(1.0);
+                            ui.image((tex.id(), tsize * scale));
+                        } else {
+                            let box_size = egui::vec2(half_w, body_h.max(80.0));
+                            let (rect, _) =
+                                ui.allocate_exact_size(box_size, egui::Sense::hover());
+                            let painter = ui.painter_at(rect);
+                            painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(8, 15, 30));
+                            if self.bg_effect == BackgroundEffect::Antigravity {
+                                let cfg = AntigravityConfig::kinara_panel(
+                                    0.85,
+                                    450,
+                                    self.antigravity_shape,
+                                    self.antigravity_color_mode,
+                                );
+                                self.feed_antigravity
+                                    .draw(ui, &painter, rect, &cfg, None);
+                            }
+                            painter.rect_stroke(
+                                rect,
+                                8.0,
+                                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 58, 104)),
+                                egui::StrokeKind::Inside,
+                            );
+                            let msg = "Drop a video onto the timeline below.";
+                            let pill_w = (rect.width() - 24.0).clamp(80.0, 276.0);
+                            let pill = egui::Rect::from_center_size(
+                                rect.center(),
+                                egui::vec2(pill_w, 34.0),
+                            );
+                            painter.rect_filled(
+                                pill,
+                                17.0,
+                                egui::Color32::from_rgba_unmultiplied(15, 24, 48, 235),
+                            );
+                            painter.rect_stroke(
+                                pill,
+                                17.0,
+                                egui::Stroke::new(1.2_f32, ACCENT_PURPLE),
+                                egui::StrokeKind::Inside,
+                            );
+                            painter.text(
+                                pill.center(),
+                                egui::Align2::CENTER_CENTER,
+                                msg,
+                                egui::FontId::proportional(13.0),
+                                GLINT_WHITE,
+                            );
+                        }
 
-                    if let Some(ref ftex) = self.face_tex {
-                        ui.separator();
-                        ui.label("Face Closeup Feed");
-                        let tsize = ftex.size_vec2();
-                        let scale = (half_w / tsize.x).min((avail.y * 0.35).max(1.0) / tsize.y).min(1.0);
-                        ui.image((ftex.id(), tsize * scale));
-                    }
-                });
+                        if let Some(ref ftex) = self.face_tex {
+                            ui.separator();
+                            ui.label("Face Closeup Feed");
+                            let tsize = ftex.size_vec2();
+                            let scale =
+                                (half_w / tsize.x).min((avail.y * 0.35).max(1.0) / tsize.y).min(1.0);
+                            ui.image((ftex.id(), tsize * scale));
+                        }
+                    },
+                );
 
                 ui.separator();
 
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("3D Figurine Viewport (Drag: Orbit | Right/Mid Drag: Pan | Scroll: Zoom)");
-                        ui.checkbox(&mut self.viewport_cam.show_bones, "Bones");
-                        if ui.small_button("Reset").clicked() {
-                            self.viewport_cam = ViewportCamera {
-                                show_bones: self.viewport_cam.show_bones,
-                                ..Default::default()
-                            };
-                        }
-                    });
-                    draw_3d_viewport(
-                        ui,
-                        &mut self.viewport_cam,
-                        &self.rig,
-                        self.mannequin.as_ref(),
-                        &latest_poses,
-                        egui::vec2(right_w, (avail.y - 36.0).max(200.0)),
-                    );
-                });
+                let right_w = ui.available_width().max(220.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(right_w, avail.y),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(right_w);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                "3D Figurine Viewport (Drag: Orbit | Right/Mid Drag: Pan | Scroll: Zoom)",
+                            );
+                            ui.checkbox(&mut self.viewport_cam.show_bones, "Bones");
+                            if ui.small_button("Reset").clicked() {
+                                self.viewport_cam = ViewportCamera {
+                                    show_bones: self.viewport_cam.show_bones,
+                                    ..Default::default()
+                                };
+                            }
+                        });
+                        let vp_h = ui.available_height().max(120.0);
+                        draw_3d_viewport(
+                            ui,
+                            &mut self.viewport_cam,
+                            &self.rig,
+                            self.mannequin.as_ref(),
+                            &latest_poses,
+                            egui::vec2(right_w, vp_h),
+                        );
+                    },
+                );
             });
         });
+    }
+}
+
+impl eframe::App for KinaraApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.render_ui(ctx);
     }
 }
 
@@ -1070,4 +1651,137 @@ pub fn launch_desktop_ui() -> Result<()> {
         Box::new(|_cc| Ok(Box::<KinaraApp>::default())),
     )
     .map_err(|e| anyhow::anyhow!("Desktop UI exited with error: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_capture_start_preserves_previous_take() {
+        let mut app = KinaraApp {
+            input_source: "synthetic:0:32x32".to_owned(),
+            ..KinaraApp::default()
+        };
+        {
+            let mut state = app.shared.lock().unwrap();
+            state
+                .recorded
+                .push(PoseFrame::neutral(&app.rig, 7, 0.2, app.rig.rest[0]));
+            state.export_fps = 60.0;
+            state.recorded_backend = "previous".to_owned();
+        }
+        app.start_worker();
+        app.worker_handle.take().unwrap().join().unwrap();
+        let state = app.shared.lock().unwrap();
+        assert!(state.status.starts_with("Error:"));
+        assert_eq!(state.recorded.len(), 1);
+        assert_eq!(state.recorded[0].frame_index, 7);
+        assert_eq!(state.export_fps, 60.0);
+        assert_eq!(state.recorded_backend, "previous");
+    }
+
+    #[test]
+    fn update_texture_keeps_frame_between_worker_ticks() {
+        let ctx = egui::Context::default();
+        let mut slot: Option<egui::TextureHandle> = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let img = RgbImage::new(16, 12);
+            update_texture(ctx, &mut slot, "cam", Some(img));
+            assert!(slot.is_some());
+            // Intermediate UI repaint where latest_rgb.take() was None must keep the texture.
+            update_texture(ctx, &mut slot, "cam", None);
+            assert!(slot.is_some());
+        });
+    }
+
+    #[test]
+    fn long_error_status_does_not_overflow_header_or_shift_viewport() {
+        let ctx = egui::Context::default();
+        let mut app = KinaraApp::default();
+        {
+            let mut st = app.shared.lock().unwrap();
+            st.status = "Error: Missing /SMPLX/smpl_mean_params.npz. Get the complete upstream source from https://github.com/Pixel-Talk/PEAR in a separate directory and set KINARA_PEAR_ENGINE_DIR to that directory. The bundled PEAR files are not a complete engine.".to_owned();
+        }
+        let raw = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1240.0, 740.0),
+            )),
+            ..Default::default()
+        };
+        let mut used = egui::Rect::NOTHING;
+        for _ in 0..2 {
+            let _ = ctx.run(raw(), |ctx| {
+                app.render_ui(ctx);
+                used = ctx.used_rect();
+            });
+        }
+        assert!(
+            used.is_finite() && used.min.x >= -0.5 && used.max.x <= 1240.5,
+            "UI overflowed window horizontally: {used:?}"
+        );
+    }
+
+    #[test]
+    fn studio_theme_preserves_dark_blue_background_with_purple_accents() {
+        let ctx = egui::Context::default();
+        let mut app = KinaraApp::default();
+        app.apply_studio_theme(&ctx);
+        let style = ctx.style();
+        assert_eq!(style.visuals.panel_fill, egui::Color32::from_rgb(9, 16, 32));
+        assert_eq!(
+            style.visuals.window_fill,
+            egui::Color32::from_rgb(12, 21, 42)
+        );
+        assert_eq!(style.visuals.widgets.active.bg_fill, ACCENT_PURPLE);
+        assert_eq!(style.visuals.widgets.active.fg_stroke.color, GLINT_WHITE);
+        assert_eq!(style.visuals.widgets.hovered.bg_stroke.color, ACCENT_PURPLE);
+        assert_eq!(
+            style.visuals.widgets.inactive.corner_radius,
+            egui::CornerRadius::same(12)
+        );
+    }
+
+    #[test]
+    fn antigravity_background_renders_all_panels_within_bounds() {
+        let ctx = egui::Context::default();
+        let mut app = KinaraApp {
+            show_terminal: true,
+            ..Default::default()
+        };
+        let raw = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1240.0, 740.0),
+            )),
+            ..Default::default()
+        };
+        let mut used = egui::Rect::NOTHING;
+        for _ in 0..2 {
+            let _ = ctx.run(raw(), |ctx| {
+                app.render_ui(ctx);
+                used = ctx.used_rect();
+            });
+        }
+        assert!(
+            used.is_finite() && used.min.x >= -0.5 && used.max.x <= 1240.5,
+            "Antigravity UI overflowed window bounds: {used:?}"
+        );
+        assert!(app
+            .feed_antigravity
+            .build_shape(
+                &egui::Ui::new(
+                    ctx.clone(),
+                    egui::Id::new("probe"),
+                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(300.0, 200.0),
+                    )),
+                ),
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 200.0)),
+                &AntigravityConfig::default()
+            )
+            .is_some());
+    }
 }

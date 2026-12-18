@@ -1,0 +1,19 @@
+{
+  "venvPath": ".",
+  "venv": ".venv",
+  "extraPaths": [
+    "tools",
+    "tools/pear_engine"
+  ],
+  "include": [
+    "tools/hmr_worker.py",
+    "tools/test_hmr_worker.py",
+    "blender_addon"
+  ],
+  "exclude": [
+    ".venv",
+    "target",
+    "tools/pear_engine",
+    "tools/pear_packages"
+  ]
+}

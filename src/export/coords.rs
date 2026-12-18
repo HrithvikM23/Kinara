@@ -41,7 +41,10 @@ impl ExportBinding {
             for &finger in &["Thumb", "Index", "Middle", "Ring", "Pinky"] {
                 let ids: [usize; 3] = std::array::from_fn(|k| {
                     let target = format!("{side}Hand{finger}{}", k + 1);
-                    rig.names.iter().position(|n| n == &target).expect("finger bone present")
+                    rig.names
+                        .iter()
+                        .position(|n| n == &target)
+                        .expect("finger bone present")
                 });
                 let direction = if finger == "Thumb" {
                     unit_dvec3(DVec3::new(sign * 0.769, -0.447, 0.458), DVec3::X * sign)
@@ -79,8 +82,7 @@ impl ExportBinding {
             let p = rig.parents[j] as usize;
             raw_rest[j] = raw_rest[p] + basis[p].transpose() * (old_rest[j] - old_rest[p]);
         }
-        let ends: [DVec3; BONE_COUNT] =
-            std::array::from_fn(|j| basis[j].transpose() * raw_ends[j]);
+        let ends: [DVec3; BONE_COUNT] = std::array::from_fn(|j| basis[j].transpose() * raw_ends[j]);
 
         // Shift rest origin so toes rest at Y = 0, centered between ankles in X/Z.
         let origin = DVec3::new(
@@ -180,13 +182,13 @@ mod tests {
             let m = euler_xyz_rad_to_mat3(DVec3::new(rx, ry, rz));
             let recovered = mat3_to_euler_xyz_rad(m);
             let m2 = euler_xyz_rad_to_mat3(recovered);
-            assert!(m.abs_diff_eq(m2, 1e-6), "failed roundtrip at ({rx},{ry},{rz})");
+            assert!(
+                m.abs_diff_eq(m2, 1e-6),
+                "failed roundtrip at ({rx},{ry},{rz})"
+            );
         }
 
-        let mut seq = vec![
-            DVec3::new(3.1, 0.1, 0.0),
-            DVec3::new(-3.12, 0.1, 0.0),
-        ];
+        let mut seq = vec![DVec3::new(3.1, 0.1, 0.0), DVec3::new(-3.12, 0.1, 0.0)];
         continuous_angles(&mut seq);
         assert!((seq[1].x - seq[0].x).abs() < 0.1);
     }

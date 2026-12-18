@@ -49,7 +49,9 @@ pub fn draw_3d_viewport(
         let d = resp.drag_delta();
         cam.yaw += d.x * 0.01;
         cam.pitch = (cam.pitch + d.y * 0.008).clamp(-1.2, 1.2);
-    } else if resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary) {
+    } else if resp.dragged_by(egui::PointerButton::Middle)
+        || resp.dragged_by(egui::PointerButton::Secondary)
+    {
         cam.pan += resp.drag_delta();
     }
     if resp.hovered() {
@@ -60,7 +62,13 @@ pub fn draw_3d_viewport(
     }
 
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 6.0, egui::Color32::from_rgb(8, 15, 30));
+    painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(8, 15, 30));
+    painter.rect_stroke(
+        rect,
+        8.0,
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 58, 104)),
+        egui::StrokeKind::Inside,
+    );
 
     let center = rect.center() + cam.pan;
     let base_scale = rect.height() * 0.42 * cam.zoom;
@@ -81,7 +89,11 @@ pub fn draw_3d_viewport(
     let grid_color = egui::Color32::from_rgb(22, 38, 70);
     for g in -4..=4 {
         let f = g as f32 * 0.4;
-        let c = if g == 0 { egui::Color32::from_rgb(42, 74, 130) } else { grid_color };
+        let c = if g == 0 {
+            egui::Color32::from_rgb(42, 74, 130)
+        } else {
+            grid_color
+        };
         let (a1, _, _) = project(Vec3::new(f, 0.0, -1.6));
         let (b1, _, _) = project(Vec3::new(f, 0.0, 1.6));
         painter.line_segment([a1, b1], egui::Stroke::new(1.0_f32, c));
@@ -92,31 +104,34 @@ pub fn draw_3d_viewport(
 
     // Figurine anatomical segments: (bone_a, bone_b, radius_m, base_rgb)
     const FIGURINE_SEGMENTS: [(usize, usize, f32, [u8; 3]); 19] = [
-        (0, 3, 0.115, [62, 130, 175]),   // Pelvis -> Spine
-        (3, 6, 0.110, [68, 145, 195]),   // Spine -> Spine1
-        (6, 9, 0.125, [76, 160, 215]),   // Spine1 -> Spine2 (chest)
-        (9, 12, 0.052, [190, 205, 225]), // Neck
-        (9, 16, 0.058, [70, 150, 200]),  // L Collar/Shoulder
-        (9, 17, 0.058, [70, 150, 200]),  // R Collar/Shoulder
-        (16, 18, 0.046, [85, 175, 225]), // L UpperArm
-        (18, 20, 0.038, [105, 195, 235]),// L ForeArm
-        (17, 19, 0.046, [85, 175, 225]), // R UpperArm
-        (19, 21, 0.038, [105, 195, 235]),// R ForeArm
-        (1, 4, 0.068, [60, 135, 185]),   // L Thigh
-        (4, 7, 0.048, [75, 155, 205]),   // L Shin
-        (7, 10, 0.042, [215, 225, 240]), // L Foot
-        (2, 5, 0.068, [60, 135, 185]),   // R Thigh
-        (5, 8, 0.048, [75, 155, 205]),   // R Shin
-        (8, 11, 0.042, [215, 225, 240]), // R Foot
-        (15, 15, 0.095, [220, 230, 245]),// Head
-        (20, 20, 0.036, [215, 225, 240]),// L Hand
-        (21, 21, 0.036, [215, 225, 240]),// R Hand
+        (0, 3, 0.115, [62, 130, 175]),    // Pelvis -> Spine
+        (3, 6, 0.110, [68, 145, 195]),    // Spine -> Spine1
+        (6, 9, 0.125, [76, 160, 215]),    // Spine1 -> Spine2 (chest)
+        (9, 12, 0.052, [190, 205, 225]),  // Neck
+        (9, 16, 0.058, [70, 150, 200]),   // L Collar/Shoulder
+        (9, 17, 0.058, [70, 150, 200]),   // R Collar/Shoulder
+        (16, 18, 0.046, [85, 175, 225]),  // L UpperArm
+        (18, 20, 0.038, [105, 195, 235]), // L ForeArm
+        (17, 19, 0.046, [85, 175, 225]),  // R UpperArm
+        (19, 21, 0.038, [105, 195, 235]), // R ForeArm
+        (1, 4, 0.068, [60, 135, 185]),    // L Thigh
+        (4, 7, 0.048, [75, 155, 205]),    // L Shin
+        (7, 10, 0.042, [215, 225, 240]),  // L Foot
+        (2, 5, 0.068, [60, 135, 185]),    // R Thigh
+        (5, 8, 0.048, [75, 155, 205]),    // R Shin
+        (8, 11, 0.042, [215, 225, 240]),  // R Foot
+        (15, 15, 0.095, [220, 230, 245]), // Head
+        (20, 20, 0.036, [215, 225, 240]), // L Hand
+        (21, 21, 0.036, [215, 225, 240]), // R Hand
     ];
 
     // If no live poses yet, show neutral mannequin standing on the grid
     let fallback_pose;
     let display_poses: &[(u64, PoseFrame)] = if poses.is_empty() {
-        fallback_pose = [(1, PoseFrame::neutral(rig, 0, 0.0, Vec3::new(0.0, rig.rest[0].y, 0.0)))];
+        fallback_pose = [(
+            1,
+            PoseFrame::neutral(rig, 0, 0.0, Vec3::new(0.0, rig.rest[0].y, 0.0)),
+        )];
         &fallback_pose
     } else {
         poses
@@ -169,7 +184,9 @@ pub fn draw_3d_viewport(
                         color: col,
                     });
                 }
-                egui_mesh.indices.extend_from_slice(&[base_idx, base_idx + 1, base_idx + 2]);
+                egui_mesh
+                    .indices
+                    .extend_from_slice(&[base_idx, base_idx + 1, base_idx + 2]);
             }
             painter.add(egui::Shape::mesh(egui_mesh));
         }
@@ -193,7 +210,8 @@ pub fn draw_3d_viewport(
                     (rgb[1] as f32 * shade).min(255.0) as u8,
                     (rgb[2] as f32 * shade).min(255.0) as u8,
                 );
-                let (head_fwd, _, _) = project(p_a + pose.world_rotations[15] * Vec3::new(0.0, 0.05, 0.11));
+                let (head_fwd, _, _) =
+                    project(p_a + pose.world_rotations[15] * Vec3::new(0.0, 0.05, 0.11));
                 parts.push(DrawPart {
                     depth,
                     a: sa,
@@ -214,7 +232,11 @@ pub fn draw_3d_viewport(
                 painter.circle_filled(part.b, part.radius, part.color);
                 let dir = (part.head_fwd - part.b).normalized();
                 let visor_c = part.b + dir * (part.radius * 0.45);
-                painter.circle_filled(visor_c, (part.radius * 0.36).max(3.0), egui::Color32::from_rgb(30, 195, 245));
+                painter.circle_filled(
+                    visor_c,
+                    (part.radius * 0.36).max(3.0),
+                    egui::Color32::from_rgb(30, 195, 245),
+                );
             } else {
                 let w = (part.radius * 2.0).max(3.0);
                 painter.line_segment([part.a, part.b], egui::Stroke::new(w + 2.5, outline));
@@ -253,6 +275,12 @@ pub fn draw_3d_viewport(
         let ry = axis.y * cp - rz * sp;
         let tip = gizmo_c + egui::vec2(rx * 18.0, -ry * 18.0);
         painter.line_segment([gizmo_c, tip], egui::Stroke::new(2.0_f32, col));
-        painter.text(tip, egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(10.0), col);
+        painter.text(
+            tip,
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(10.0),
+            col,
+        );
     }
 }

@@ -2,7 +2,7 @@
 
 use glam::{DMat3, DQuat, DVec3, Mat3, Vec3};
 
-use crate::skeleton::{MixamoRig, PoseFrame, BONE_COUNT};
+use crate::skeleton::{MixamoRig, PoseFrame, BODY_BONE_COUNT, BONE_COUNT};
 
 #[inline]
 pub fn alpha(cutoff: f64, dt: f64) -> f64 {
@@ -68,7 +68,11 @@ impl AdaptiveVec3Filter {
 
     pub fn update(&mut self, value: DVec3, dt: f64) -> DVec3 {
         if !value.is_finite() {
-            return if self.raw.is_some() { self.value } else { DVec3::ZERO };
+            return if self.raw.is_some() {
+                self.value
+            } else {
+                DVec3::ZERO
+            };
         }
         if self.raw.is_some() && dt == 0.0 {
             return self.value;
@@ -162,11 +166,23 @@ impl AdaptiveRotationFilter {
             }
             self.derivative[j] += d_alpha * (delta - self.derivative[j]);
             let speed = self.derivative[j].length();
-            let cutoff = (self.min_cutoff + self.beta * speed).min(self.max_cutoff);
+            // Hands/fingers (22..52) move much faster than trunk/legs; allow higher adaptive cutoffs.
+            let is_finger = (BODY_BONE_COUNT..BODY_BONE_COUNT + 30).contains(&j);
+            let (min_c, beta, max_c) = if is_finger {
+                (
+                    self.min_cutoff * 2.5,
+                    self.beta * 2.0,
+                    self.max_cutoff * 2.0,
+                )
+            } else {
+                (self.min_cutoff, self.beta, self.max_cutoff)
+            };
+            let cutoff = (min_c + beta * speed).min(max_c);
             let a = alpha(cutoff, dt);
             let residual = mat3_log_rotvec(self.value[j].transpose() * x[j]);
             if residual.is_finite() {
-                self.value[j] *= rotvec_exp_mat3(residual * a);
+                let updated = self.value[j] * rotvec_exp_mat3(residual * a);
+                self.value[j] = DMat3::from_quat(DQuat::from_mat3(&updated).normalize());
                 next_raw[j] = x[j];
             }
         }
@@ -222,6 +238,11 @@ impl PoseTemporalFilter {
         frame.local_rotations = local_filtered;
         if let Some(ref mut shapes) = frame.face_blendshapes {
             if dt == 0.0 {
+                for (_, val) in shapes.iter_mut() {
+                    if !val.is_finite() {
+                        *val = 0.0;
+                    }
+                }
                 if let Some(ref prev) = self.prev_shapes {
                     *shapes = prev.clone();
                 } else {
@@ -260,7 +281,8 @@ mod tests {
         let target = Mat3::from_rotation_x(0.8);
         let mut last = PoseFrame::neutral(&rig, 0, 0.0, Vec3::new(0.0, 0.94, 0.0));
         for step in 0..40 {
-            let mut f = PoseFrame::neutral(&rig, step, step as f64 / 30.0, Vec3::new(0.0, 0.94, 0.0));
+            let mut f =
+                PoseFrame::neutral(&rig, step, step as f64 / 30.0, Vec3::new(0.0, 0.94, 0.0));
             let jitter = if step % 2 == 0 { 0.05 } else { -0.05 };
             f.local_rotations[16] = target * Mat3::from_rotation_y(jitter);
             f.update_fk(&rig);
