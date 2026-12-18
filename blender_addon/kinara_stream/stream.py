@@ -10,7 +10,7 @@ import bpy # type: ignore
 from .bake import BakeJob
 from .constants import (
     ACTOR, ACTOR_FRAME, ACTOR_ID_BYTES, LIMIT, MAX_ACTORS, MAX_BAD_FRAMES, MAX_BONES, OWNER,
-    PoseError, RECOVERABLE, SELECTION_COUNT, SKELETON, SNAPSHOT,
+    PoseError, RECOVERABLE, SELECTION_COUNT, SNAPSHOT,
 )
 from .rig import canonical_rigs, RigTarget, valid_actor_id
 

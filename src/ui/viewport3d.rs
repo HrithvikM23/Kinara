@@ -62,7 +62,13 @@ pub fn draw_3d_viewport(
     }
 
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 6.0, egui::Color32::from_rgb(8, 15, 30));
+    painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(8, 15, 30));
+    painter.rect_stroke(
+        rect,
+        8.0,
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 58, 104)),
+        egui::StrokeKind::Inside,
+    );
 
     let center = rect.center() + cam.pan;
     let base_scale = rect.height() * 0.42 * cam.zoom;

@@ -5,7 +5,7 @@ use glam::{Mat3, Vec3};
 use image::RgbImage;
 use serde::Deserialize;
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -57,7 +57,7 @@ struct WorkerHandshake {
 
 pub struct HmrIpcClient {
     child: Child,
-    stdin: ChildStdin,
+    stdin: BufWriter<ChildStdin>,
     stdout: BufReader<ChildStdout>,
 }
 
@@ -159,7 +159,10 @@ impl HmrIpcClient {
             format!("Failed to launch HMR via {py:?}; set KINARA_PYTHON to the Python interpreter in your HMR environment")
         })?));
         let c_ref = child.0.as_mut().unwrap();
-        let stdin = c_ref.stdin.take().context("Missing worker stdin")?;
+        let stdin = BufWriter::with_capacity(
+            256 * 1024,
+            c_ref.stdin.take().context("Missing worker stdin")?,
+        );
         let mut stdout = BufReader::new(c_ref.stdout.take().context("Missing worker stdout")?);
         spawn_stderr_drain(c_ref.stderr.take());
 
@@ -180,14 +183,16 @@ impl HmrIpcClient {
         timestamp: f64,
     ) -> Result<PoseFrame> {
         let (w, h) = img.dimensions();
-        self.stdin.write_all(&w.to_le_bytes())?;
-        self.stdin.write_all(&h.to_le_bytes())?;
-        self.stdin.write_all(&timestamp.to_le_bytes())?;
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&w.to_le_bytes());
+        hdr[4..8].copy_from_slice(&h.to_le_bytes());
+        hdr[8..16].copy_from_slice(&timestamp.to_le_bytes());
+        self.stdin.write_all(&hdr)?;
         self.stdin.write_all(img.as_raw())?;
         self.stdin.flush()?;
 
         // Response packet: 2B "KP" + u32 status + f64 ts + f32 conf + 3 f32 root + 52*9 f32 row-major rot
-        let mut buf = vec![0u8; KP_RECORD_BYTES];
+        let mut buf = [0u8; KP_RECORD_BYTES];
         self.stdout
             .read_exact(&mut buf)
             .context("HMR worker disconnected while sending pose")?;
@@ -235,7 +240,22 @@ fn parse_kp_record(buf: &[u8], rig: &MixamoRig, frame_index: usize) -> Result<Po
         );
     }
 
-    let (world_positions, world_rotations) = rig.fk(root_pos, &local_rotations);
+    let (mut world_positions, mut world_rotations) = rig.fk(root_pos, &local_rotations);
+    let sole_offsets = rig.sole_offsets();
+    let left_heel_y = world_positions[7].y + (world_rotations[7] * sole_offsets[0]).y;
+    let right_heel_y = world_positions[8].y + (world_rotations[8] * sole_offsets[1]).y;
+    let min_sole_y = left_heel_y
+        .min(right_heel_y)
+        .min(world_positions[10].y)
+        .min(world_positions[11].y);
+    let mut root_pos = root_pos;
+    if min_sole_y.is_finite() && min_sole_y.abs() > 1e-4 {
+        root_pos.y =
+            (root_pos.y - min_sole_y).clamp(0.35 * rig.scale, rig.rest[0].y + 0.25 * rig.scale);
+        let (grounded_pos, grounded_rot) = rig.fk(root_pos, &local_rotations);
+        world_positions = grounded_pos;
+        world_rotations = grounded_rot;
+    }
     Ok(PoseFrame {
         frame_index,
         timestamp: ts,
@@ -280,7 +300,7 @@ pub fn infer_video_batch(
     spawn_stderr_drain(c_ref.stderr.take());
     read_handshake(&mut stdout, model, &py, &script)?;
     let mut frames = Vec::new();
-    let mut buf = vec![0u8; KP_RECORD_BYTES];
+    let mut buf = [0u8; KP_RECORD_BYTES];
     let mut idx = 0usize;
     loop {
         match stdout.read_exact(&mut buf[..1]) {
@@ -389,10 +409,8 @@ fn find_python_exe() -> OsString {
         }
     }
     if let Ok(exe) = std::env::current_exe() {
-        for base in [exe.parent(), exe.parent().and_then(|p| p.parent())]
-            .into_iter()
-            .flatten()
-        {
+        // Walk up exe dir, target/<profile>, target/, and repo root when running from cargo build.
+        for base in exe.ancestors().skip(1).take(4) {
             for sub in [
                 "venv-base/Scripts/python.exe",
                 ".venv/Scripts/python.exe",

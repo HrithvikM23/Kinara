@@ -277,7 +277,7 @@ impl LiveFootLock {
                 };
                 knee_side = axis.cross(basis);
             }
-            if straight && knee_side.dot(pelvis_fwd) < 0.0 {
+            if knee_side.dot(pelvis_fwd) < 0.0 {
                 knee_side = -knee_side;
             }
             let pole = unit_dvec3(knee_side, pelvis_fwd);

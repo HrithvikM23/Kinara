@@ -169,7 +169,9 @@ pub struct MediaPipePipeline {
     hand_landmarker: Option<Session>,
     face_tracker: Option<FaceMeshTracker>,
     retargeter: PoseRetargeter,
-    last_good_world_raw: Option<[Point; 33]>,
+    last_good_world: Option<[Point; 33]>,
+    last_good_screen: Option<[Point; 33]>,
+    missed_frames: usize,
     hand_cache: HandRotationCache,
 }
 
@@ -218,7 +220,9 @@ impl MediaPipePipeline {
             hand_landmarker,
             face_tracker,
             retargeter: PoseRetargeter::new(),
-            last_good_world_raw: None,
+            last_good_world: None,
+            last_good_screen: None,
+            missed_frames: 0,
             hand_cache: HandRotationCache::default(),
         })
     }
@@ -255,8 +259,13 @@ impl MediaPipePipeline {
             } else {
                 Vec::new()
             };
-            if hands.is_empty() && self.palm_det.is_some() {
-                hands = self.detect_hands_3d(img, img_w, img_h)?;
+            if hands.len() < 2 && self.palm_det.is_some() {
+                let fallback = self.detect_hands_3d(img, img_w, img_h, screen_33.as_ref())?;
+                for (world_hand, is_right) in fallback {
+                    if !hands.iter().any(|(_, side)| *side == is_right) {
+                        hands.push((world_hand, is_right));
+                    }
+                }
             }
             let mut seen = [false, false];
             for (world_hand, is_right) in hands {
@@ -355,11 +364,30 @@ impl MediaPipePipeline {
             );
             best_det = Some((score, hip, full));
         }
+        drop(det_out);
 
         let (center, full_dist, up_dir) = if let Some((_, hip, full)) = best_det {
             let delta = full - hip;
             let r = delta.length().max(img_h * 0.25);
             (hip, r * 2.5, crop_up_direction(delta))
+        } else if self.missed_frames < 6 {
+            if let Some(ref prev_scr) = self.last_good_screen {
+                if let Some(roi) = roi_from_screen_landmarks(prev_scr, img_w, img_h) {
+                    roi
+                } else {
+                    (
+                        Vec2::new(img_w * 0.5, img_h * 0.5),
+                        img_w.max(img_h),
+                        Vec2::new(0.0, -1.0),
+                    )
+                }
+            } else {
+                (
+                    Vec2::new(img_w * 0.5, img_h * 0.5),
+                    img_w.max(img_h),
+                    Vec2::new(0.0, -1.0),
+                )
+            }
         } else {
             (
                 Vec2::new(img_w * 0.5, img_h * 0.5),
@@ -401,31 +429,41 @@ impl MediaPipePipeline {
                 }
             }
         }
+        drop(pose_out);
 
         let right_axis = Vec2::new(-up_dir.y, up_dir.x);
         let down_axis = Vec2::new(-up_dir.x, -up_dir.y);
 
-        if conf < 0.35 || world_raw.is_none() {
-            // Re-apply the *current* crop rotation to the last raw model-space landmarks
-            // instead of replaying coordinates rotated for a previous frame's crop.
-            return Ok(self.last_good_world_raw.map(|raw| {
-                let rotated = std::array::from_fn(|k| {
-                    let wx = raw[k].x;
-                    let wy = raw[k].y;
-                    Point::new(
-                        right_axis.x * wx + down_axis.x * wy,
-                        right_axis.y * wx + down_axis.y * wy,
-                        raw[k].z,
-                        raw[k].confidence,
-                    )
+        let hold_previous_or_none = |pipeline: &mut Self| -> Option<PoseLandmarks> {
+            pipeline.missed_frames += 1;
+            if pipeline.missed_frames > 10 {
+                if pipeline.missed_frames > 15 {
+                    pipeline.last_good_world = None;
+                    pipeline.last_good_screen = None;
+                }
+                return None;
+            }
+            let decay = 0.88_f32.powi(pipeline.missed_frames as i32);
+            pipeline.last_good_world.map(|mut world| {
+                for p in &mut world {
+                    p.confidence *= decay;
+                }
+                let scr = pipeline.last_good_screen.map(|mut s| {
+                    for p in &mut s {
+                        p.confidence *= decay;
+                    }
+                    s
                 });
-                (rotated, None)
-            }));
+                (world, scr)
+            })
+        };
+
+        if conf < 0.35 || world_raw.is_none() {
+            return Ok(hold_previous_or_none(self));
         }
 
         let w_buf = world_raw.unwrap_or_else(|| vec![0.0; 117]);
         let mut world_33 = [Point::zero(); 33];
-        let mut raw_33 = [Point::zero(); 33];
         let mut screen_33 = [Point::zero(); 33];
         let scale_scr = full_dist / 256.0;
 
@@ -448,14 +486,35 @@ impl MediaPipePipeline {
                 (img_w * 0.5, img_h * 0.5, 0.0, conf)
             };
             world_33[k] = Point::new(rx, ry, wz, k_conf * conf.clamp(0.0, 1.0));
-            raw_33[k] = Point::new(wx, wy, wz, k_conf * conf.clamp(0.0, 1.0));
             screen_33[k] = Point::new(sx, sy, sz, k_conf * conf.clamp(0.0, 1.0));
         }
 
-        if conf >= 0.35 {
-            self.last_good_world_raw = Some(raw_33);
+        let scr_opt = scr_raw.as_ref().map(|_| screen_33);
+        if !validate_mediapipe_pose(
+            &world_33,
+            scr_opt.as_ref(),
+            img_w,
+            img_h,
+            best_det.is_some(),
+        ) {
+            return Ok(hold_previous_or_none(self));
         }
-        Ok(Some((world_33, scr_raw.map(|_| screen_33))))
+
+        let mut final_screen = scr_opt;
+        sanitize_mediapipe_33(
+            &mut world_33,
+            final_screen.as_mut(),
+            self.last_good_world.as_ref(),
+            img_w,
+            img_h,
+        );
+
+        self.missed_frames = 0;
+        self.last_good_world = Some(world_33);
+        if let Some(s) = final_screen {
+            self.last_good_screen = Some(s);
+        }
+        Ok(Some((world_33, final_screen)))
     }
 
     fn detect_hands_3d(
@@ -463,6 +522,7 @@ impl MediaPipePipeline {
         img: &RgbImage,
         img_w: f32,
         img_h: f32,
+        screen_33: Option<&[Point; 33]>,
     ) -> Result<Vec<([Point; 21], bool)>> {
         let Some(ref mut palm_det) = self.palm_det else {
             return Ok(Vec::new());
@@ -534,20 +594,63 @@ impl MediaPipePipeline {
         let Some(ref mut hand_lm) = self.hand_landmarker else {
             return Ok(Vec::new());
         };
-        let mut results = Vec::new();
+        let mut raw_results = Vec::new();
         for idx in keep.into_iter().take(2) {
             let (center, palm_sz, p0, p2) = palms[idx];
             let delta = p2 - p0;
             let up_dir = crop_up_direction(delta);
             let shift_center = center + up_dir * (palm_sz * 0.5);
-            let crop_side = (palm_sz * 2.6).max(48.0);
+            let crop_side = (palm_sz * 2.8).max(48.0);
             if let Some(res) =
                 run_hand_landmarker_crop(hand_lm, img, shift_center, up_dir, crop_side)?
             {
-                results.push((res.world, res.is_right));
+                let min_conf = if res.palm_span_px < 18.0 { 0.48 } else { 0.35 };
+                if res.palm_span_px < 10.0 || res.world[0].confidence < min_conf {
+                    continue;
+                }
+                let mut side = res.is_right;
+                if let Some(scr) = screen_33 {
+                    let lw = scr[15];
+                    let rw = scr[16];
+                    let dl = if lw.confidence >= 0.25 {
+                        res.wrist_px.distance(Vec2::new(lw.x, lw.y))
+                    } else {
+                        f32::INFINITY
+                    };
+                    let dr = if rw.confidence >= 0.25 {
+                        res.wrist_px.distance(Vec2::new(rw.x, rw.y))
+                    } else {
+                        f32::INFINITY
+                    };
+                    let max_match = crop_side.max(96.0);
+                    if dl < dr && dl <= max_match {
+                        side = false;
+                    } else if dr < dl && dr <= max_match {
+                        side = true;
+                    }
+                }
+                raw_results.push((res.world, side, res.wrist_px.x));
             }
         }
-        Ok(results)
+        // If two palm crops collided on the same predicted side, assign left/right by pose/image ordering.
+        if raw_results.len() == 2 && raw_results[0].1 == raw_results[1].1 {
+            if let Some(scr) = screen_33 {
+                if scr[15].confidence >= 0.2 && scr[16].confidence >= 0.2 {
+                    let dl0 = (raw_results[0].2 - scr[15].x).abs();
+                    let dr0 = (raw_results[0].2 - scr[16].x).abs();
+                    let dl1 = (raw_results[1].2 - scr[15].x).abs();
+                    let dr1 = (raw_results[1].2 - scr[16].x).abs();
+                    if dl0 + dr1 <= dr0 + dl1 {
+                        raw_results[0].1 = false;
+                        raw_results[1].1 = true;
+                    } else {
+                        raw_results[0].1 = true;
+                        raw_results[1].1 = false;
+                    }
+                }
+            }
+        }
+        Ok(raw_results.into_iter().map(|(w, s, _)| (w, s)).collect())
     }
 
     fn detect_hands_from_pose_hints(
@@ -586,10 +689,18 @@ impl MediaPipePipeline {
             let palm_span = delta.length().max(18.0);
             let up_dir = crop_up_direction(delta);
             let center = w_pt + up_dir * (palm_span * 0.75);
-            let crop_side = (palm_span * 3.4).clamp(72.0, max_side.max(72.0));
+            let crop_side = (palm_span * 3.8).clamp(72.0, max_side.max(72.0));
             if let Some(result) = run_hand_landmarker_crop(hand_lm, img, center, up_dir, crop_side)?
             {
-                if result.wrist_px.distance(w_pt) <= crop_side * 0.28 {
+                let min_conf = if result.palm_span_px < 18.0 {
+                    0.48
+                } else {
+                    0.35
+                };
+                if result.palm_span_px >= 10.0
+                    && result.world[0].confidence >= min_conf
+                    && result.wrist_px.distance(w_pt) <= crop_side * 0.34
+                {
                     // Trust known pose-side handedness rather than crop classifier when wrist is tracked.
                     results.push((result.world, is_right));
                 }
@@ -604,6 +715,152 @@ fn crop_up_direction(delta: Vec2) -> Vec2 {
         delta.try_normalize().unwrap_or(Vec2::NEG_Y)
     } else {
         Vec2::NEG_Y
+    }
+}
+
+fn point_near_image(p: &Point, img_w: f32, img_h: f32, margin_frac: f32) -> bool {
+    p.x.is_finite()
+        && p.y.is_finite()
+        && p.x >= -img_w * margin_frac
+        && p.x <= img_w * (1.0 + margin_frac)
+        && p.y >= -img_h * margin_frac
+        && p.y <= img_h * (1.0 + margin_frac)
+}
+
+fn roi_from_screen_landmarks(
+    scr: &[Point; 33],
+    img_w: f32,
+    img_h: f32,
+) -> Option<(Vec2, f32, Vec2)> {
+    if scr[23].confidence < 0.25
+        || scr[24].confidence < 0.25
+        || scr[11].confidence < 0.25
+        || scr[12].confidence < 0.25
+    {
+        return None;
+    }
+    let hip = Vec2::new((scr[23].x + scr[24].x) * 0.5, (scr[23].y + scr[24].y) * 0.5);
+    let sh = Vec2::new((scr[11].x + scr[12].x) * 0.5, (scr[11].y + scr[12].y) * 0.5);
+    if !hip.is_finite() || !sh.is_finite() || (sh - hip).length() < 12.0 {
+        return None;
+    }
+    let mut max_r = (sh - hip).length() * 1.8;
+    for p in scr {
+        if p.confidence >= 0.25 && p.x.is_finite() && p.y.is_finite() {
+            max_r = max_r.max(Vec2::new(p.x, p.y).distance(hip));
+        }
+    }
+    let full_dist = (max_r * 2.5).clamp(img_h * 0.4, img_w.max(img_h) * 1.4);
+    Some((hip, full_dist, crop_up_direction(sh - hip)))
+}
+
+fn validate_mediapipe_pose(
+    world: &[Point; 33],
+    screen: Option<&[Point; 33]>,
+    img_w: f32,
+    img_h: f32,
+    has_person_det: bool,
+) -> bool {
+    if world.iter().any(|p| {
+        !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() || !p.confidence.is_finite()
+    }) {
+        return false;
+    }
+    let in_bounds = |k: usize, min_c: f32| -> bool {
+        if world[k].confidence < min_c {
+            return false;
+        }
+        screen.is_none_or(|scr| point_near_image(&scr[k], img_w, img_h, 0.20))
+    };
+    let torso_ok = [11usize, 12, 23, 24]
+        .into_iter()
+        .filter(|&k| in_bounds(k, 0.22))
+        .count();
+    let shoulders_ok = [11usize, 12]
+        .into_iter()
+        .filter(|&k| in_bounds(k, 0.25))
+        .count();
+    if has_person_det {
+        let upper_ok = [0usize, 11, 12, 23, 24]
+            .into_iter()
+            .filter(|&k| in_bounds(k, 0.20))
+            .count();
+        upper_ok >= 2
+    } else {
+        // Without a detector box (e.g. only a close-up arm/sleeve in view), require a real torso.
+        torso_ok >= 2 && shoulders_ok >= 1
+    }
+}
+
+/// Attenuates off-screen landmarks and suppresses single-frame limb spikes or left/right steals.
+fn sanitize_mediapipe_33(
+    world: &mut [Point; 33],
+    mut screen: Option<&mut [Point; 33]>,
+    prev_world: Option<&[Point; 33]>,
+    img_w: f32,
+    img_h: f32,
+) {
+    if let Some(ref mut scr) = screen {
+        for k in 0..33 {
+            if !point_near_image(&scr[k], img_w, img_h, 0.08) {
+                let capped = (world[k].confidence * 0.25).min(0.15);
+                world[k].confidence = capped;
+                scr[k].confidence = capped;
+            }
+        }
+    }
+
+    let Some(prev) = prev_world else {
+        return;
+    };
+
+    // Guard against single-frame contralateral elbow/wrist/knee/ankle steals and spikes.
+    let raw_world = *world;
+    for &(k, opp) in &[
+        (13usize, 14usize),
+        (14, 13),
+        (15, 16),
+        (16, 15),
+        (25, 26),
+        (26, 25),
+        (27, 28),
+        (28, 27),
+    ] {
+        let jump = (world[k].vec3() - prev[k].vec3()).length();
+        let dist_opp = (raw_world[k].vec3() - prev[opp].vec3()).length();
+        let steal = world[k].confidence < 0.55
+            && prev[opp].confidence >= 0.40
+            && dist_opp < 0.22
+            && jump > 0.32;
+        let spike = prev[k].confidence >= 0.35 && world[k].confidence < 0.52 && jump > 0.35;
+        if steal || spike {
+            let blend = if prev[k].confidence < 0.45 && world[k].confidence >= 0.35 {
+                0.35
+            } else {
+                0.0
+            };
+            world[k] = Point::new(
+                prev[k].x + (world[k].x - prev[k].x) * blend,
+                prev[k].y + (world[k].y - prev[k].y) * blend,
+                prev[k].z + (world[k].z - prev[k].z) * blend,
+                (prev[k].confidence * 0.90).max(0.20),
+            );
+        }
+    }
+
+    // Guard against profile-view 180-deg left/right swap on shoulders or hips in a single frame.
+    for &(l_idx, r_idx) in &[(11usize, 12usize), (23, 24)] {
+        let prev_lr = prev[l_idx].vec3() - prev[r_idx].vec3();
+        let curr_lr = world[l_idx].vec3() - world[r_idx].vec3();
+        let prev_len = prev_lr.length();
+        let curr_len = curr_lr.length();
+        if prev_len > 0.12 && curr_len > 0.04 {
+            let cos = (curr_lr / curr_len).dot(prev_lr / prev_len);
+            let min_conf = world[l_idx].confidence.min(world[r_idx].confidence);
+            if cos < -0.60 && min_conf < 0.50 && curr_len < 0.20 {
+                world.swap(l_idx, r_idx);
+            }
+        }
     }
 }
 
@@ -831,6 +1088,51 @@ mod tests {
         let shapes = compute_geometric_blendshapes(&[[0.0; 3]; 478]);
         assert!(!shapes.is_empty());
         assert!(shapes.iter().all(|(_, value)| (0.0..=1.0).contains(value)));
+    }
+
+    #[test]
+    fn validate_and_sanitize_reject_closeup_phantom_and_attenuate_offscreen() {
+        // Without a person detector box, a single visible arm/shoulder must be rejected.
+        let mut phantom_w = [Point::new(0.0, 0.0, 0.0, 0.05); 33];
+        phantom_w[12] = Point::new(-0.15, -0.4, 0.0, 0.70);
+        phantom_w[14] = Point::new(-0.20, -0.1, 0.0, 0.70);
+        phantom_w[16] = Point::new(-0.22, 0.2, 0.0, 0.70);
+        let mut phantom_s = [Point::new(50.0, 200.0, 0.0, 0.05); 33];
+        phantom_s[12] = Point::new(80.0, 180.0, 0.0, 0.70);
+        phantom_s[14] = Point::new(60.0, 290.0, 0.0, 0.70);
+        phantom_s[16] = Point::new(50.0, 390.0, 0.0, 0.70);
+        assert!(!validate_mediapipe_pose(
+            &phantom_w,
+            Some(&phantom_s),
+            640.0,
+            480.0,
+            false
+        ));
+
+        // Full torso inside image is valid and off-screen lower body gets attenuated.
+        let mut prev = [Point::new(0.0, 0.0, 0.0, 0.9); 33];
+        prev[11] = Point::new(0.18, -0.45, 0.0, 0.9);
+        prev[12] = Point::new(-0.18, -0.45, 0.0, 0.9);
+        prev[15] = Point::new(0.35, -0.10, 0.0, 0.9);
+        prev[16] = Point::new(-0.35, -0.10, 0.0, 0.9);
+        prev[23] = Point::new(0.10, 0.0, 0.0, 0.9);
+        prev[24] = Point::new(-0.10, 0.0, 0.0, 0.9);
+
+        let mut curr = prev;
+        // Right wrist steals left wrist at low confidence
+        curr[16] = Point::new(0.33, -0.12, 0.0, 0.30);
+        let mut scr = [Point::new(320.0, 240.0, 0.0, 0.9); 33];
+        scr[27] = Point::new(340.0, 620.0, 0.0, 0.8); // off-screen below 480p frame
+        assert!(validate_mediapipe_pose(
+            &curr,
+            Some(&scr),
+            640.0,
+            480.0,
+            true
+        ));
+        sanitize_mediapipe_33(&mut curr, Some(&mut scr), Some(&prev), 640.0, 480.0);
+        assert!(curr[27].confidence <= 0.15);
+        assert!(curr[16].x < -0.20);
     }
 
     #[test]

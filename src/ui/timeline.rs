@@ -3,6 +3,8 @@
 use eframe::egui;
 use std::path::PathBuf;
 
+use super::{ACCENT_PURPLE, ACCENT_PURPLE_SOFT, GLINT_WHITE};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipTarget {
     Unassigned,
@@ -382,7 +384,11 @@ pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
     let (rect, ruler_resp) =
         ui.allocate_exact_size(egui::vec2(avail.x, total_h), egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(8, 14, 28));
+    painter.rect_filled(
+        rect,
+        4.0,
+        egui::Color32::from_rgba_unmultiplied(8, 14, 28, 125),
+    );
 
     let origin_x = rect.left() + label_w;
     if (ruler_resp.clicked() || ruler_resp.dragged())
@@ -402,13 +408,17 @@ pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
             egui::pos2(rect.left(), y),
             egui::pos2(rect.right(), y + track_h - 2.0),
         );
-        painter.rect_filled(lane_rect, 2.0, egui::Color32::from_rgb(13, 23, 45));
+        painter.rect_filled(
+            lane_rect,
+            2.0,
+            egui::Color32::from_rgba_unmultiplied(13, 23, 45, 165),
+        );
         painter.text(
             egui::pos2(rect.left() + 6.0, y + track_h * 0.5),
             egui::Align2::LEFT_CENTER,
             *title,
             egui::FontId::proportional(10.5),
-            egui::Color32::from_rgb(130, 165, 215),
+            ACCENT_PURPLE_SOFT,
         );
     }
 
@@ -445,17 +455,25 @@ pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
         let w = (clip.duration_sec() as f32 * tl.px_per_sec).max(18.0);
         let clip_rect = egui::Rect::from_min_size(egui::pos2(x0, y), egui::vec2(w, track_h - 6.0));
 
-        let fill = match clip.kind {
-            ClipKind::Video(ClipTarget::Body) => egui::Color32::from_rgb(28, 95, 175),
-            ClipKind::Video(ClipTarget::Head) => egui::Color32::from_rgb(42, 130, 195),
-            ClipKind::Video(ClipTarget::Unassigned) => egui::Color32::from_rgb(26, 48, 86),
-            ClipKind::Audio => egui::Color32::from_rgb(24, 72, 135),
+        let (fill, stroke) = match clip.kind {
+            ClipKind::Video(ClipTarget::Body) => {
+                (egui::Color32::from_rgb(122, 58, 198), ACCENT_PURPLE_SOFT)
+            }
+            ClipKind::Video(ClipTarget::Head) => (ACCENT_PURPLE, GLINT_WHITE),
+            ClipKind::Video(ClipTarget::Unassigned) => (
+                egui::Color32::from_rgb(36, 44, 84),
+                egui::Color32::from_rgb(130, 118, 185),
+            ),
+            ClipKind::Audio => (
+                egui::Color32::from_rgb(68, 52, 142),
+                egui::Color32::from_rgb(175, 145, 245),
+            ),
         };
-        painter.rect_filled(clip_rect, 4.0, fill);
+        painter.rect_filled(clip_rect, 8.0, fill);
         painter.rect_stroke(
             clip_rect,
-            4.0,
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 175, 240)),
+            8.0,
+            egui::Stroke::new(1.0_f32, stroke),
             egui::StrokeKind::Inside,
         );
 
@@ -546,7 +564,10 @@ pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
     if px >= origin_x && px <= rect.right() {
         painter.line_segment(
             [egui::pos2(px, rect.top()), egui::pos2(px, rect.bottom())],
-            egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 95, 95)),
+            egui::Stroke::new(2.0_f32, GLINT_WHITE),
         );
+        let cap =
+            egui::Rect::from_center_size(egui::pos2(px, rect.top() + 6.0), egui::vec2(10.0, 10.0));
+        painter.rect_filled(cap, 5.0, ACCENT_PURPLE);
     }
 }

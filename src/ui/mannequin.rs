@@ -81,10 +81,26 @@ impl MannequinMesh {
             (a as usize) < raw.len() && (b as usize) < raw.len() && (c as usize) < raw.len()
         });
 
-        // Auto-bind each vertex to its nearest Mixamo body bone in UE4 A-pose (-/+ 45 deg arms)
+        // Auto-bind each vertex to its nearest Mixamo body bone in UE4 Mannequin A-pose
         let mut bind_local = [Mat3::IDENTITY; BONE_COUNT];
-        bind_local[16] = Mat3::from_rotation_z(-45.0_f32.to_radians());
-        bind_local[17] = Mat3::from_rotation_z(45.0_f32.to_radians());
+        for (sign, shoulder, arm, forearm, hand) in [
+            (1.0_f32, 13usize, 16usize, 18usize, 20usize),
+            (-1.0_f32, 14usize, 17usize, 19usize, 21usize),
+        ] {
+            let ry = |deg: f32| Mat3::from_rotation_y((deg * sign).to_radians());
+            let rz = |deg: f32| Mat3::from_rotation_z((deg * sign).to_radians());
+            bind_local[shoulder] = ry(-10.0) * rz(-6.0);
+            bind_local[arm] = ry(24.0) * rz(-46.0);
+            bind_local[forearm] = ry(-42.0) * rz(2.0);
+            let forearm_world = bind_local[shoulder] * bind_local[arm] * bind_local[forearm];
+            // Local +X points outboard (+X) on left hand and inboard (+X across body) on right hand.
+            let palm_x = Vec3::new(0.65, -0.75 * sign, -0.04 * sign).normalize();
+            let palm_z = Vec3::Z;
+            let palm_y = palm_z.cross(palm_x).normalize();
+            let palm_z = palm_x.cross(palm_y).normalize();
+            let hand_world = Mat3::from_cols(palm_x, palm_y, palm_z);
+            bind_local[hand] = forearm_world.transpose() * hand_world;
+        }
         let (bind_pos, bind_rot) = rig.fk(rig.rest[0], &bind_local);
 
         const SKIN_BONES: usize = BONE_COUNT - FACE_BONE_COUNT;
@@ -126,9 +142,12 @@ impl MannequinMesh {
                     };
                     let palm = bind_pos[knuckle] - bind_pos[wrist];
                     let local = v - bind_pos[wrist];
+                    let is_thumb = matches!(j, 22..=24 | 37..=39);
+                    let min_dot = if is_thumb { 0.05 } else { 0.35 };
+                    let max_rad = if is_thumb { 0.16 } else { 0.085 };
                     if v.x * sign < torso_max_x
-                        || local.dot(palm) < 0.35 * palm.length_squared()
-                        || local.cross(palm).length() > 0.07 * rig.scale * palm.length()
+                        || local.dot(palm) < min_dot * palm.length_squared()
+                        || local.cross(palm).length() > max_rad * rig.scale * palm.length()
                     {
                         continue;
                     }
@@ -315,16 +334,21 @@ mod tests {
         let rest = PoseFrame::neutral(&rig, 0, 0.0, rig.rest[0]);
         let before = mesh.deform(&rest);
         for (base, sign) in [(22, 1.0_f32), (37, -1.0)] {
-            let mut curled = rest.clone();
             for f in 0..5 {
+                let mut curled = rest.clone();
                 curled.local_rotations[base + 3 * f] = Mat3::from_rotation_z(-sign * 0.5);
+                curled.update_fk(&rig);
+                let after = mesh.deform(&curled);
+                let moved = before
+                    .iter()
+                    .zip(after)
+                    .filter(|(p, q)| p.distance(*q) > 0.005)
+                    .count();
+                assert!(
+                    moved > 0,
+                    "no visible movement for finger {f} at base {base}"
+                );
             }
-            curled.update_fk(&rig);
-            let after = mesh.deform(&curled);
-            assert!(
-                before.iter().zip(after).any(|(p, q)| p.distance(q) > 0.01),
-                "no visible movement for fingers {base}"
-            );
         }
     }
 }

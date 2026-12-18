@@ -211,6 +211,7 @@ pub struct RtmposePipeline {
     retargeters: HashMap<u64, PoseRetargeter>,
     last_good_coco: HashMap<u64, [Point; 17]>,
     hand_caches: HashMap<u64, HandRotationCache>,
+    last_3d_hand_ts: HashMap<(u64, bool), f64>,
 }
 
 impl RtmposePipeline {
@@ -246,9 +247,15 @@ impl RtmposePipeline {
         } else {
             None
         };
-        let hand_session = if !wholebody && hands && hand_3d_session.is_none() {
-            let hand_path = ensure_model(model_dir, ModelId::RtmposeHand)?;
-            Some(build_ort_session(&hand_path, backend)?)
+        let hand_session = if !wholebody && hands {
+            if hand_3d_session.is_none() {
+                let hand_path = ensure_model(model_dir, ModelId::RtmposeHand)?;
+                Some(build_ort_session(&hand_path, backend)?)
+            } else {
+                ensure_model(model_dir, ModelId::RtmposeHand)
+                    .ok()
+                    .and_then(|p| build_ort_session(&p, backend).ok())
+            }
         } else {
             None
         };
@@ -265,6 +272,7 @@ impl RtmposePipeline {
             retargeters: HashMap::new(),
             last_good_coco: HashMap::new(),
             hand_caches: HashMap::new(),
+            last_3d_hand_ts: HashMap::new(),
         })
     }
 
@@ -310,6 +318,8 @@ impl RtmposePipeline {
             self.retargeters.retain(|id, _| self.tracker.has_id(*id));
             self.last_good_coco.retain(|id, _| self.tracker.has_id(*id));
             self.hand_caches.retain(|id, _| self.tracker.has_id(*id));
+            self.last_3d_hand_ts
+                .retain(|(id, _), _| self.tracker.has_id(*id));
             return Ok(Vec::new());
         }
         let track_ids = self.tracker.assign(&detections);
@@ -326,6 +336,8 @@ impl RtmposePipeline {
         self.retargeters.retain(|id, _| self.tracker.has_id(*id));
         self.last_good_coco.retain(|id, _| self.tracker.has_id(*id));
         self.hand_caches.retain(|id, _| self.tracker.has_id(*id));
+        self.last_3d_hand_ts
+            .retain(|(id, _), _| self.tracker.has_id(*id));
         let mut results = Vec::with_capacity(detections.len());
 
         for (bbox, track_id) in detections.into_iter().zip(track_ids) {
@@ -475,7 +487,7 @@ impl RtmposePipeline {
                             let wrist = Vec2::new(coco[wrist_idx].x, coco[wrist_idx].y);
                             let delta = wrist - elbow;
                             let len = delta.length();
-                            if len >= 24.0 {
+                            if len >= 16.0 {
                                 let up = delta.normalize_or_zero();
                                 let up = if up.length_squared() > 0.5 {
                                     up
@@ -485,7 +497,7 @@ impl RtmposePipeline {
                                 Some((
                                     wrist + up * (len * 0.35),
                                     up,
-                                    (len * 1.4).clamp(64.0, img_w.max(img_h).max(64.0)),
+                                    (len * 1.5).clamp(64.0, img_w.max(img_h).max(64.0)),
                                     wrist,
                                 ))
                             } else {
@@ -496,25 +508,33 @@ impl RtmposePipeline {
                             if let Some(hand) =
                                 run_hand_landmarker_crop(h3d, img, center, up, side)?
                             {
-                                // A high score on an upscaled crop is not reliable 3D evidence
-                                // when the source palm occupies only a few pixels.
-                                if hand.palm_span_px >= 20.0
-                                    && hand.wrist_px.distance(expected_wrist) <= side * 0.28
+                                let min_conf = if hand.palm_span_px < 18.0 { 0.48 } else { 0.35 };
+                                // Reject tiny upscaled noise while still tracking clear hands in portrait/480p video.
+                                if hand.palm_span_px >= 10.0
+                                    && hand.wrist_px.distance(expected_wrist) <= side * 0.32
                                 {
                                     solved_3d = try_apply_hand_landmarks(
                                         &hand.world,
                                         is_right,
                                         rig,
                                         &mut pose,
-                                        0.35,
+                                        min_conf,
                                         false,
                                     );
                                 }
                             }
                         }
                     }
+                    if solved_3d {
+                        self.last_3d_hand_ts.insert((track_id, is_right), timestamp);
+                    }
+                    let recent_3d = self
+                        .last_3d_hand_ts
+                        .get(&(track_id, is_right))
+                        .is_some_and(|&t| (timestamp - t) >= 0.0 && (timestamp - t) <= 0.25);
                     let mut solved_2d = false;
-                    if !solved_3d {
+                    // Avoid snapping between 3D wrist roll and flat planar 2D hand on brief 3D dropouts.
+                    if !solved_3d && !recent_3d {
                         if let Some(ref hpts) = wb_hand {
                             let avg_c = hpts.iter().map(|p| p.confidence).sum::<f32>() / 21.0;
                             let px_palm = (hpts[9].x - hpts[0].x).hypot(hpts[9].y - hpts[0].y);
@@ -632,47 +652,79 @@ fn apply_hand_2d(
     try_apply_hand_landmarks(&planar, is_right, rig, frame, 0.30, true)
 }
 
-/// Suppresses single-joint dropouts, limb phantom spikes, and contralateral wrist stealing.
+/// Suppresses single-joint dropouts, limb phantom spikes, and contralateral limb stealing.
 fn sanitize_coco_frame(c: &mut [Point; 17], prev: &[Point; 17]) {
     let sh_mid_p = Vec2::new((prev[5].x + prev[6].x) * 0.5, (prev[5].y + prev[6].y) * 0.5);
     let hip_mid_p = Vec2::new(
         (prev[11].x + prev[12].x) * 0.5,
         (prev[11].y + prev[12].y) * 0.5,
     );
+    let sh_mid_c = Vec2::new((c[5].x + c[6].x) * 0.5, (c[5].y + c[6].y) * 0.5);
+    let hip_mid_c = Vec2::new((c[11].x + c[12].x) * 0.5, (c[11].y + c[12].y) * 0.5);
     let torso_px = (sh_mid_p - hip_mid_p).length().max(24.0);
+    let torso_shift = ((sh_mid_c - sh_mid_p) + (hip_mid_c - hip_mid_p)) * 0.5;
+    let torso_shift = if torso_shift.is_finite() && torso_shift.length() < torso_px * 0.5 {
+        torso_shift
+    } else {
+        Vec2::ZERO
+    };
     let raw_c = *c;
     for i in 0..17 {
+        let shifted_prev = Vec2::new(prev[i].x, prev[i].y) + torso_shift;
+        let jump = Vec2::new(c[i].x - shifted_prev.x, c[i].y - shifted_prev.y).length();
         let hold_prev = if c[i].confidence < 0.22 && prev[i].confidence >= 0.25 {
             true
         } else if matches!(i, 7..=10 | 13..=16) {
-            let jump = Vec2::new(c[i].x - prev[i].x, c[i].y - prev[i].y).length();
-            let spike = jump > torso_px * 0.55 && c[i].confidence < 0.60;
-            let wrist_steal = if matches!(i, 9 | 10) {
-                let opp = if i == 9 { 10 } else { 9 };
-                let elb = if i == 9 { 7 } else { 8 };
+            let spike = jump > torso_px * 0.58 && c[i].confidence < 0.52;
+            let limb_steal = if matches!(i, 7..=10) {
+                let opp = match i {
+                    7 => 8,
+                    8 => 7,
+                    9 => 10,
+                    _ => 9,
+                };
+                let parent = match i {
+                    7 => 5,
+                    8 => 6,
+                    9 => 7,
+                    _ => 8,
+                };
                 let dist_opp =
                     Vec2::new(raw_c[i].x - raw_c[opp].x, raw_c[i].y - raw_c[opp].y).length();
-                let dist_elb = Vec2::new(raw_c[i].x - c[elb].x, raw_c[i].y - c[elb].y).length();
-                let prev_elb = Vec2::new(prev[i].x - c[elb].x, prev[i].y - c[elb].y).length();
-                c[i].confidence < 0.45
-                    && ((raw_c[opp].confidence > 0.50
-                        && dist_opp < torso_px * 0.30
-                        && jump > torso_px * 0.40)
-                        || (dist_elb > torso_px * 1.45 && prev_elb < torso_px * 1.25))
+                let dist_parent =
+                    Vec2::new(raw_c[i].x - c[parent].x, raw_c[i].y - c[parent].y).length();
+                let prev_parent =
+                    Vec2::new(shifted_prev.x - c[parent].x, shifted_prev.y - c[parent].y).length();
+                let max_seg = if matches!(i, 7 | 8) { 1.25 } else { 1.45 };
+                (c[i].confidence < 0.50
+                    && raw_c[opp].confidence > 0.48
+                    && dist_opp < torso_px * 0.30
+                    && jump > torso_px * 0.40)
+                    || (c[i].confidence < 0.50
+                        && dist_parent > torso_px * max_seg
+                        && prev_parent < torso_px * (max_seg - 0.15))
             } else {
                 false
             };
-            spike || wrist_steal
+            spike || limb_steal
         } else {
-            false
+            jump > torso_px * 0.55 && c[i].confidence < 0.42 && prev[i].confidence >= 0.35
         };
         if hold_prev {
-            c[i] = Point::new(
-                prev[i].x,
-                prev[i].y,
-                prev[i].z,
-                (prev[i].confidence * 0.96).max(0.26),
-            );
+            let dst = if matches!(i, 7..=10 | 13..=16) {
+                shifted_prev
+            } else {
+                Vec2::new(prev[i].x, prev[i].y)
+            };
+            // Ease toward sustained new detections after brief holds so a moving limb never teleports.
+            let blend = if prev[i].confidence < 0.45 && c[i].confidence >= 0.35 {
+                0.35
+            } else {
+                0.0
+            };
+            let nx = dst.x + (c[i].x - dst.x) * blend;
+            let ny = dst.y + (c[i].y - dst.y) * blend;
+            c[i] = Point::new(nx, ny, prev[i].z, (prev[i].confidence * 0.96).max(0.26));
         }
     }
 }

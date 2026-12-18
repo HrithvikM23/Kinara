@@ -226,7 +226,11 @@ impl BlenderStreamServer {
             clients: Vec::new(),
             rig: StreamRig::from_rig(rig),
             sequence: 0,
-            fps: fps.clamp(1.0, 240.0),
+            fps: if fps.is_finite() {
+                fps.clamp(1.0, 240.0)
+            } else {
+                30.0
+            },
             recorded_actors: HashMap::new(),
             last_actors: Vec::new(),
         })
@@ -579,7 +583,7 @@ pub fn encode_packet(tag: u8, payload: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -589,8 +593,15 @@ fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
-/// Pure-Rust SHA-256 matching `hashlib.sha256` (zero extra crate dependency).
-fn sha256(input: &[u8]) -> [u8; 32] {
+/// Streaming pure-Rust SHA-256 matching `hashlib.sha256` (zero extra crate dependency).
+pub(crate) struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256 {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -603,19 +614,20 @@ fn sha256(input: &[u8]) -> [u8; 32] {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let mut msg = input.to_vec();
-    let bit_len = (input.len() as u64) * 8;
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for block in msg.as_chunks::<64>().0 {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
@@ -628,14 +640,14 @@ fn sha256(input: &[u8]) -> [u8; 32] {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = self.state;
+        for (i, &k) in Self::K.iter().enumerate() {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let temp1 = hh
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(K[i])
+                .wrapping_add(k)
                 .wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
@@ -649,15 +661,60 @@ fn sha256(input: &[u8]) -> [u8; 32] {
             b = a;
             a = temp1.wrapping_add(temp2);
         }
-        for (hv, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+        for (hv, add) in self.state.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
             *hv = hv.wrapping_add(add);
         }
     }
-    let mut out = [0u8; 32];
-    for (i, &v) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+
+    pub(crate) fn update(&mut self, mut input: &[u8]) {
+        self.total_bytes = self.total_bytes.saturating_add(input.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(input.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&input[..take]);
+            self.buf_len += take;
+            input = &input[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        let (chunks, rest) = input.as_chunks::<64>();
+        for chunk in chunks {
+            self.compress(chunk);
+        }
+        if !rest.is_empty() {
+            self.buf[..rest.len()].copy_from_slice(rest);
+            self.buf_len = rest.len();
+        }
     }
-    out
+
+    pub(crate) fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_bytes.saturating_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+        let mut out = [0u8; 32];
+        for (i, &v) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+        }
+        out
+    }
+}
+
+fn sha256(input: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(input);
+    h.finalize()
 }
 
 #[cfg(test)]

@@ -3,10 +3,12 @@
 use anyhow::{bail, Context, Result};
 use image::RgbImage;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
+use crate::network::{hex_encode, Sha256};
 use crate::skeleton::{BoundingBox, Point};
 
 static ORT_ENV: OnceLock<std::result::Result<ort::environment::Environment, String>> =
@@ -64,6 +66,7 @@ pub struct ModelSpec {
     pub filename: &'static str,
     pub url: &'static str,
     pub min_bytes: u64,
+    pub sha256: &'static str,
 }
 
 pub const ALL_MODELS: [ModelId; 13] = [
@@ -94,9 +97,11 @@ pub fn model_status(model_dir: &Path, id: ModelId) -> ModelStatus {
     let spec = model_spec(id);
     let target = model_dir.join(spec.filename);
     match fs::metadata(&target) {
-        Ok(meta) if meta.len() >= spec.min_bytes => ModelStatus::Ready(meta.len()),
-        Ok(meta) => ModelStatus::Incomplete(meta.len()),
-        Err(_) => ModelStatus::Missing,
+        Ok(meta) if meta.is_file() && meta.len() >= spec.min_bytes => {
+            ModelStatus::Ready(meta.len())
+        }
+        Ok(meta) if meta.is_file() => ModelStatus::Incomplete(meta.len()),
+        _ => ModelStatus::Missing,
     }
 }
 
@@ -114,66 +119,79 @@ pub fn model_spec(id: ModelId) -> ModelSpec {
             filename: "yolox_tiny_humanart.onnx",
             url: "https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/yolox_tiny_8xb8-300e_humanart-6f3252f9.zip",
             min_bytes: 15_000_000,
+            sha256: "ceb11c07298f95c50d7c5abeb906d03340c85f23aa79e3e66966e7fb6c307250",
         },
         ModelId::YoloxCoco => ModelSpec {
             filename: "yolox_coco_cv.onnx",
             url: "https://huggingface.co/opencv/object_detection_yolox/resolve/main/object_detection_yolox_2022nov.onnx",
             min_bytes: 30_000_000,
+            sha256: "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063",
         },
         ModelId::RtmposeBody => ModelSpec {
             filename: "rtmpose_m_body.onnx",
             url: "https://huggingface.co/bukuroo/RTMPose-ONNX/resolve/main/rtmpose-m.onnx",
             min_bytes: 50_000_000,
+            sha256: "8ed9cd4724582d00e7978c297472365946277185ecc448d4ad47f4f376ae3208",
         },
         ModelId::RtmposeHand => ModelSpec {
             filename: "rtmpose_m_hand.onnx",
             url: "https://huggingface.co/bukuroo/RTMPose-ONNX/resolve/main/rtmpose-m-hand.onnx",
             min_bytes: 50_000_000,
+            sha256: "39e858936bca0f94c09847d4e70b68a51d6c0adac61f36b457fcadb54621cd29",
         },
         ModelId::RtmposeWholebody => ModelSpec {
             filename: "rtmpose_m_wholebody.onnx",
             url: "https://huggingface.co/bukuroo/RTMPose-ONNX/resolve/main/rtmpose-m-wholebody.onnx",
             min_bytes: 65_000_000,
+            sha256: "465259a2e6c0f434ec5a5097640d6a439106c423e942ddbab7c6eaa02cc00c8a",
         },
         ModelId::MpPersonDet => ModelSpec {
             filename: "mp_person_det.onnx",
             url: "https://huggingface.co/opencv/person_detection_mediapipe/resolve/main/person_detection_mediapipe_2023mar.onnx",
             min_bytes: 10_000_000,
+            sha256: "47fd5599d6fa17608f03e0eb0ae230baa6e597d7e8a2c8199fe00abea55a701f",
         },
         ModelId::MpPoseLite => ModelSpec {
             filename: "blaze_pose_lite.onnx",
             url: "https://huggingface.co/unity/inference-engine-blaze-pose/resolve/main/models/pose_landmarks_detector_lite.onnx",
             min_bytes: 4_000_000,
+            sha256: "c9661bfb07f5baf0638cd67263d16b71d6512ae94908a069be0ade7f529b7248",
         },
         ModelId::MpPoseFull => ModelSpec {
             filename: "blaze_pose_full.onnx",
             url: "https://huggingface.co/unity/inference-engine-blaze-pose/resolve/main/models/pose_landmarks_detector_full.onnx",
             min_bytes: 10_000_000,
+            sha256: "ae17ee8f076a5bbc28f65b939f46139c10f10c51ec4392a011e56d06d3f76c5d",
         },
         ModelId::MpPoseHeavy => ModelSpec {
             filename: "blaze_pose_heavy.onnx",
             url: "https://huggingface.co/unity/inference-engine-blaze-pose/resolve/main/models/pose_landmarks_detector_heavy.onnx",
             min_bytes: 45_000_000,
+            sha256: "717c32b11d95e214612e2ff0edf825c38a8dd24c9b7c99f34f52f89431c68453",
         },
         ModelId::MpPalmDet => ModelSpec {
             filename: "mp_palm_det.onnx",
             url: "https://huggingface.co/opencv/palm_detection_mediapipe/resolve/main/palm_detection_mediapipe_2023feb.onnx",
             min_bytes: 3_000_000,
+            sha256: "78ff51c38496b7fc8b8ebdb6cc8c1abb02fa6c38427c6848254cdaba57fcce7c",
         },
         ModelId::MpHand => ModelSpec {
             filename: "mp_hand_cv.onnx",
             url: "https://huggingface.co/opencv/handpose_estimation_mediapipe/resolve/main/handpose_estimation_mediapipe_2023feb.onnx",
             min_bytes: 3_500_000,
+            sha256: "db0898ae717b76b075d9bf563af315b29562e11f8df5027a1ef07b02bef6d81c",
         },
         ModelId::MpFaceDet => ModelSpec {
             filename: "mp_face_det.onnx",
             url: "https://huggingface.co/unity/inference-engine-blaze-face/resolve/main/models/blaze_face_short_range.onnx",
             min_bytes: 300_000,
+            sha256: "587fa34c93de9a523e691669d2405671d67faad86e595e9a63c6d3db401f18f4",
         },
         ModelId::MpFaceMesh => ModelSpec {
             filename: "mp_face_mesh.onnx",
             url: "https://huggingface.co/astaileyyoung/FaceMeshONNX/resolve/main/mesh.onnx",
             min_bytes: 4_500_000,
+            sha256: "c334c26b128dfc709da0f353c6157ac340b785f5f25cdab5dbea12bbea243172",
         },
     }
 }
@@ -242,18 +260,60 @@ impl Drop for DownloadDir {
     }
 }
 
-/// Ensures the requested ONNX model exists in the local cache, fetching it if needed.
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("Failed to open {path:?} for SHA-256 verification"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_encode(&hasher.finalize()))
+}
+
+fn verify_model_integrity(
+    path: &Path,
+    filename: &str,
+    min_bytes: u64,
+    expected_sha256: &str,
+) -> Result<()> {
+    let len = fs::metadata(path)?.len();
+    anyhow::ensure!(
+        len >= min_bytes,
+        "Model {filename} is truncated ({len} bytes < expected {min_bytes} bytes)"
+    );
+    let got = sha256_file(path)?;
+    anyhow::ensure!(
+        got == expected_sha256,
+        "SHA-256 mismatch for {filename}: got {got}, expected {expected_sha256}"
+    );
+    Ok(())
+}
+
+/// Ensures the requested ONNX model exists in the local cache, fetching and verifying it if needed.
 pub fn ensure_model(model_dir: &Path, id: ModelId) -> Result<PathBuf> {
     let spec = model_spec(id);
     fs::create_dir_all(model_dir)?;
     let target = model_dir.join(spec.filename);
-    if fs::metadata(&target).is_ok_and(|m| m.is_file() && m.len() >= spec.min_bytes) {
-        return Ok(target);
-    }
     anyhow::ensure!(
         !target.is_dir(),
         "Expected a model file but found a directory: {target:?}"
     );
+    if fs::metadata(&target).is_ok_and(|m| m.is_file() && m.len() >= spec.min_bytes) {
+        match verify_model_integrity(&target, spec.filename, spec.min_bytes, spec.sha256) {
+            Ok(()) => return Ok(target),
+            Err(err) => {
+                eprintln!(
+                    "[Kinara] Cached {} failed verification ({err}); re-fetching.",
+                    spec.filename
+                );
+            }
+        }
+    }
 
     eprintln!("[Kinara] Fetching model {} -> {:?}", spec.filename, target);
     let staging = DownloadDir::create(model_dir)?;
@@ -263,9 +323,18 @@ pub fn ensure_model(model_dir: &Path, id: ModelId) -> Result<PathBuf> {
         .join(if is_zip { "model.zip" } else { "model.onnx" });
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
     let mut cmd = Command::new(curl);
-    cmd.args(["-sSfL", "--retry", "2", "-o"])
-        .arg(&downloaded)
-        .arg(spec.url);
+    cmd.args([
+        "-sSfL",
+        "--connect-timeout",
+        "30",
+        "--retry",
+        "3",
+        "--retry-delay",
+        "2",
+        "-o",
+    ])
+    .arg(&downloaded)
+    .arg(spec.url);
     configure_no_window(&mut cmd);
     let status = cmd
         .status()
@@ -313,13 +382,7 @@ pub fn ensure_model(model_dir: &Path, id: ModelId) -> Result<PathBuf> {
     } else {
         downloaded
     };
-    let len = fs::metadata(&onnx)?.len();
-    anyhow::ensure!(
-        len >= spec.min_bytes,
-        "Downloaded {} is truncated ({len} bytes < expected {} bytes)",
-        spec.filename,
-        spec.min_bytes
-    );
+    verify_model_integrity(&onnx, spec.filename, spec.min_bytes, spec.sha256)?;
     fs::rename(&onnx, &target)
         .with_context(|| format!("Could not place model in cache at {target:?}"))?;
     Ok(target)
@@ -789,6 +852,24 @@ mod tests {
         let statuses = all_model_statuses(&dir);
         assert_eq!(statuses.len(), ALL_MODELS.len());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_model_integrity_verification_rejects_corrupt_and_checks_sha256() {
+        let staging = DownloadDir::create(&std::env::temp_dir()).unwrap();
+        let path = staging.0.join("corrupt.onnx");
+        let spec = model_spec(ModelId::MpFaceDet);
+        fs::write(&path, vec![0u8; spec.min_bytes as usize]).unwrap();
+
+        let err =
+            verify_model_integrity(&path, spec.filename, spec.min_bytes, spec.sha256).unwrap_err();
+        assert!(
+            err.to_string().contains("SHA-256 mismatch"),
+            "unexpected error: {err}"
+        );
+
+        let actual_sha = sha256_file(&path).unwrap();
+        verify_model_integrity(&path, spec.filename, spec.min_bytes, &actual_sha).unwrap();
     }
 
     #[test]

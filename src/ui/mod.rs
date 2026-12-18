@@ -1,8 +1,15 @@
 //! Native desktop studio UI and live 3D skeleton viewport (`kinara ui`).
 
+pub mod antigravity;
 pub mod mannequin;
 pub mod timeline;
 pub mod viewport3d;
+pub mod wave_effect;
+
+pub(crate) const ACCENT_PURPLE: egui::Color32 = egui::Color32::from_rgb(168, 85, 247);
+pub(crate) const ACCENT_PURPLE_SOFT: egui::Color32 = egui::Color32::from_rgb(192, 132, 252);
+pub(crate) const ACCENT_PURPLE_DEEP: egui::Color32 = egui::Color32::from_rgb(92, 52, 152);
+pub(crate) const GLINT_WHITE: egui::Color32 = egui::Color32::WHITE;
 
 use anyhow::Result;
 use eframe::egui;
@@ -24,9 +31,18 @@ use crate::network::{BlenderStreamServer, BLENDER_STREAM_PORT};
 use crate::skeleton::{MixamoRig, PoseFrame, BONE_COUNT};
 use crate::solver::{apply_face_bones_from_blendshapes, LiveFootLock, PoseTemporalFilter};
 use crate::video::{is_camera_source, VideoInputSource};
+use antigravity::{AntigravityConfig, AntigravityEffect, ColorMode, ParticleShape};
 use mannequin::MannequinMesh;
 use timeline::{draw_timeline, ClipTarget, TimelineState};
 use viewport3d::{draw_3d_viewport, ViewportCamera};
+use wave_effect::{WaveFieldConfig, WaveFieldEffect};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackgroundEffect {
+    Antigravity,
+    WaveGlow,
+    Off,
+}
 
 #[derive(Default)]
 struct UiSharedState {
@@ -81,6 +97,18 @@ pub struct KinaraApp {
     face_tex: Option<egui::TextureHandle>,
     viewport_cam: ViewportCamera,
     timeline: TimelineState,
+    header_wave: WaveFieldEffect,
+    controls_wave: WaveFieldEffect,
+    timeline_wave: WaveFieldEffect,
+    terminal_wave: WaveFieldEffect,
+    header_antigravity: AntigravityEffect,
+    controls_antigravity: AntigravityEffect,
+    timeline_antigravity: AntigravityEffect,
+    terminal_antigravity: AntigravityEffect,
+    feed_antigravity: AntigravityEffect,
+    bg_effect: BackgroundEffect,
+    antigravity_shape: ParticleShape,
+    antigravity_color_mode: ColorMode,
     latest_capture_sec: f64,
     show_controls: bool,
     show_timeline: bool,
@@ -164,6 +192,18 @@ impl Default for KinaraApp {
             face_tex: None,
             viewport_cam: ViewportCamera::default(),
             timeline: TimelineState::default(),
+            header_wave: WaveFieldEffect::new(),
+            controls_wave: WaveFieldEffect::new(),
+            timeline_wave: WaveFieldEffect::new(),
+            terminal_wave: WaveFieldEffect::new(),
+            header_antigravity: AntigravityEffect::new(),
+            controls_antigravity: AntigravityEffect::new(),
+            timeline_antigravity: AntigravityEffect::new(),
+            terminal_antigravity: AntigravityEffect::new(),
+            feed_antigravity: AntigravityEffect::new(),
+            bg_effect: BackgroundEffect::Antigravity,
+            antigravity_shape: ParticleShape::Capsule,
+            antigravity_color_mode: ColorMode::Conic,
             latest_capture_sec: 0.0,
             show_controls: true,
             show_timeline: true,
@@ -260,19 +300,57 @@ impl KinaraApp {
         self.theme_applied = true;
         let mut style = (*ctx.style()).clone();
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.button_padding = egui::vec2(12.0, 5.0);
         style.visuals = egui::Visuals::dark();
         style.visuals.panel_fill = egui::Color32::from_rgb(9, 16, 32);
         style.visuals.window_fill = egui::Color32::from_rgb(12, 21, 42);
         style.visuals.extreme_bg_color = egui::Color32::from_rgb(7, 13, 27);
         style.visuals.faint_bg_color = egui::Color32::from_rgb(14, 24, 48);
+        style.visuals.window_corner_radius = egui::CornerRadius::same(12);
+        style.visuals.menu_corner_radius = egui::CornerRadius::same(10);
+        style.visuals.window_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(88, 56, 148));
+        style.visuals.slider_trailing_fill = true;
+        style.visuals.hyperlink_color = ACCENT_PURPLE_SOFT;
+
+        let pill_radius = egui::CornerRadius::same(12);
+
         style.visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(15, 27, 52);
+        style.visuals.widgets.noninteractive.weak_bg_fill = egui::Color32::from_rgb(15, 27, 52);
         style.visuals.widgets.noninteractive.bg_stroke =
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(28, 50, 92));
-        style.visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(20, 36, 68);
-        style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(30, 56, 104);
-        style.visuals.widgets.active.bg_fill = egui::Color32::from_rgb(42, 118, 210);
-        style.visuals.selection.bg_fill = egui::Color32::from_rgb(36, 102, 188);
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 54, 98));
+        style.visuals.widgets.noninteractive.fg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(228, 234, 250));
+        style.visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(8);
+
+        style.visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(20, 32, 66);
+        style.visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(22, 34, 70);
+        style.visuals.widgets.inactive.bg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(96, 62, 158));
+        style.visuals.widgets.inactive.fg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(244, 242, 255));
+        style.visuals.widgets.inactive.corner_radius = pill_radius;
+
+        style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(58, 36, 108);
+        style.visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(68, 42, 126);
+        style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.2_f32, ACCENT_PURPLE);
+        style.visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.5_f32, GLINT_WHITE);
+        style.visuals.widgets.hovered.corner_radius = pill_radius;
+
+        style.visuals.widgets.active.bg_fill = ACCENT_PURPLE;
+        style.visuals.widgets.active.weak_bg_fill = ACCENT_PURPLE;
+        style.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.2_f32, GLINT_WHITE);
+        style.visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, GLINT_WHITE);
+        style.visuals.widgets.active.corner_radius = pill_radius;
+
+        style.visuals.widgets.open.bg_fill = egui::Color32::from_rgb(48, 30, 94);
+        style.visuals.widgets.open.weak_bg_fill = egui::Color32::from_rgb(48, 30, 94);
+        style.visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_PURPLE);
+        style.visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, GLINT_WHITE);
+        style.visuals.widgets.open.corner_radius = pill_radius;
+
+        style.visuals.selection.bg_fill = ACCENT_PURPLE;
+        style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, GLINT_WHITE);
         ctx.set_style(style);
     }
 
@@ -843,6 +921,63 @@ fn update_texture(
     }
 }
 
+struct PanelEffectTargets<'a> {
+    wave: &'a mut WaveFieldEffect,
+    antigravity: &'a mut AntigravityEffect,
+    wave_opacity: f32,
+    antigravity_opacity: f32,
+    particle_count: usize,
+    full_height: bool,
+}
+
+fn finish_panel_effect(
+    ui: &egui::Ui,
+    slot: egui::layers::ShapeIdx,
+    bg_effect: BackgroundEffect,
+    shape: ParticleShape,
+    color_mode: ColorMode,
+    targets: PanelEffectTargets<'_>,
+) {
+    if bg_effect == BackgroundEffect::Off {
+        return;
+    }
+    let min_r = ui.min_rect();
+    let max_r = ui.max_rect();
+    let rect = egui::Rect::from_min_max(
+        min_r.min,
+        egui::pos2(
+            max_r.max.x.max(min_r.max.x),
+            if targets.full_height {
+                max_r.max.y.max(min_r.max.y)
+            } else {
+                min_r.max.y
+            },
+        ),
+    )
+    .expand2(egui::vec2(8.0, 4.0))
+    .intersect(ui.clip_rect());
+
+    let built = match bg_effect {
+        BackgroundEffect::Antigravity => {
+            let cfg = AntigravityConfig::kinara_panel(
+                targets.antigravity_opacity,
+                targets.particle_count,
+                shape,
+                color_mode,
+            );
+            targets.antigravity.build_shape(ui, rect, &cfg)
+        }
+        BackgroundEffect::WaveGlow => {
+            let cfg = WaveFieldConfig::kinara_purple_swell(targets.wave_opacity);
+            targets.wave.build_shape(ui, rect, &cfg)
+        }
+        BackgroundEffect::Off => None,
+    };
+    if let Some(built_shape) = built {
+        ui.painter().set(slot, built_shape);
+    }
+}
+
 impl KinaraApp {
     fn render_ui(&mut self, ctx: &egui::Context) {
         self.apply_studio_theme(ctx);
@@ -902,12 +1037,16 @@ impl KinaraApp {
         }
 
         egui::TopBottomPanel::top("kinara_header").show(ctx, |ui| {
+            let header_slot = ui.painter().add(egui::Shape::Noop);
             egui::menu::bar(ui, |ui| {
-                ui.strong(
-                    egui::RichText::new("Kinara")
-                        .size(15.0)
-                        .color(egui::Color32::from_rgb(96, 195, 255)),
-                );
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(26, 24, 62))
+                    .stroke(egui::Stroke::new(1.0_f32, ACCENT_PURPLE))
+                    .corner_radius(12.0)
+                    .inner_margin(egui::Margin::symmetric(10, 2))
+                    .show(ui, |ui| {
+                        ui.strong(egui::RichText::new("Kinara").size(14.5).color(GLINT_WHITE));
+                    });
                 ui.separator();
 
                 ui.menu_button("File", |ui| {
@@ -943,6 +1082,35 @@ impl KinaraApp {
                     ui.checkbox(&mut self.show_terminal, "Terminal");
                     ui.separator();
                     ui.checkbox(&mut self.viewport_cam.show_bones, "3D Skeleton Overlay");
+                    ui.menu_button("Background Effect", |ui| {
+                        ui.radio_value(
+                            &mut self.bg_effect,
+                            BackgroundEffect::Antigravity,
+                            "Antigravity (Particles)",
+                        );
+                        ui.radio_value(
+                            &mut self.bg_effect,
+                            BackgroundEffect::WaveGlow,
+                            "Wave Glow (MicroSlats)",
+                        );
+                        ui.radio_value(&mut self.bg_effect, BackgroundEffect::Off, "Off");
+                        if self.bg_effect == BackgroundEffect::Antigravity {
+                            ui.separator();
+                            ui.label(egui::RichText::new("Particle Shape").small().strong());
+                            for shape in ParticleShape::ALL {
+                                ui.radio_value(&mut self.antigravity_shape, shape, shape.label());
+                            }
+                            ui.separator();
+                            ui.label(egui::RichText::new("Color Mode").small().strong());
+                            for mode in ColorMode::ALL {
+                                ui.radio_value(
+                                    &mut self.antigravity_color_mode,
+                                    mode,
+                                    mode.label(),
+                                );
+                            }
+                        }
+                    });
                     if ui.button("Reset 3D Camera").clicked() {
                         self.viewport_cam = ViewportCamera {
                             show_bones: self.viewport_cam.show_bones,
@@ -1010,28 +1178,33 @@ impl KinaraApp {
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let max_pill_w = (ui.available_width() - 8.0).max(80.0);
-                    let pill_color = if status.starts_with("Error") || status.starts_with("Killed")
-                    {
-                        egui::Color32::from_rgb(165, 45, 60)
-                    } else if running {
-                        egui::Color32::from_rgb(28, 110, 195)
-                    } else if status.starts_with("Finished") {
-                        egui::Color32::from_rgb(22, 105, 85)
-                    } else {
-                        egui::Color32::from_rgb(22, 42, 78)
-                    };
+                    let max_pill_w = (ui.available_width() - 12.0).max(80.0);
+                    let (pill_color, pill_stroke) =
+                        if status.starts_with("Error") || status.starts_with("Killed") {
+                            (
+                                egui::Color32::from_rgb(165, 45, 60),
+                                egui::Color32::from_rgb(240, 120, 135),
+                            )
+                        } else if running {
+                            (ACCENT_PURPLE, GLINT_WHITE)
+                        } else if status.starts_with("Finished") {
+                            (
+                                egui::Color32::from_rgb(22, 115, 92),
+                                egui::Color32::from_rgb(120, 235, 195),
+                            )
+                        } else {
+                            (egui::Color32::from_rgb(24, 28, 64), ACCENT_PURPLE)
+                        };
                     egui::Frame::new()
                         .fill(pill_color)
-                        .corner_radius(10.0)
-                        .inner_margin(egui::Margin::symmetric(10, 2))
+                        .stroke(egui::Stroke::new(1.0_f32, pill_stroke))
+                        .corner_radius(14.0)
+                        .inner_margin(egui::Margin::symmetric(12, 3))
                         .show(ui, |ui| {
-                            ui.set_max_width((max_pill_w - 20.0).max(60.0));
+                            ui.set_max_width((max_pill_w - 26.0).max(60.0));
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(&status)
-                                        .size(12.0)
-                                        .color(egui::Color32::WHITE),
+                                    egui::RichText::new(&status).size(12.0).color(GLINT_WHITE),
                                 )
                                 .truncate(),
                             )
@@ -1039,12 +1212,28 @@ impl KinaraApp {
                         });
                 });
             });
+            finish_panel_effect(
+                ui,
+                header_slot,
+                self.bg_effect,
+                self.antigravity_shape,
+                self.antigravity_color_mode,
+                PanelEffectTargets {
+                    wave: &mut self.header_wave,
+                    antigravity: &mut self.header_antigravity,
+                    wave_opacity: 0.38,
+                    antigravity_opacity: 0.55,
+                    particle_count: 140,
+                    full_height: false,
+                },
+            );
         });
 
         if self.show_controls {
             egui::SidePanel::left("kinara_controls").min_width(280.0).show(ctx, |ui| {
+            let controls_slot = ui.painter().add(egui::Shape::Noop);
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.label(egui::RichText::new("CAPTURE SOURCES").small().strong().color(egui::Color32::from_rgb(130, 150, 175)));
+                ui.label(egui::RichText::new("CAPTURE SOURCES").small().strong().color(ACCENT_PURPLE_SOFT));
                 ui.add_enabled_ui(!running, |ui| {
                     ui.label("Body Camera / Video");
                     ui.text_edit_singleline(&mut self.input_source)
@@ -1055,7 +1244,7 @@ impl KinaraApp {
                 });
                 ui.separator();
 
-                ui.label(egui::RichText::new("SOLVER & BACKEND").small().strong().color(egui::Color32::from_rgb(130, 150, 175)));
+                ui.label(egui::RichText::new("SOLVER & BACKEND").small().strong().color(ACCENT_PURPLE_SOFT));
                 ui.add_enabled_ui(!running, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Backend:");
@@ -1106,7 +1295,7 @@ impl KinaraApp {
                     });
                 });
                 if running {
-                    ui.label(egui::RichText::new("Stop capture to switch backend or sources.").small().color(egui::Color32::from_rgb(130, 150, 175)));
+                    ui.label(egui::RichText::new("Stop capture to switch backend or sources.").small().color(egui::Color32::from_rgb(175, 175, 210)));
                 }
 
                 ui.add_enabled_ui(!running, |ui| {
@@ -1146,12 +1335,19 @@ impl KinaraApp {
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    let start_btn = egui::Button::new("Start Capture").fill(egui::Color32::from_rgb(35, 130, 185));
+                    let start_btn = egui::Button::new(
+                        egui::RichText::new("Start Capture").color(GLINT_WHITE),
+                    )
+                    .fill(ACCENT_PURPLE)
+                    .corner_radius(14.0);
                     if ui.add_enabled(!running, start_btn).clicked() {
                         self.start_worker();
                     }
                     let p_lbl = if paused { "Resume" } else { "Pause" };
-                    if ui.add_enabled(running, egui::Button::new(p_lbl)).clicked() {
+                    if ui
+                        .add_enabled(running, egui::Button::new(p_lbl).corner_radius(14.0))
+                        .clicked()
+                    {
                         let next = !paused;
                         self.pause_flag.store(next, Ordering::SeqCst);
                         let mut st = self.shared.lock().unwrap();
@@ -1160,18 +1356,22 @@ impl KinaraApp {
                             st.status = "Paused".to_string();
                         }
                     }
-                    let stop_btn = egui::Button::new("Stop").fill(egui::Color32::from_rgb(42, 85, 145));
+                    let stop_btn = egui::Button::new(egui::RichText::new("Stop").color(GLINT_WHITE))
+                        .fill(ACCENT_PURPLE_DEEP)
+                        .corner_radius(14.0);
                     if ui.add_enabled(running, stop_btn).clicked() {
                         self.stop_state.store(1, Ordering::SeqCst);
                     }
-                    let kill_btn = egui::Button::new("Kill").fill(egui::Color32::from_rgb(165, 45, 60));
+                    let kill_btn = egui::Button::new(egui::RichText::new("Kill").color(GLINT_WHITE))
+                        .fill(egui::Color32::from_rgb(165, 45, 60))
+                        .corner_radius(14.0);
                     if ui.add_enabled(running, kill_btn).clicked() {
                         self.kill_all();
                     }
                 });
 
                 ui.separator();
-                ui.label(egui::RichText::new(format!("EXPORT ({rec_len} FRAMES)")).small().strong().color(egui::Color32::from_rgb(130, 150, 175)));
+                ui.label(egui::RichText::new(format!("EXPORT ({rec_len} FRAMES)")).small().strong().color(ACCENT_PURPLE_SOFT));
                 ui.text_edit_singleline(&mut self.export_path);
                 ui.horizontal(|ui| {
                     ui.label("Rest Pose:");
@@ -1184,7 +1384,10 @@ impl KinaraApp {
                         });
                     ui.checkbox(&mut self.prepend_tpose, "Prepend T");
                 });
-                if ui.button("Save (.fbx / .bvh / .json)").clicked() {
+                let save_btn = egui::Button::new("Save (.fbx / .bvh / .json)")
+                    .stroke(egui::Stroke::new(1.0_f32, ACCENT_PURPLE))
+                    .corner_radius(14.0);
+                if ui.add(save_btn).clicked() {
                     let msg = self.export_recorded();
                     self.shared.lock().unwrap().status = msg;
                 }
@@ -1192,13 +1395,32 @@ impl KinaraApp {
                 if let Some((_, primary)) = latest_poses.first() {
                     if let Some(ref shapes) = primary.face_blendshapes {
                         ui.separator();
-                        ui.label(egui::RichText::new("FACE EXPRESSIONS").small().strong().color(egui::Color32::from_rgb(110, 185, 255)));
+                        ui.label(egui::RichText::new("FACE EXPRESSIONS").small().strong().color(ACCENT_PURPLE_SOFT));
                         for (name, val) in shapes.iter().filter(|(_, v)| *v > 0.05).take(8) {
-                            ui.add(egui::ProgressBar::new(*val).text(format!("{name}: {:.0}%", val * 100.0)));
+                            ui.add(
+                                egui::ProgressBar::new(*val)
+                                    .fill(ACCENT_PURPLE)
+                                    .text(format!("{name}: {:.0}%", val * 100.0)),
+                            );
                         }
                     }
                 }
             });
+            finish_panel_effect(
+                ui,
+                controls_slot,
+                self.bg_effect,
+                self.antigravity_shape,
+                self.antigravity_color_mode,
+                PanelEffectTargets {
+                    wave: &mut self.controls_wave,
+                    antigravity: &mut self.controls_antigravity,
+                    wave_opacity: 0.34,
+                    antigravity_opacity: 0.52,
+                    particle_count: 360,
+                    full_height: true,
+                },
+            );
             });
         }
 
@@ -1207,6 +1429,7 @@ impl KinaraApp {
                 .resizable(true)
                 .min_height(110.0)
                 .show(ctx, |ui| {
+                    let terminal_slot = ui.painter().add(egui::Shape::Noop);
                     ui.horizontal(|ui| {
                         ui.strong("TERMINAL");
                         if ui.small_button("Clear").clicked() {
@@ -1237,6 +1460,21 @@ impl KinaraApp {
                             }
                         }
                     });
+                    finish_panel_effect(
+                        ui,
+                        terminal_slot,
+                        self.bg_effect,
+                        self.antigravity_shape,
+                        self.antigravity_color_mode,
+                        PanelEffectTargets {
+                            wave: &mut self.terminal_wave,
+                            antigravity: &mut self.terminal_antigravity,
+                            wave_opacity: 0.32,
+                            antigravity_opacity: 0.48,
+                            particle_count: 200,
+                            full_height: false,
+                        },
+                    );
                 });
         }
 
@@ -1245,7 +1483,23 @@ impl KinaraApp {
                 .resizable(true)
                 .min_height(145.0)
                 .show(ctx, |ui| {
+                    let timeline_slot = ui.painter().add(egui::Shape::Noop);
                     draw_timeline(ui, &mut self.timeline);
+                    finish_panel_effect(
+                        ui,
+                        timeline_slot,
+                        self.bg_effect,
+                        self.antigravity_shape,
+                        self.antigravity_color_mode,
+                        PanelEffectTargets {
+                            wave: &mut self.timeline_wave,
+                            antigravity: &mut self.timeline_antigravity,
+                            wave_opacity: 0.42,
+                            antigravity_opacity: 0.62,
+                            particle_count: 380,
+                            full_height: true,
+                        },
+                    );
                 });
         }
 
@@ -1267,7 +1521,6 @@ impl KinaraApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             let avail = ui.available_size();
             let half_w = (avail.x * 0.42 - 8.0).max(160.0);
-            let right_w = (avail.x - half_w - 20.0).max(220.0);
 
             ui.horizontal_top(|ui| {
                 ui.allocate_ui_with_layout(
@@ -1287,7 +1540,51 @@ impl KinaraApp {
                             let scale = (half_w / tsize.x).min(body_h / tsize.y).min(1.0);
                             ui.image((tex.id(), tsize * scale));
                         } else {
-                            ui.add(egui::Label::new("Drop a video onto the timeline below.").wrap());
+                            let box_size = egui::vec2(half_w, body_h.max(80.0));
+                            let (rect, _) =
+                                ui.allocate_exact_size(box_size, egui::Sense::hover());
+                            let painter = ui.painter_at(rect);
+                            painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(8, 15, 30));
+                            if self.bg_effect == BackgroundEffect::Antigravity {
+                                let cfg = AntigravityConfig::kinara_panel(
+                                    0.85,
+                                    450,
+                                    self.antigravity_shape,
+                                    self.antigravity_color_mode,
+                                );
+                                self.feed_antigravity
+                                    .draw(ui, &painter, rect, &cfg, None);
+                            }
+                            painter.rect_stroke(
+                                rect,
+                                8.0,
+                                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 58, 104)),
+                                egui::StrokeKind::Inside,
+                            );
+                            let msg = "Drop a video onto the timeline below.";
+                            let pill_w = (rect.width() - 24.0).clamp(80.0, 276.0);
+                            let pill = egui::Rect::from_center_size(
+                                rect.center(),
+                                egui::vec2(pill_w, 34.0),
+                            );
+                            painter.rect_filled(
+                                pill,
+                                17.0,
+                                egui::Color32::from_rgba_unmultiplied(15, 24, 48, 235),
+                            );
+                            painter.rect_stroke(
+                                pill,
+                                17.0,
+                                egui::Stroke::new(1.2_f32, ACCENT_PURPLE),
+                                egui::StrokeKind::Inside,
+                            );
+                            painter.text(
+                                pill.center(),
+                                egui::Align2::CENTER_CENTER,
+                                msg,
+                                egui::FontId::proportional(13.0),
+                                GLINT_WHITE,
+                            );
                         }
 
                         if let Some(ref ftex) = self.face_tex {
@@ -1303,6 +1600,7 @@ impl KinaraApp {
 
                 ui.separator();
 
+                let right_w = ui.available_width().max(220.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(right_w, avail.y),
                     egui::Layout::top_down(egui::Align::Min),
@@ -1423,5 +1721,67 @@ mod tests {
             used.is_finite() && used.min.x >= -0.5 && used.max.x <= 1240.5,
             "UI overflowed window horizontally: {used:?}"
         );
+    }
+
+    #[test]
+    fn studio_theme_preserves_dark_blue_background_with_purple_accents() {
+        let ctx = egui::Context::default();
+        let mut app = KinaraApp::default();
+        app.apply_studio_theme(&ctx);
+        let style = ctx.style();
+        assert_eq!(style.visuals.panel_fill, egui::Color32::from_rgb(9, 16, 32));
+        assert_eq!(
+            style.visuals.window_fill,
+            egui::Color32::from_rgb(12, 21, 42)
+        );
+        assert_eq!(style.visuals.widgets.active.bg_fill, ACCENT_PURPLE);
+        assert_eq!(style.visuals.widgets.active.fg_stroke.color, GLINT_WHITE);
+        assert_eq!(style.visuals.widgets.hovered.bg_stroke.color, ACCENT_PURPLE);
+        assert_eq!(
+            style.visuals.widgets.inactive.corner_radius,
+            egui::CornerRadius::same(12)
+        );
+    }
+
+    #[test]
+    fn antigravity_background_renders_all_panels_within_bounds() {
+        let ctx = egui::Context::default();
+        let mut app = KinaraApp {
+            show_terminal: true,
+            ..Default::default()
+        };
+        let raw = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1240.0, 740.0),
+            )),
+            ..Default::default()
+        };
+        let mut used = egui::Rect::NOTHING;
+        for _ in 0..2 {
+            let _ = ctx.run(raw(), |ctx| {
+                app.render_ui(ctx);
+                used = ctx.used_rect();
+            });
+        }
+        assert!(
+            used.is_finite() && used.min.x >= -0.5 && used.max.x <= 1240.5,
+            "Antigravity UI overflowed window bounds: {used:?}"
+        );
+        assert!(app
+            .feed_antigravity
+            .build_shape(
+                &egui::Ui::new(
+                    ctx.clone(),
+                    egui::Id::new("probe"),
+                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(300.0, 200.0),
+                    )),
+                ),
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 200.0)),
+                &AntigravityConfig::default()
+            )
+            .is_some());
     }
 }

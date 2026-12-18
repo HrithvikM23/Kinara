@@ -2,7 +2,7 @@
 
 use glam::{DMat3, DQuat, DVec3, Mat3, Vec3};
 
-use crate::skeleton::{MixamoRig, PoseFrame, BONE_COUNT};
+use crate::skeleton::{MixamoRig, PoseFrame, BODY_BONE_COUNT, BONE_COUNT};
 
 #[inline]
 pub fn alpha(cutoff: f64, dt: f64) -> f64 {
@@ -166,7 +166,18 @@ impl AdaptiveRotationFilter {
             }
             self.derivative[j] += d_alpha * (delta - self.derivative[j]);
             let speed = self.derivative[j].length();
-            let cutoff = (self.min_cutoff + self.beta * speed).min(self.max_cutoff);
+            // Hands/fingers (22..52) move much faster than trunk/legs; allow higher adaptive cutoffs.
+            let is_finger = (BODY_BONE_COUNT..BODY_BONE_COUNT + 30).contains(&j);
+            let (min_c, beta, max_c) = if is_finger {
+                (
+                    self.min_cutoff * 2.5,
+                    self.beta * 2.0,
+                    self.max_cutoff * 2.0,
+                )
+            } else {
+                (self.min_cutoff, self.beta, self.max_cutoff)
+            };
+            let cutoff = (min_c + beta * speed).min(max_c);
             let a = alpha(cutoff, dt);
             let residual = mat3_log_rotvec(self.value[j].transpose() * x[j]);
             if residual.is_finite() {

@@ -10,10 +10,9 @@ bl_info = {
     'description': 'Receives a live markerless bone stream from Kinara and bakes it to keyframes.',
 }
 
-import bpy
+import bpy  # type: ignore[import-not-found]
 
 from .constants import PORT
-from .stream import receiver, stop_timer, tick
 from .ui import (
     after_undo, before_load, CLASSES
 )
