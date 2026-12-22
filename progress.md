@@ -410,3 +410,25 @@ To keep the initial program distribution ultra-lightweight (~10MB binary without
 - [x] **Back-face culling disabled by `.abs()`** (`src/ui/viewport3d.rs:141`): Switched to signed `cross >= -0.05`.
 - [x] **Unchecked FBX vertex indices cause OOB panic in viewport** (`src/ui/mannequin.rs:65`): Filtered `triangles` against `raw.len()`.
 - [x] **UI thread freeze on video drop / add** (`src/ui/timeline.rs:79`, `:195`): Moved `probe_duration_sec` to background thread + `try_recv()` polling.
+
+
+### Installation
+- [ ] **HMR dependencies are not installed automatically (causes runtime failures)**
+  - *Why it is skipped*: `install.cmd` is intentionally a barebone installer for the native Rust/ONNX build (Rust toolchain check, `cargo build --release`, copying `kinara.exe`/`onnxruntime.dll`/`assets`/`blender_addon`/`tools` to `dist/`, and bundling `ffmpeg.exe`) to keep the initial footprint small without multi-GB PyTorch/CUDA and neural weights. Unlike Tier 1 ONNX models (which auto-download JIT inside the app), no Python environment or HMR packages are provisioned.
+  - *Runtime failure modes*:
+    - `install.cmd` does not check for Python, create `venv-base`, or run `pip install` for any HMR dependencies. At runtime, `src/inference/hmr.rs` (`find_python_exe`) looks for `KINARA_PYTHON` or `venv-base/Scripts/python.exe` (and Unix equivalents) and falls back to system `python`, which typically lacks the required packages.
+    - `tools/hmr_worker.py` immediately fails on startup with `ModuleNotFoundError` if `numpy` (top-level import) or `torch` (imported before loading any model) is missing.
+    - Individual HMR runners require additional uninstalled packages: `cv2` (`opencv-python`), `omegaconf`, `ultralytics` (YOLO person detection), `safetensors`, and upstream engine packages (`exmr`, `flowhmr`, `hmr4d`/`gvhmr`, `gemx`, `phmr`).
+    - Non-PEAR engine repos (`exmr_engine`, `flowhmr_engine`, `gvhmr_engine`, `gemx_engine`, `prompthmr_engine`) are not cloned during install, and checkpoints / gated body models (e.g., `SMPLX_NEUTRAL.npz`, `SMPL-H`) are not downloaded.
+    - In release GUI builds on Windows (`windows_subsystem = "windows"` in `src/main.rs`), `HmrIpcClient::spawn` and `infer_video_batch` inherit `stderr` (`Stdio::inherit()`), so Python tracebacks and import errors are not visible in the UI or a console.
+  - *Progress*:
+    - [x] Added [requirements-hmr.txt](./requirements-hmr.txt) listing core IPC worker packages (`numpy`, `torch`, `torchvision`, `opencv-python`, `omegaconf`, `PyYAML`, `safetensors`, `ultralytics`, `huggingface-hub`), shared body-model/PEAR/ExMR utilities, optional standalone rendering deps (commented), and notes for upstream sequence HMR engine repos.
+  - *Follow-up needed*: Add an optional HMR setup step/script (optional `venv-base` setup prompt or CLI command using `requirements-hmr.txt`) and validate Python/package availability before spawning `tools/hmr_worker.py`.
+
+### Logging & Diagnostics
+- [ ] **Add Logs option (CLI, UI & subprocess capture)**
+  - *Current gap*: `src/ui/mod.rs` only provides an in-memory `Terminal` panel (`Open Terminal` / `Clear Logs`) with no persistent log file or dedicated Logs view/export. `src/inference/hmr.rs` passes `Stdio::inherit()` for `stderr`, losing HMR worker tracebacks in Windows release GUI builds (`windows_subsystem = "windows"`).
+  - *Planned scope*:
+    - Add a `--log-file <path>` / `--verbose` CLI option and optional file logging (e.g., under `dist/logs/` or user-selected path).
+    - Add a dedicated **Logs** option in the Desktop UI (open/view full logs, filter by level, copy/export to file, open logs folder).
+    - Pipe `stderr` from `tools/hmr_worker.py` (and FFmpeg subprocesses) into Kinara's log sink so runtime import errors and tracebacks are surfaced directly to the user.
