@@ -401,12 +401,31 @@ pub fn validate_hmr_environment(py: &std::ffi::OsStr) -> Result<()> {
     Ok(())
 }
 
+fn resolve_requirements_hmr() -> Result<std::path::PathBuf> {
+    let rel = Path::new("requirements-hmr.txt");
+    if rel.is_file() {
+        return Ok(rel.to_path_buf());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for base in exe.ancestors().skip(1).take(3) {
+            let candidate = base.join(rel);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    bail!("requirements-hmr.txt not found in the working directory or next to the Kinara installation")
+}
+
+fn has_nvidia_gpu() -> bool {
+    let mut cmd = Command::new("nvidia-smi");
+    configure_no_window(&mut cmd);
+    cmd.output().is_ok_and(|o| o.status.success())
+}
+
 /// Creates a `venv-base` virtual environment and installs `requirements-hmr.txt`.
 pub fn setup_hmr_venv(venv_dir: &Path, cuda: Option<&str>) -> Result<()> {
-    let req = Path::new("requirements-hmr.txt");
-    if !req.is_file() {
-        bail!("requirements-hmr.txt not found in the current directory");
-    }
+    let req = resolve_requirements_hmr()?;
     if !venv_dir.exists() {
         let base_py = std::env::var_os("KINARA_PYTHON").unwrap_or_else(|| "python".into());
         crate::logging::info("hmr_setup", &format!("Creating virtual environment at {venv_dir:?}..."));
@@ -428,7 +447,12 @@ pub fn setup_hmr_venv(venv_dir: &Path, cuda: Option<&str>) -> Result<()> {
     if !venv_py.is_file() {
         bail!("Expected Python executable missing at {venv_py:?}");
     }
-    if let Some(tag) = cuda.filter(|s| !s.eq_ignore_ascii_case("cpu")) {
+    let detected_cuda = match cuda {
+        Some(tag) => (!tag.eq_ignore_ascii_case("cpu")).then(|| tag.to_string()),
+        None if has_nvidia_gpu() => Some("cu121".to_string()),
+        None => None,
+    };
+    if let Some(tag) = detected_cuda {
         let index_url = format!("https://download.pytorch.org/whl/{tag}");
         crate::logging::info("hmr_setup", &format!("Installing PyTorch ({tag}) from {index_url}..."));
         let status = Command::new(&venv_py)
@@ -442,7 +466,7 @@ pub fn setup_hmr_venv(venv_dir: &Path, cuda: Option<&str>) -> Result<()> {
     crate::logging::info("hmr_setup", "Installing requirements-hmr.txt...");
     let status = Command::new(&venv_py)
         .args(["-m", "pip", "install", "-r"])
-        .arg(req)
+        .arg(&req)
         .status()
         .context("Failed to install requirements-hmr.txt")?;
     if !status.success() {

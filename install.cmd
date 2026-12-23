@@ -74,6 +74,9 @@ if exist "tools" (
     if not exist "dist\tools" mkdir "dist\tools" || goto :package_failed
     xcopy /E /I /Y "tools" "dist\tools" >nul || goto :package_failed
 )
+if exist "requirements-hmr.txt" (
+    copy /Y "requirements-hmr.txt" "dist\requirements-hmr.txt" >nul || goto :package_failed
+)
 
 :: 4. Bundle FFmpeg into .\dist\ (models are downloaded on-demand inside the app)
 echo.
@@ -98,6 +101,33 @@ echo [4/4] Downloading static FFmpeg essentials (~85 MB)...
 powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $dir=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()); New-Item -ItemType Directory -Path $dir | Out-Null; try { $zip=Join-Path $dir 'ffmpeg.zip'; Invoke-WebRequest -UseBasicParsing -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $zip; $out=Join-Path $dir 'extract'; Expand-Archive -LiteralPath $zip -DestinationPath $out; $exe=Get-ChildItem $out -Recurse -Filter 'ffmpeg.exe' -File | Select-Object -First 1; if(-not $exe){ throw 'Archive did not contain ffmpeg.exe' }; Copy-Item -LiteralPath $exe.FullName -Destination 'dist\ffmpeg.exe' -Force } finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }" || goto :package_failed
 
 :ffmpeg_done
+
+:: 5. Optional Python HMR environment (venv-base via requirements-hmr.txt)
+echo.
+if exist "venv-base\Scripts\python.exe" (
+    echo [5/5] Python HMR environment already present in .\venv-base.
+    goto :hmr_done
+)
+set "INSTALL_HMR="
+if /I "%~1"=="--with-hmr" set "INSTALL_HMR=Y"
+if not defined INSTALL_HMR (
+    set /p "INSTALL_HMR=Install optional Python HMR dependencies into venv-base? [y/N]: "
+)
+if /I not "%INSTALL_HMR%"=="Y" (
+    echo [5/5] Skipping optional Python HMR setup. Run "dist\kinara.exe setup-hmr" later if needed.
+    goto :hmr_done
+)
+where python >nul 2>&1
+if errorlevel 1 (
+    echo   Python not found on PATH; attempting winget install Python.Python.3.11...
+    where winget >nul 2>&1 && winget install --id Python.Python.3.11 -e --accept-package-agreements --accept-source-agreements
+)
+echo [5/5] Provisioning venv-base via kinara setup-hmr...
+"dist\kinara.exe" setup-hmr --venv "venv-base"
+if errorlevel 1 (
+    echo   WARNING: Optional HMR setup did not complete. Native ONNX backends still work normally.
+)
+:hmr_done
 
 :: Create one-click launcher
 (
