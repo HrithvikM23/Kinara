@@ -7,7 +7,7 @@ Technical reference for the Rust engine (`src/`), PyTorch HMR IPC bridge (`tools
 ## Subsystem Index
 
 1. [Skeleton & Kinematics (`src/skeleton.rs`)](#1-skeleton--kinematics-srcskeletonrs)
-2. [Video & Image Ingestion (`src/video/io.rs`)](#2-video--image-ingestion-srcvideoiors)
+2. [Video & Image Ingestion (`src/video.rs`)](#2-video--image-ingestion-srcvideors)
 3. [Inference & JIT Model Provisioning (`src/inference/`)](#3-inference--jit-model-provisioning-srcinference)
 4. [Kinematics Solvers, Filtering & Foot Lock (`src/solver/`)](#4-kinematics-solvers-filtering--foot-lock-srcsolver)
 5. [Export & Coordinate Binding (`src/export/`)](#5-export--coordinate-binding-srcexport)
@@ -29,10 +29,10 @@ Technical reference for the Rust engine (`src/`), PyTorch HMR IPC bridge (`tools
 
 ---
 
-## 2. Video & Image Ingestion (`src/video/io.rs`)
+## 2. Video & Image Ingestion (`src/video.rs`)
 
 - **`VideoInputSource::open(src: &str, fps: Option<f64>) -> Result<Self>`**:
-  - Supports `synthetic:N:WxH`, image directories (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.webp`), single image files, video files via `ffmpeg-sidecar`, and cameras (`camera:`, `webcam:`, `dshow:`, `/dev/video`).
+  - Supports `synthetic:N:WxH`, image directories (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.ppm`, `.webp`), single image files, video files via `ffmpeg-sidecar`, and cameras (`camera:`, `webcam:`, `dshow:`, `/dev/video`).
   - Fails explicitly when a non-synthetic path does not exist or is unsupported.
 - **`VideoInputSource::read_frame(&mut self) -> Result<Option<RgbImage>>`**: Sequential RGB24 frame reader.
 - **`VideoInputSource::seek_frame(&mut self, index: usize) -> Result<()>`**: Frame seeking for offline/image sources.

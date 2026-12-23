@@ -1,6 +1,6 @@
 """User interface, panels, and operators for Kinara Blender streaming."""
-import bpy
-from bpy.app.handlers import persistent
+import bpy  # type: ignore[import-not-found]
+from bpy.app.handlers import persistent  # type: ignore[import-not-found]
 
 from .rig import forget_rig
 from .stream import inactive_rigs, receiver, stop_timer, tick
@@ -67,6 +67,8 @@ class KINARA_OT_StreamClean(bpy.types.Operator):
     bl_label = 'Clean'
     bl_description = 'Remove Kinara person rigs outside the current stream'
     bl_options = {'UNDO'}
+    confirmed_rigs = None
+    confirmed_context = None
 
     @classmethod
     def poll(cls, context):

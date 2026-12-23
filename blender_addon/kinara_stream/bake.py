@@ -5,7 +5,7 @@ import math
 import struct
 import time
 
-import bpy
+import bpy  # type: ignore[import-not-found]
 
 from .constants import MAX_BAKE_FRAMES, OWNER, SKELETON
 from .rig import forget_rig

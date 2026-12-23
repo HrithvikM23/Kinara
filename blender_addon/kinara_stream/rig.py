@@ -5,8 +5,8 @@ import math
 import string
 import struct
 
-import bpy
-from mathutils import Matrix
+import bpy  # type: ignore[import-not-found]
+from mathutils import Matrix  # type: ignore[import-not-found]
 
 from .constants import (
     ACTOR, BONE_INDEX, COLLECTION, MAX_BONES, OWNER, PoseError, REGISTRY_PREFIX, SKELETON

@@ -42,20 +42,38 @@ pub fn solve_head_from_2d(
     let r_ear = kpts17[4];
 
     let sh_span = ((kpts17[5].x - kpts17[6].x).hypot(kpts17[5].y - kpts17[6].y) as f64).max(16.0);
-    let eyes_ok = l_eye.confidence > 0.15 && r_eye.confidence > 0.15;
-    let ears_ok = l_ear.confidence > 0.15 && r_ear.confidence > 0.15;
+    let torso_px = if kpts17[11].confidence > 0.15 && kpts17[12].confidence > 0.15 {
+        let sx = 0.5 * (kpts17[5].x + kpts17[6].x) as f64;
+        let sy = 0.5 * (kpts17[5].y + kpts17[6].y) as f64;
+        let hx = 0.5 * (kpts17[11].x + kpts17[12].x) as f64;
+        let hy = 0.5 * (kpts17[11].y + kpts17[12].y) as f64;
+        (sx - hx).hypot(sy - hy)
+    } else {
+        0.0
+    };
+    let scale_span = sh_span.max(torso_px * 0.72);
+    let valid = |p: Point| p.confidence > 0.15 && p.x.is_finite() && p.y.is_finite();
+    let eyes_ok = valid(l_eye) && valid(r_eye);
+    let ears_ok = valid(l_ear) && valid(r_ear);
+    let nose_ok = valid(nose);
 
     let (p_left, p_right) = if eyes_ok {
-        (DVec2::new(l_eye.x as f64, l_eye.y as f64), DVec2::new(r_eye.x as f64, r_eye.y as f64))
+        (
+            DVec2::new(l_eye.x as f64, l_eye.y as f64),
+            DVec2::new(r_eye.x as f64, r_eye.y as f64),
+        )
     } else if ears_ok {
-        (DVec2::new(l_ear.x as f64, l_ear.y as f64), DVec2::new(r_ear.x as f64, r_ear.y as f64))
+        (
+            DVec2::new(l_ear.x as f64, l_ear.y as f64),
+            DVec2::new(r_ear.x as f64, r_ear.y as f64),
+        )
     } else {
         return clamp_head_and_split_neck(r_thorax, r_thorax);
     };
 
     let eye_vec_img = p_left - p_right;
     let raw_span = eye_vec_img.length();
-    if raw_span < 2.0 && nose.confidence <= 0.15 {
+    if raw_span < 2.0 {
         return clamp_head_and_split_neck(r_thorax, r_thorax);
     }
 
@@ -64,38 +82,42 @@ pub fn solve_head_from_2d(
     let roll = if raw_span >= 4.0 {
         let lx = eye_vec_yup.dot(r_thorax * DVec3::X);
         let ly = eye_vec_yup.dot(r_thorax * DVec3::Y);
-        if lx > 0.0 { ly.atan2(lx) } else { 0.0 }
+        if lx > 0.0 {
+            ly.atan2(lx)
+        } else {
+            0.0
+        }
     } else {
         0.0
     };
 
     let eye_mid = (p_left + p_right) * 0.5;
-    let eye_dir = if raw_span >= 2.0 {
-        eye_vec_img / raw_span
-    } else {
-        let tx = r_thorax * DVec3::X;
-        DVec2::new(tx.x, -tx.y).normalize_or_zero()
-    };
+    let eye_dir = eye_vec_img / raw_span;
     let down_dir = DVec2::new(-eye_dir.y, eye_dir.x);
 
-    // Floor inter-ocular distance with shoulder-derived scale so profile views don't blow up yaw
-    let iod = raw_span.max(sh_span * (if eyes_ok { 0.18 } else { 0.35 }));
+    // Floor inter-ocular distance with shoulder/torso-derived scale so profile views don't blow up yaw
+    let iod = raw_span.max(scale_span * (if eyes_ok { 0.18 } else { 0.35 }));
     let nose_2d = DVec2::new(nose.x as f64, nose.y as f64);
     let nose_off = nose_2d - eye_mid;
 
-    // 2. Yaw from horizontal nose asymmetry relative to eye midpoint
-    let yaw = if nose.confidence > 0.15 {
-        let asym = nose_off.dot(eye_dir) / iod;
-        (asym / 0.85).clamp(-1.0, 1.0).asin()
+    // A nose offset is measured in the camera, not relative to the thorax.
+    // For a roughly frontal face under weak perspective, offset / eye span
+    // varies like tan(camera yaw). This is a shape prior, not recovered depth.
+    // Trust the torso instead when the eye line is reversed or severely foreshortened.
+    let torso_yaw = r_thorax.z_axis.x.atan2(r_thorax.z_axis.z);
+    let yaw_delta = if nose_ok && eye_dir.x > 0.0 && torso_yaw.abs() < std::f64::consts::FRAC_PI_2 {
+        let camera_yaw = nose_off.dot(eye_dir).atan2(0.85 * iod);
+        let reliability = (raw_span / iod).powi(2);
+        reliability * (camera_yaw - torso_yaw)
     } else {
         0.0
     };
 
     // 3. Pitch from vertical nose offset relative to eye-chin (or 1.6 * IOD) face height
-    let pitch = if nose.confidence > 0.15 {
+    let pitch = if nose_ok {
         let chin_opt = face68.and_then(|f| {
             let c = f[8];
-            (c.confidence > 0.15).then(|| DVec2::new(c.x as f64, c.y as f64))
+            valid(c).then(|| DVec2::new(c.x as f64, c.y as f64))
         });
         let vert_ratio = if let Some(chin) = chin_opt {
             let face_vec = chin - eye_mid;
@@ -111,8 +133,10 @@ pub fn solve_head_from_2d(
         0.0
     };
 
-    let r_head_rel = DMat3::from_euler(EulerRot::YXZ, yaw, pitch, roll);
-    clamp_head_and_split_neck(r_thorax, r_thorax * r_head_rel)
+    let r_head_raw = DMat3::from_rotation_y(yaw_delta)
+        * r_thorax
+        * DMat3::from_euler(EulerRot::YXZ, 0.0, pitch, roll);
+    clamp_head_and_split_neck(r_thorax, r_head_raw)
 }
 
 /// Computes 3D head orientation from MediaPipe FaceMesh-478 landmarks and updates Neck (12) and Head (15).
@@ -127,7 +151,11 @@ pub fn apply_head_from_facemesh(pts: &[[f32; 3]], rig: &MixamoRig, frame: &mut P
 
     let head_left_raw = to_yup(454) - to_yup(234);
     let head_up_raw = to_yup(10) - to_yup(152);
-    if head_left_raw.length() < 1e-4 || head_up_raw.length() < 1e-4 {
+    if !head_left_raw.is_finite()
+        || !head_up_raw.is_finite()
+        || head_left_raw.length() < 1e-4
+        || head_up_raw.length() < 1e-4
+    {
         return;
     }
 
@@ -165,7 +193,13 @@ pub fn apply_face_bones_from_blendshapes(
         shapes
             .iter()
             .find(|(k, _)| k == name)
-            .map(|(_, v)| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
+            .map(|(_, v)| {
+                if v.is_finite() {
+                    v.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
             .unwrap_or(0.0)
     };
     let rot_deg = |yaw_deg: f32, pitch_deg: f32, roll_deg: f32| -> Mat3 {
@@ -269,7 +303,10 @@ pub fn apply_face_bones_from_blendshapes(
     frame.local_rotations[101] = rot_deg(-smile_r * 8.0, -(smile_r + sneer_r) * 10.0, 0.0);
 
     // 102..114: Cheeks (6 per side: upper, mid, lower, puff, cheekbone, hollow)
-    for (base, sign, ch, sm) in [(102usize, 1.0_f32, cheek_l, smile_l), (108usize, -1.0_f32, cheek_r, smile_r)] {
+    for (base, sign, ch, sm) in [
+        (102usize, 1.0_f32, cheek_l, smile_l),
+        (108usize, -1.0_f32, cheek_r, smile_r),
+    ] {
         frame.local_rotations[base] = rot_deg(0.0, -ch * 16.0, 0.0);
         frame.local_rotations[base + 1] = rot_deg(sign * sm * 6.0, -(ch * 12.0 + sm * 8.0), 0.0);
         frame.local_rotations[base + 2] = rot_deg(sign * sm * 8.0, -sm * 10.0, 0.0);
@@ -298,8 +335,16 @@ pub fn apply_face_bones_from_blendshapes(
     frame.local_rotations[128] = rot_deg(-smile_r * 4.0, funnel * 15.0 + pucker * 10.0, 0.0);
     frame.local_rotations[129] = rot_deg(-smile_r * 6.0, funnel * 12.0 + pucker * 9.0, 0.0);
     frame.local_rotations[130] = rot_deg(-smile_r * 8.0, funnel * 10.0 + pucker * 8.0, 0.0);
-    frame.local_rotations[131] = rot_deg(smile_l * 15.0 - pucker * 20.0, frown_l * 18.0 - smile_l * 20.0, 0.0);
-    frame.local_rotations[132] = rot_deg(-smile_r * 15.0 + pucker * 20.0, frown_r * 18.0 - smile_r * 20.0, 0.0);
+    frame.local_rotations[131] = rot_deg(
+        smile_l * 15.0 - pucker * 20.0,
+        frown_l * 18.0 - smile_l * 20.0,
+        0.0,
+    );
+    frame.local_rotations[132] = rot_deg(
+        -smile_r * 15.0 + pucker * 20.0,
+        frown_r * 18.0 - smile_r * 20.0,
+        0.0,
+    );
     frame.local_rotations[133] = rot_deg(smile_l * 10.0, -smile_l * 10.0, 0.0);
     frame.local_rotations[134] = rot_deg(-smile_r * 10.0, -smile_r * 10.0, 0.0);
 
@@ -332,8 +377,8 @@ mod tests {
     fn neutral_coco_face() -> [Point; 17] {
         let mut k = [Point::new(320.0, 200.0, 0.0, 0.95); 17];
         k[0] = Point::new(320.0, 108.0, 0.0, 0.95); // Nose
-        k[1] = Point::new(340.0, 95.0, 0.0, 0.95);  // LeftEye (+x on screen)
-        k[2] = Point::new(300.0, 95.0, 0.0, 0.95);  // RightEye
+        k[1] = Point::new(340.0, 95.0, 0.0, 0.95); // LeftEye (+x on screen)
+        k[2] = Point::new(300.0, 95.0, 0.0, 0.95); // RightEye
         k[3] = Point::new(365.0, 100.0, 0.0, 0.95); // LeftEar
         k[4] = Point::new(275.0, 100.0, 0.0, 0.95); // RightEar
         k[5] = Point::new(400.0, 180.0, 0.0, 0.95); // L shoulder
@@ -367,6 +412,30 @@ mod tests {
     }
 
     #[test]
+    fn camera_yaw_is_not_added_twice_to_rigid_torso_turns() {
+        for (torso_deg, head_deg) in [
+            (45.0_f64, 45.0_f64),
+            (-45.0, -45.0),
+            (30.0, 10.0),
+            (0.0, -35.0),
+        ] {
+            let yaw = head_deg.to_radians();
+            let mut k = neutral_coco_face();
+            k[1].x = (320.0 + 20.0 * yaw.cos()) as f32;
+            k[2].x = (320.0 - 20.0 * yaw.cos()) as f32;
+            k[0].x = (320.0 + 34.0 * yaw.sin()) as f32;
+            let torso = DMat3::from_rotation_y(torso_deg.to_radians());
+            let (_, head) = solve_head_from_2d(&k, None, torso);
+            let actual = head.z_axis.x.atan2(head.z_axis.z);
+            assert!(
+                (actual - yaw).abs() < 0.02,
+                "torso={torso_deg}, expected={head_deg}, got={}",
+                actual.to_degrees()
+            );
+        }
+    }
+
+    #[test]
     fn test_rom_clamping_blocks_180_spin() {
         let extreme = DMat3::from_euler(EulerRot::YXZ, 2.8, 2.0, 1.5);
         let (_neck, head) = clamp_head_and_split_neck(DMat3::IDENTITY, extreme);
@@ -389,7 +458,11 @@ mod tests {
 
         apply_head_from_facemesh(&pts, &rig, &mut frame);
         let head_fwd = frame.world_rotations[15] * glam::Vec3::Z;
-        assert!(head_fwd.x > 0.3, "expected head_fwd.x > 0.3, got {:?}", head_fwd);
+        assert!(
+            head_fwd.x > 0.3,
+            "expected head_fwd.x > 0.3, got {:?}",
+            head_fwd
+        );
         assert!((frame.world_rotations[15].determinant() - 1.0).abs() < 1e-4);
     }
 
