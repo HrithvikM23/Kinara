@@ -267,13 +267,15 @@ mod tests {
         }
     }
 
+    use crate::skeleton::bone;
+
     #[test]
     fn bvh_preserves_grounded_fk_and_actor_frame_spacing() {
         let mut source = crate::skeleton::canonical_rest_22();
         for joint in &mut source {
             *joint += Vec3::new(0.35, 0.2, -0.1);
         }
-        source[18].y -= 0.12;
+        source[bone::L_FOREARM].y -= 0.12;
         let rig = MixamoRig::from_rest_22(&source);
         let f0 = PoseFrame::neutral(&rig, 17, 17.0 / 30.0, rig.rest[0]);
         let mut f1 = PoseFrame::neutral(
@@ -283,7 +285,7 @@ mod tests {
             rig.rest[0] + Vec3::new(0.12, 0.03, 0.06),
         );
         f1.local_rotations[0] = Mat3::from_rotation_y(0.6);
-        f1.local_rotations[16] = Mat3::from_rotation_z(-0.5);
+        f1.local_rotations[bone::L_ARM] = Mat3::from_rotation_z(-0.5);
         f1.update_fk(&rig);
 
         let dir = crate::export::tests::TestDir::new();
@@ -310,7 +312,7 @@ mod tests {
         let binding = ExportBinding::from_rig(&rig);
         let origin = rig.rest[0].as_dvec3() - binding.rest[0];
         let lines: Vec<_> = hierarchy.lines().map(str::trim).collect();
-        assert!(lines.contains(&"ROOT Hips"));
+        assert!(lines.contains(&"ROOT root.x"));
         assert!(lines.contains(&"End Site"));
         let mut joints = Vec::new();
         for (i, line) in lines.iter().enumerate() {
@@ -337,7 +339,7 @@ mod tests {
             let root = f0.root_pos.lerp(f1.root_pos, a);
             let mut local = [Mat3::IDENTITY; BONE_COUNT];
             local[0] = Mat3::from_rotation_y(0.6 * a);
-            local[16] = Mat3::from_rotation_z(-0.5 * a);
+            local[bone::L_ARM] = Mat3::from_rotation_z(-0.5 * a);
             let (expected_pos, expected_rot) = if sample == 0 {
                 (f0.world_positions, f0.world_rotations)
             } else if sample == 3 {

@@ -1,4 +1,5 @@
-//! Canonical 52-bone Mixamo/SMPL-X skeleton, FK kinematics, and geometric primitives.
+//! Canonical 154-bone Auto-Rig Pro body/hand + 100-bone facial skeleton, FK kinematics,
+//! and geometric primitives matching `assets/skeleton_dummy.fbx`.
 //!
 //! All coordinates use right-handed Y-up meters (X = actor left, Y = up, Z = forward)
 //! before export conversion via [`Y_TO_Z`].
@@ -6,10 +7,43 @@
 use glam::{DMat3, DVec3, Mat3, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
-pub const BODY_BONE_COUNT: usize = 22;
+pub const BODY_BONE_COUNT: usize = 24;
 pub const FACE_BONE_COUNT: usize = 100;
-pub const BONE_COUNT: usize = 152;
+pub const BONE_COUNT: usize = 154;
 pub const FBX_TIME_UNIT: i64 = 46_186_158_000;
+
+/// Canonical Auto-Rig Pro body, hand, and facial block indices within the 154-bone rig.
+pub mod bone {
+    pub const ROOT: usize = 0;
+    pub const L_THIGH: usize = 1;
+    pub const R_THIGH: usize = 2;
+    pub const SPINE1: usize = 3;
+    pub const L_LEG: usize = 4;
+    pub const R_LEG: usize = 5;
+    pub const SPINE2: usize = 6;
+    pub const L_FOOT: usize = 7;
+    pub const R_FOOT: usize = 8;
+    pub const SPINE3: usize = 9;
+    pub const L_TOE: usize = 10;
+    pub const R_TOE: usize = 11;
+    pub const SPINE4: usize = 12;
+    pub const SPINE5: usize = 13;
+    pub const NECK: usize = 14;
+    pub const L_SHOULDER: usize = 15;
+    pub const R_SHOULDER: usize = 16;
+    pub const HEAD: usize = 17;
+    pub const L_ARM: usize = 18;
+    pub const R_ARM: usize = 19;
+    pub const L_FOREARM: usize = 20;
+    pub const R_FOREARM: usize = 21;
+    pub const L_HAND: usize = 22;
+    pub const R_HAND: usize = 23;
+    pub const L_FINGERS: usize = 24;
+    pub const L_MIDDLE1: usize = 30;
+    pub const R_FINGERS: usize = 39;
+    pub const R_MIDDLE1: usize = 45;
+    pub const FACE_START: usize = 54;
+}
 
 /// Proper right-handed basis rotation converting Y-up `(x, y, z)` to Blender Z-up `(x, -z, y)`.
 pub const Y_TO_Z: Mat3 = Mat3::from_cols(
@@ -19,50 +53,63 @@ pub const Y_TO_Z: Mat3 = Mat3::from_cols(
 );
 
 pub const BODY_NAMES: [&str; BODY_BONE_COUNT] = [
-    "Hips",
-    "LeftUpLeg",
-    "RightUpLeg",
-    "Spine",
-    "LeftLeg",
-    "RightLeg",
-    "Spine1",
-    "LeftFoot",
-    "RightFoot",
-    "Spine2",
-    "LeftToeBase",
-    "RightToeBase",
-    "Neck",
-    "LeftShoulder",
-    "RightShoulder",
-    "Head",
-    "LeftArm",
-    "RightArm",
-    "LeftForeArm",
-    "RightForeArm",
-    "LeftHand",
-    "RightHand",
+    "root.x",
+    "thigh_fk.l",
+    "thigh_fk.r",
+    "spine_01.x",
+    "leg_fk.l",
+    "leg_fk.r",
+    "spine_02.x",
+    "foot_fk.l",
+    "foot_fk.r",
+    "spine_03.x",
+    "toes_01.l",
+    "toes_01.r",
+    "spine_04.x",
+    "spine_05.x",
+    "neck.x",
+    "shoulder.l",
+    "shoulder.r",
+    "head.x",
+    "arm_fk.l",
+    "arm_fk.r",
+    "forearm_fk.l",
+    "forearm_fk.r",
+    "hand.l",
+    "hand.r",
 ];
 
 pub const BODY_PARENTS: [i32; BODY_BONE_COUNT] = [
-    -1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 12, 13, 14, 16, 17, 18, 19,
+    -1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 13, 13, 14, 15, 16, 18, 19, 20, 21,
 ];
 
 /// Hinge tuples `(upper, middle, end, local_hinge_axis)` for knees and elbows.
 pub const HINGES: [(usize, usize, usize, Vec3); 4] = [
-    (1, 4, 7, Vec3::X),
-    (2, 5, 8, Vec3::X),
-    (16, 18, 20, Vec3::NEG_Y),
-    (17, 19, 21, Vec3::Y),
+    (bone::L_THIGH, bone::L_LEG, bone::L_FOOT, Vec3::X),
+    (bone::R_THIGH, bone::R_LEG, bone::R_FOOT, Vec3::X),
+    (bone::L_ARM, bone::L_FOREARM, bone::L_HAND, Vec3::NEG_Y),
+    (bone::R_ARM, bone::R_FOREARM, bone::R_HAND, Vec3::Y),
 ];
 
-/// Sagittal spine slopes `(parent, child, z_slope)` matching the reference T-pose rig.
-pub const SPINE_PROFILE: [(usize, usize, f64); 5] = [
-    (0, 3, 0.013),
-    (3, 6, -0.149),
-    (6, 9, -0.149),
-    (9, 12, -0.122),
-    (12, 15, 0.175),
+/// Sagittal spine slopes `(parent, child, z_slope)` matching `assets/skeleton_dummy.fbx`.
+pub const SPINE_PROFILE: [(usize, usize, f64); 6] = [
+    (bone::SPINE1, bone::SPINE2, -0.069),
+    (bone::SPINE2, bone::SPINE3, -0.169),
+    (bone::SPINE3, bone::SPINE4, -0.116),
+    (bone::SPINE4, bone::SPINE5, 0.039),
+    (bone::SPINE5, bone::NECK, 0.174),
+    (bone::NECK, bone::HEAD, 0.386),
 ];
+
+/// Formats an Auto-Rig Pro finger segment bone name (`thumb1.l`, `c_thumb2.l`, `c_thumb3.l`).
+pub fn finger_bone_name(finger: &str, segment: usize, side_suffix: &str) -> String {
+    let f = finger.to_ascii_lowercase();
+    if segment == 0 {
+        format!("{f}1.{side_suffix}")
+    } else {
+        format!("c_{f}{}.{side_suffix}", segment + 1)
+    }
+}
 
 /// Standard 100-bone detailed facial rig `(name, parent_index, head_local_offset, tip_delta)` in meters at `scale = 1.0`.
 pub const FACE_BONE_DEFS: [(&str, i32, [f64; 3], [f64; 3]); FACE_BONE_COUNT] = [
@@ -639,46 +686,46 @@ pub struct FingerProfile {
     pub tip_ratio: f64,
 }
 
-/// Reference finger proportions in meters at unit torso scale (`scale = 1.0`).
+/// Reference Auto-Rig Pro finger proportions in meters at unit torso scale (`scale = 1.0`, matching `assets/skeleton_dummy.fbx`).
 pub const FINGER_PROFILE: [FingerProfile; 5] = [
     FingerProfile {
-        name: "Thumb",
-        z: 0.027,
-        x: 0.025,
-        y: 0.026,
-        lengths: [0.042, 0.034, 0.026],
+        name: "thumb",
+        z: 0.044,
+        x: 0.041,
+        y: 0.042,
+        lengths: [0.073, 0.046, 0.034],
         tip_ratio: 0.76,
     },
     FingerProfile {
-        name: "Index",
-        z: 0.023,
-        x: 0.091,
-        y: -0.005,
-        lengths: [0.037, 0.029, 0.028],
+        name: "index",
+        z: 0.037,
+        x: 0.148,
+        y: -0.008,
+        lengths: [0.050, 0.040, 0.036],
         tip_ratio: 0.97,
     },
     FingerProfile {
-        name: "Middle",
+        name: "middle",
         z: 0.0,
-        x: 0.095,
+        x: 0.155,
         y: 0.0,
-        lengths: [0.037, 0.030, 0.030],
+        lengths: [0.047, 0.033, 0.032],
         tip_ratio: 1.0,
     },
     FingerProfile {
-        name: "Ring",
-        z: -0.019,
-        x: 0.091,
+        name: "ring",
+        z: -0.031,
+        x: 0.148,
         y: 0.0,
-        lengths: [0.032, 0.030, 0.026],
+        lengths: [0.034, 0.031, 0.027],
         tip_ratio: 0.89,
     },
     FingerProfile {
-        name: "Pinky",
-        z: -0.038,
-        x: 0.081,
-        y: -0.005,
-        lengths: [0.036, 0.021, 0.021],
+        name: "pinky",
+        z: -0.062,
+        x: 0.132,
+        y: -0.008,
+        lengths: [0.049, 0.038, 0.033],
         tip_ratio: 1.01,
     },
 ];
@@ -827,23 +874,24 @@ impl MixamoRig {
         let mut target = rest;
         let mut alignment = [DMat3::IDENTITY; BODY_BONE_COUNT];
 
+        target[bone::SPINE1] = target[bone::ROOT] + (rest[bone::SPINE1] - rest[bone::ROOT]);
         for (parent, child, slope) in SPINE_PROFILE {
             let original = rest[child] - rest[parent];
             let direction = unit_dvec3(DVec3::new(0.0, 1.0, slope), DVec3::Y);
             target[child] = target[parent] + direction * original.length();
         }
 
-        for collar in [13usize, 14] {
-            target[collar] = target[9] + (rest[collar] - rest[9]);
+        for collar in [bone::L_SHOULDER, bone::R_SHOULDER] {
+            target[collar] = target[bone::SPINE5] + (rest[collar] - rest[bone::SPINE5]);
         }
-        for (collar, arm) in [(13usize, 16usize), (14usize, 17usize)] {
+        for (collar, arm) in [(bone::L_SHOULDER, bone::L_ARM), (bone::R_SHOULDER, bone::R_ARM)] {
             target[arm] = target[collar] + (rest[arm] - rest[collar]);
         }
 
         for (upper, middle, end, _) in HINGES {
-            let direction = if upper < 3 {
+            let direction = if upper == bone::L_THIGH || upper == bone::R_THIGH {
                 DVec3::NEG_Y
-            } else if upper == 16 {
+            } else if upper == bone::L_ARM {
                 DVec3::X
             } else {
                 DVec3::NEG_X
@@ -853,26 +901,34 @@ impl MixamoRig {
                 target[child] = target[parent] + direction * original.length();
                 alignment[parent] = align_dmat3(direction, original);
             }
-            if upper < 3 {
-                let toe = if end == 7 { 10 } else { 11 };
+            if upper == bone::L_THIGH || upper == bone::R_THIGH {
+                let toe = if end == bone::L_FOOT {
+                    bone::L_TOE
+                } else {
+                    bone::R_TOE
+                };
                 target[toe] = target[end] + (rest[toe] - rest[end]);
             }
         }
 
-        let h: f64 = [(0, 3), (3, 6), (6, 9), (9, 12)]
+        let h: f64 = SPINE_PROFILE
             .iter()
-            .map(|&(a, b)| (rest[b] - rest[a]).length())
+            .take(5)
+            .map(|&(a, b, _)| (rest[b] - rest[a]).length())
             .sum();
-        let scale = (h / 0.49).max(0.4);
+        let scale = (h / 0.5251).max(0.4);
 
         let mut names_vec: Vec<String> = BODY_NAMES.iter().map(|s| (*s).to_string()).collect();
         let mut parents_vec: Vec<i32> = BODY_PARENTS.to_vec();
         let mut positions: Vec<DVec3> = target.to_vec();
         let mut ends_d = [DVec3::ZERO; BONE_COUNT];
 
-        for &(side, hand, sign) in &[("Left", 20usize, 1.0_f64), ("Right", 21usize, -1.0_f64)] {
+        for &(side_suffix, hand, sign) in &[
+            ("l", bone::L_HAND, 1.0_f64),
+            ("r", bone::R_HAND, -1.0_f64),
+        ] {
             for fp in &FINGER_PROFILE {
-                let direction = if fp.name == "Thumb" {
+                let direction = if fp.name == "thumb" {
                     unit_dvec3(DVec3::new(sign * 0.77, -0.45, 0.46), DVec3::X * sign)
                 } else {
                     DVec3::new(sign, 0.0, 0.0)
@@ -881,7 +937,7 @@ impl MixamoRig {
                 let mut parent = hand;
                 for (segment, &seg_len) in fp.lengths.iter().enumerate() {
                     let index = names_vec.len();
-                    names_vec.push(format!("{side}Hand{}{}", fp.name, segment + 1));
+                    names_vec.push(finger_bone_name(fp.name, segment, side_suffix));
                     parents_vec.push(parent as i32);
                     positions.push(point);
                     ends_d[index] = direction * (seg_len * scale);
@@ -891,21 +947,26 @@ impl MixamoRig {
             }
         }
 
-        ends_d[15] = DVec3::new(0.0, 0.14 * scale, 0.0);
-        ends_d[10] = DVec3::new(0.0, 0.0, 0.075 * scale);
-        ends_d[11] = DVec3::new(0.0, 0.0, 0.075 * scale);
+        ends_d[bone::HEAD] = DVec3::new(0.0, 0.1965 * scale, 0.0);
+        ends_d[bone::L_TOE] = DVec3::new(0.0, 0.0, 0.089 * scale);
+        ends_d[bone::R_TOE] = DVec3::new(0.0, 0.0, 0.089 * scale);
 
         for (name, parent, off, tip) in FACE_BONE_DEFS {
             let index = names_vec.len();
+            let mapped_parent = if parent == 15 {
+                bone::HEAD as i32
+            } else {
+                parent - 52 + bone::FACE_START as i32
+            };
             names_vec.push(name.to_string());
-            parents_vec.push(parent);
-            positions.push(target[15] + DVec3::from_array(off) * scale);
+            parents_vec.push(mapped_parent);
+            positions.push(target[bone::HEAD] + DVec3::from_array(off) * scale);
             ends_d[index] = DVec3::from_array(tip) * scale;
         }
 
         Self {
-            names: names_vec.try_into().expect("152 bone names"),
-            parents: parents_vec.try_into().expect("152 parent indices"),
+            names: names_vec.try_into().expect("154 bone names"),
+            parents: parents_vec.try_into().expect("154 parent indices"),
             rest: std::array::from_fn(|i| positions[i].as_vec3()),
             ends: std::array::from_fn(|i| ends_d[i].as_vec3()),
             alignment: std::array::from_fn(|i| alignment[i].as_mat3()),
@@ -966,48 +1027,50 @@ impl MixamoRig {
         delta
     }
 
-    /// Returns the anatomical sole offset vector relative to left/right ankle (`[7, 8]`) for foot contact tracking.
+    /// Returns the anatomical sole offset vector relative to left/right ankle (`L_FOOT`/`R_FOOT`) for foot contact tracking.
     pub fn sole_offsets(&self) -> [Vec3; 2] {
         [
             Vec3::new(
                 0.0,
-                self.rest[10].y - self.rest[7].y,
-                (self.rest[10].z - self.rest[7].z) * 0.5,
+                self.rest[bone::L_TOE].y - self.rest[bone::L_FOOT].y,
+                (self.rest[bone::L_TOE].z - self.rest[bone::L_FOOT].z) * 0.5,
             ),
             Vec3::new(
                 0.0,
-                self.rest[11].y - self.rest[8].y,
-                (self.rest[11].z - self.rest[8].z) * 0.5,
+                self.rest[bone::R_TOE].y - self.rest[bone::R_FOOT].y,
+                (self.rest[bone::R_TOE].z - self.rest[bone::R_FOOT].z) * 0.5,
             ),
         ]
     }
 }
 
-/// Canonical SMPL-X / Mixamo 22-joint T-pose coordinates in Y-up meters (spine height 0.49 m -> scale 1.0).
+/// Canonical Auto-Rig Pro 24-joint coordinates in Y-up meters extracted from `assets/skeleton_dummy.fbx`.
 pub fn canonical_rest_22() -> [Vec3; BODY_BONE_COUNT] {
     [
-        Vec3::new(0.0, 0.94, 0.0),    // 0  Hips
-        Vec3::new(0.095, 0.87, 0.0),  // 1  LeftUpLeg
-        Vec3::new(-0.095, 0.87, 0.0), // 2  RightUpLeg
-        Vec3::new(0.0, 1.05, 0.0),    // 3  Spine
-        Vec3::new(0.095, 0.47, 0.0),  // 4  LeftLeg
-        Vec3::new(-0.095, 0.47, 0.0), // 5  RightLeg
-        Vec3::new(0.0, 1.19, 0.0),    // 6  Spine1
-        Vec3::new(0.095, 0.08, 0.0),  // 7  LeftFoot
-        Vec3::new(-0.095, 0.08, 0.0), // 8  RightFoot
-        Vec3::new(0.0, 1.33, 0.0),    // 9  Spine2
-        Vec3::new(0.095, 0.0, 0.14),  // 10 LeftToeBase
-        Vec3::new(-0.095, 0.0, 0.14), // 11 RightToeBase
-        Vec3::new(0.0, 1.43, 0.0),    // 12 Neck
-        Vec3::new(0.045, 1.38, 0.0),  // 13 LeftShoulder
-        Vec3::new(-0.045, 1.38, 0.0), // 14 RightShoulder
-        Vec3::new(0.0, 1.54, 0.0),    // 15 Head
-        Vec3::new(0.17, 1.38, 0.0),   // 16 LeftArm
-        Vec3::new(-0.17, 1.38, 0.0),  // 17 RightArm
-        Vec3::new(0.45, 1.38, 0.0),   // 18 LeftForeArm
-        Vec3::new(-0.45, 1.38, 0.0),  // 19 RightForeArm
-        Vec3::new(0.70, 1.38, 0.0),   // 20 LeftHand
-        Vec3::new(-0.70, 1.38, 0.0),  // 21 RightHand
+        Vec3::new(0.0, 1.2350, 0.0047),    // 0  root.x
+        Vec3::new(0.1379, 0.8456, 0.0047), // 1  thigh_fk.l
+        Vec3::new(-0.1379, 0.8456, 0.0047), // 2  thigh_fk.r
+        Vec3::new(0.0, 1.2350, 0.0029),    // 3  spine_01.x
+        Vec3::new(0.1621, 0.5352, 0.0257), // 4  leg_fk.l
+        Vec3::new(-0.1621, 0.5352, 0.0257), // 5  leg_fk.r
+        Vec3::new(0.0, 1.3348, -0.0040),   // 6  spine_02.x
+        Vec3::new(0.1951, 0.1475, -0.0506), // 7  foot_fk.l
+        Vec3::new(-0.1951, 0.1475, -0.0506), // 8  foot_fk.r
+        Vec3::new(0.0, 1.4333, -0.0206),   // 9  spine_03.x
+        Vec3::new(0.1981, 0.0240, 0.1004), // 10 toes_01.l
+        Vec3::new(-0.1981, 0.0240, 0.1004), // 11 toes_01.r
+        Vec3::new(0.0, 1.5323, -0.0321),   // 12 spine_04.x
+        Vec3::new(0.0, 1.6322, -0.0282),   // 13 spine_05.x
+        Vec3::new(0.0, 1.7559, -0.0067),   // 14 neck.x
+        Vec3::new(0.0602, 1.6400, -0.0770), // 15 shoulder.l
+        Vec3::new(-0.0602, 1.6400, -0.0770), // 16 shoulder.r
+        Vec3::new(0.0, 1.7686, -0.0018),   // 17 head.x
+        Vec3::new(0.2406, 1.6400, -0.0770), // 18 arm_fk.l
+        Vec3::new(-0.2406, 1.6400, -0.0770), // 19 arm_fk.r
+        Vec3::new(0.4308, 1.3756, -0.1034), // 20 forearm_fk.l
+        Vec3::new(-0.4338, 1.3788, -0.1034), // 21 forearm_fk.r
+        Vec3::new(0.6117, 1.2397, 0.0277), // 22 hand.l
+        Vec3::new(-0.6117, 1.2397, 0.0277), // 23 hand.r
     ]
 }
 
@@ -1169,13 +1232,13 @@ mod tests {
     fn test_mixamo_bone_hierarchy_and_scale() {
         let rig = MixamoRig::default();
         assert_eq!(rig.names.len(), BONE_COUNT);
-        assert_eq!(rig.names[0], "Hips");
-        assert_eq!(rig.parents[0], -1);
-        assert_eq!(rig.names[21], "RightHand");
-        assert_eq!(rig.names[22], "LeftHandThumb1");
-        assert_eq!(rig.names[51], "RightHandPinky3");
-        assert_eq!(rig.names[52], "Jaw");
-        assert_eq!(rig.names[151], "RightJawline");
+        assert_eq!(rig.names[bone::ROOT], "root.x");
+        assert_eq!(rig.parents[bone::ROOT], -1);
+        assert_eq!(rig.names[bone::R_HAND], "hand.r");
+        assert_eq!(rig.names[bone::L_FINGERS], "thumb1.l");
+        assert_eq!(rig.names[bone::FACE_START - 1], "c_pinky3.r");
+        assert_eq!(rig.names[bone::FACE_START], "Jaw");
+        assert_eq!(rig.names[BONE_COUNT - 1], "RightJawline");
         for (j, &parent) in rig.parents.iter().enumerate().skip(1) {
             assert!(parent >= 0 && (parent as usize) < j);
         }

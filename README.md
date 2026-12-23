@@ -8,12 +8,12 @@
 [![Language](https://img.shields.io/badge/Language-Rust_%7C_Python-dea584?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![Inference](https://img.shields.io/badge/Inference-ONNX_%7C_MediaPipe_%7C_HMR_IPC-76b900?style=flat-square&logo=onnx&logoColor=white)](https://onnxruntime.ai)
 [![Blender Ready](https://img.shields.io/badge/DCC_Target-Blender_4.0+-f5792a?style=flat-square&logo=blender&logoColor=white)](https://www.blender.org)
-[![Rig Architecture](https://img.shields.io/badge/Skeleton-152--Bone_Mixamo_%2B_Face-6366f1?style=flat-square)](./docs/ik_and_skeleton.md)
+[![Rig Architecture](https://img.shields.io/badge/Skeleton-154--Bone_Auto--Rig_Pro_%2B_Face-6366f1?style=flat-square)](./docs/ik_and_skeleton.md)
 [![License](https://img.shields.io/badge/License-Non--Commercial-3b82f6?style=flat-square)](./LICENSE.md)
 
 <p align="center">
   <b>Kinara</b> is a native Rust markerless motion capture engine that extracts 3D skeletal, hand, and facial motion from video, image sequences, and live cameras.<br/>
-  It outputs a 152-bone Mixamo/SMPL-X + Face rig in metric space with SO(3) adaptive smoothing, analytical foot-contact locking, Binary FBX 7.4 / BVH / JSON export, and live Blender TCP streaming with Action baking.
+  It outputs a 154-bone Auto-Rig Pro + Face rig in metric space matching <code>assets/skeleton_dummy.fbx</code>, with SO(3) adaptive smoothing, analytical foot-contact locking, Binary FBX 7.4 / BVH / JSON export, and live Blender TCP streaming with Action baking.
 </p>
 
 <p align="center">
@@ -39,7 +39,7 @@ flowchart LR
     B -->|rtmpose| C["YOLOX + RTMPose<br/>(WholeBody-133 or Body+Hand)"]
     B -->|mediapipe| D["BlazePose 3D + Palm/Hand 3D<br/>+ BlazeFace / FaceMesh-478"]
     B -->|hmr| E["PyTorch HMR IPC Worker<br/>(tools/hmr_worker.py)"]
-    C & D --> F["PoseRetargeter & HingeSolver<br/>(152-Bone Mixamo + Hands + Face)"]
+    C & D --> F["PoseRetargeter & HingeSolver<br/>(154-Bone Auto-Rig Pro + Hands + Face)"]
     E --> F
     F --> G["PoseTemporalFilter<br/>(Causal SO(3) + Root 1-Euro)"]
     G --> H["LiveFootLock<br/>(Hermite Pinning + 2-Bone Leg IK)"]
@@ -68,7 +68,7 @@ flowchart LR
 
 ## ◈ Kinematics & Solvers
 
-- **152-Bone Mixamo/SMPL-X + Face Hierarchy** (`src/skeleton.rs`): `22` body joints (`Hips` through `RightHand`) + `30` articulated finger phalanges (`Thumb1..3`..`Pinky1..3` left/right) + `100` facial bones (`FACE_BONE_DEFS`), defined in right-handed Y-up meters (`scale = torso_height / 0.49`).
+- **154-Bone Auto-Rig Pro + Face Hierarchy** (`src/skeleton.rs`): `24` body joints (`root.x` through `hand.r`, including `spine_01..05.x` from `assets/skeleton_dummy.fbx`) + `30` articulated finger phalanges (`{finger}1.{l,r}`, `c_{finger}2.{l,r}`, `c_{finger}3.{l,r}`) + `100` facial bones (`FACE_BONE_DEFS`), defined in right-handed Y-up meters (`scale = trunk_height / 0.5251`).
 - **2-Bone Hinge & Anatomical Guard** (`src/solver/body_constraints.rs`): `HingeSolver::constrain_hinges` enforces planar bend normals with temporal pole transport and a `160°` knee extension clamp.
 - **Causal SO(3) 1-Euro Filter** (`src/solver/filter.rs`): `PoseTemporalFilter` smooths bone-local rotations on the `SO(3)` geodesic manifold via axis-angle `log`/`exp` (`min_cutoff=1.2`, `beta=0.65`, `max_cutoff=8.0` scaled by `--filter-strength 1..100`) and root translation (`beta=4.0`).
 - **Causal Live Foot Lock** (`src/solver/foot_lock.rs`): `LiveFootLock` detects low-velocity floor contacts in meters (`-0.06 < y < 0.045`, `speed < 0.18 m/s` for `0.075s`), blends anchors with `0.16s` cubic Hermite inertialization, applies critically damped pelvis drop (`-0.04m` cap), and solves 2-bone analytical leg IK.
@@ -128,11 +128,11 @@ Kinara/
  │    └── kinara_stream.zip     # Packaged installable add-on archive
  ├── docs/
  │    ├── functions.md          # Subsystem and API technical reference
- │    ├── ik_and_skeleton.md    # 152-bone hierarchy, solver math & Binary FBX 7.4 spec
+ │    ├── ik_and_skeleton.md    # 154-bone hierarchy, solver math & Binary FBX 7.4 spec
  │    ├── programflow.mmd       # End-to-end Mermaid pipeline diagram
  │    └── verification.md       # Setup, HMR preflight, and verification commands
  ├── src/
- │    ├── skeleton.rs           # 152-bone MixamoRig, PoseFrame, Y_TO_Z, FK & Procrustes math
+ │    ├── skeleton.rs           # 154-bone Auto-Rig Pro rig, PoseFrame, Y_TO_Z, FK & Procrustes math
  │    ├── inference/            # models.rs (JIT + ORT + cache status), rtmpose.rs, mediapipe.rs, hmr.rs
  │    ├── solver/               # body_constraints.rs, hand_constraints.rs, head_solver.rs, filter.rs, foot_lock.rs
  │    ├── export/               # coords.rs, fbx.rs (Binary FBX 7.4), bvh.rs, canonical.rs (JSON v2)
@@ -151,7 +151,7 @@ Kinara/
 
 - **[Setup & Verification Guide](./docs/verification.md)** — Native/headless builds, optional PEAR HMR setup, and test suite.
 - **[Program Flow Diagram](./docs/programflow.mmd)** — End-to-end pipeline architecture in Mermaid.
-- **[152-Bone Rig, Solvers & Binary FBX Spec](./docs/ik_and_skeleton.md)** — Coordinate frames, kinematics, foot lock, and FBX 7.4 layout.
+- **[154-Bone Rig, Solvers & Binary FBX Spec](./docs/ik_and_skeleton.md)** — Coordinate frames, kinematics, foot lock, and FBX 7.4 layout.
 - **[Subsystem & Function Reference](./docs/functions.md)** — Module-by-module API reference across Rust, Python IPC, and Blender add-on.
 
 ---

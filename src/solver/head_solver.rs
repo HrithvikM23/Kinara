@@ -3,7 +3,7 @@
 
 use glam::{DMat3, DQuat, DVec2, DVec3, EulerRot, Mat3};
 
-use crate::skeleton::{fit_frame, unit_dvec3, MixamoRig, Point, PoseFrame};
+use crate::skeleton::{bone, fit_frame, unit_dvec3, MixamoRig, Point, PoseFrame};
 
 /// Anatomical cervical/head ROM limits relative to Spine2 (radians).
 const MAX_YAW_RAD: f64 = 80.0_f64.to_radians();
@@ -162,7 +162,7 @@ pub fn apply_head_from_facemesh(pts: &[[f32; 3]], rig: &MixamoRig, frame: &mut P
     let head_left = unit_dvec3(head_left_raw, DVec3::X);
     let head_up_approx = unit_dvec3(head_up_raw, DVec3::Y);
     let cross = head_left.cross(head_up_approx);
-    let r_thorax = frame.world_rotations[9].as_dmat3();
+    let r_thorax = frame.world_rotations[bone::SPINE5].as_dmat3();
     let (r_neck, r_head) = if cross.length() < 1e-4 {
         clamp_head_and_split_neck(r_thorax, r_thorax)
     } else {
@@ -175,12 +175,12 @@ pub fn apply_head_from_facemesh(pts: &[[f32; 3]], rig: &MixamoRig, frame: &mut P
         clamp_head_and_split_neck(r_thorax, r_head_raw)
     };
 
-    frame.local_rotations[12] = (r_thorax.transpose() * r_neck).as_mat3();
-    frame.local_rotations[15] = (r_neck.transpose() * r_head).as_mat3();
+    frame.local_rotations[bone::NECK] = (r_thorax.transpose() * r_neck).as_mat3();
+    frame.local_rotations[bone::HEAD] = (r_neck.transpose() * r_head).as_mat3();
     frame.update_fk(rig);
 }
 
-/// Drives the 100 standard face bones (`52..152`) from geometric facial blendshapes and updates FK.
+/// Drives the 100 standard face bones (`FACE_START..BONE_COUNT`) from geometric facial blendshapes and updates FK.
 pub fn apply_face_bones_from_blendshapes(
     shapes: &[(String, f32)],
     rig: &MixamoRig,
@@ -189,6 +189,7 @@ pub fn apply_face_bones_from_blendshapes(
     if shapes.is_empty() {
         return;
     }
+    const F: usize = bone::FACE_START - 52;
     let get = |name: &str| -> f32 {
         shapes
             .iter()
@@ -232,20 +233,20 @@ pub fn apply_face_bones_from_blendshapes(
     let squint_r = get("eyeSquintRight");
 
     // 52..58: Jaw & Chin
-    frame.local_rotations[52] = rot_deg(jaw_lat * 8.0, jaw_open * 28.0, 0.0);
-    frame.local_rotations[53] = rot_deg(jaw_lat * 3.0, -pucker * 6.0 + jaw_open * 4.0, 0.0);
-    frame.local_rotations[54] = rot_deg(jaw_lat * 3.0, -pucker * 5.0 + smile_l * 3.0, 0.0);
-    frame.local_rotations[55] = rot_deg(jaw_lat * 3.0, -pucker * 5.0 + smile_r * 3.0, 0.0);
-    frame.local_rotations[56] = rot_deg(jaw_lat * 4.0, jaw_open * 6.0, 0.0);
-    frame.local_rotations[57] = rot_deg(jaw_lat * 4.0, jaw_open * 6.0, 0.0);
+    frame.local_rotations[F + 52] = rot_deg(jaw_lat * 8.0, jaw_open * 28.0, 0.0);
+    frame.local_rotations[F + 53] = rot_deg(jaw_lat * 3.0, -pucker * 6.0 + jaw_open * 4.0, 0.0);
+    frame.local_rotations[F + 54] = rot_deg(jaw_lat * 3.0, -pucker * 5.0 + smile_l * 3.0, 0.0);
+    frame.local_rotations[F + 55] = rot_deg(jaw_lat * 3.0, -pucker * 5.0 + smile_r * 3.0, 0.0);
+    frame.local_rotations[F + 56] = rot_deg(jaw_lat * 4.0, jaw_open * 6.0, 0.0);
+    frame.local_rotations[F + 57] = rot_deg(jaw_lat * 4.0, jaw_open * 6.0, 0.0);
 
     // 58..60: Eyes (gaze)
-    frame.local_rotations[58] = rot_deg(
+    frame.local_rotations[F + 58] = rot_deg(
         (get("eyeLookOutLeft") - get("eyeLookInLeft")) * 25.0,
         (get("eyeLookDownLeft") - get("eyeLookUpLeft")) * 22.0,
         0.0,
     );
-    frame.local_rotations[59] = rot_deg(
+    frame.local_rotations[F + 59] = rot_deg(
         (get("eyeLookInRight") - get("eyeLookOutRight")) * 25.0,
         (get("eyeLookDownRight") - get("eyeLookUpRight")) * 22.0,
         0.0,
@@ -253,8 +254,8 @@ pub fn apply_face_bones_from_blendshapes(
 
     // 60..76: Upper & Lower Eyelids (8 per eye: inner/mid/outer/corner)
     for (base, blink, wide, squint) in [
-        (60usize, get("eyeBlinkLeft"), get("eyeWideLeft"), squint_l),
-        (68usize, get("eyeBlinkRight"), get("eyeWideRight"), squint_r),
+        (F + 60, get("eyeBlinkLeft"), get("eyeWideLeft"), squint_l),
+        (F + 68, get("eyeBlinkRight"), get("eyeWideRight"), squint_r),
     ] {
         let up_pitch = blink * 38.0 + squint * 10.0 - wide * 18.0;
         let lo_pitch = -(blink * 10.0 + squint * 16.0 - wide * 6.0);
@@ -266,8 +267,8 @@ pub fn apply_face_bones_from_blendshapes(
 
     // 76..90: Eyebrows (5 main + 2 ridge per side)
     for (base, sign, out_up, dn) in [
-        (76usize, 1.0_f32, brow_out_l, brow_dn_l),
-        (83usize, -1.0_f32, brow_out_r, brow_dn_r),
+        (F + 76, 1.0_f32, brow_out_l, brow_dn_l),
+        (F + 83, -1.0_f32, brow_out_r, brow_dn_r),
     ] {
         for (i, &(w_in, w_out)) in [
             (1.0_f32, 0.0),
@@ -289,23 +290,23 @@ pub fn apply_face_bones_from_blendshapes(
 
     // 90..102: Nose & Nasolabial
     let sneer_avg = 0.5 * (sneer_l + sneer_r);
-    frame.local_rotations[90] = rot_deg(0.0, -sneer_avg * 4.0, 0.0);
-    frame.local_rotations[91] = rot_deg(0.0, -sneer_avg * 6.0, 0.0);
-    frame.local_rotations[92] = rot_deg(0.0, -sneer_avg * 8.0, 0.0);
-    frame.local_rotations[93] = rot_deg(0.0, -funnel * 6.0, 0.0);
-    frame.local_rotations[94] = rot_deg(sneer_l * 4.0, -sneer_l * 8.0, 0.0);
-    frame.local_rotations[95] = rot_deg(-sneer_r * 4.0, -sneer_r * 8.0, 0.0);
-    frame.local_rotations[96] = rot_deg(sneer_l * 10.0, -sneer_l * 14.0, 0.0);
-    frame.local_rotations[97] = rot_deg(-sneer_r * 10.0, -sneer_r * 14.0, 0.0);
-    frame.local_rotations[98] = rot_deg(sneer_l * 8.0, -sneer_l * 10.0, 0.0);
-    frame.local_rotations[99] = rot_deg(-sneer_r * 8.0, -sneer_r * 10.0, 0.0);
-    frame.local_rotations[100] = rot_deg(smile_l * 8.0, -(smile_l + sneer_l) * 10.0, 0.0);
-    frame.local_rotations[101] = rot_deg(-smile_r * 8.0, -(smile_r + sneer_r) * 10.0, 0.0);
+    frame.local_rotations[F + 90] = rot_deg(0.0, -sneer_avg * 4.0, 0.0);
+    frame.local_rotations[F + 91] = rot_deg(0.0, -sneer_avg * 6.0, 0.0);
+    frame.local_rotations[F + 92] = rot_deg(0.0, -sneer_avg * 8.0, 0.0);
+    frame.local_rotations[F + 93] = rot_deg(0.0, -funnel * 6.0, 0.0);
+    frame.local_rotations[F + 94] = rot_deg(sneer_l * 4.0, -sneer_l * 8.0, 0.0);
+    frame.local_rotations[F + 95] = rot_deg(-sneer_r * 4.0, -sneer_r * 8.0, 0.0);
+    frame.local_rotations[F + 96] = rot_deg(sneer_l * 10.0, -sneer_l * 14.0, 0.0);
+    frame.local_rotations[F + 97] = rot_deg(-sneer_r * 10.0, -sneer_r * 14.0, 0.0);
+    frame.local_rotations[F + 98] = rot_deg(sneer_l * 8.0, -sneer_l * 10.0, 0.0);
+    frame.local_rotations[F + 99] = rot_deg(-sneer_r * 8.0, -sneer_r * 10.0, 0.0);
+    frame.local_rotations[F + 100] = rot_deg(smile_l * 8.0, -(smile_l + sneer_l) * 10.0, 0.0);
+    frame.local_rotations[F + 101] = rot_deg(-smile_r * 8.0, -(smile_r + sneer_r) * 10.0, 0.0);
 
     // 102..114: Cheeks (6 per side: upper, mid, lower, puff, cheekbone, hollow)
     for (base, sign, ch, sm) in [
-        (102usize, 1.0_f32, cheek_l, smile_l),
-        (108usize, -1.0_f32, cheek_r, smile_r),
+        (F + 102, 1.0_f32, cheek_l, smile_l),
+        (F + 108, -1.0_f32, cheek_r, smile_r),
     ] {
         frame.local_rotations[base] = rot_deg(0.0, -ch * 16.0, 0.0);
         frame.local_rotations[base + 1] = rot_deg(sign * sm * 6.0, -(ch * 12.0 + sm * 8.0), 0.0);
@@ -316,56 +317,56 @@ pub fn apply_face_bones_from_blendshapes(
     }
 
     // 114..124: Upper Lip & Philtrum
-    frame.local_rotations[114] = rot_deg(0.0, -funnel * 18.0 - sneer_avg * 10.0, 0.0);
-    frame.local_rotations[115] = rot_deg(smile_l * 4.0, -funnel * 15.0 - smile_l * 6.0, 0.0);
-    frame.local_rotations[116] = rot_deg(smile_l * 7.0, -funnel * 12.0 - smile_l * 9.0, 0.0);
-    frame.local_rotations[117] = rot_deg(smile_l * 10.0, -funnel * 10.0 - smile_l * 12.0, 0.0);
-    frame.local_rotations[118] = rot_deg(-smile_r * 4.0, -funnel * 15.0 - smile_r * 6.0, 0.0);
-    frame.local_rotations[119] = rot_deg(-smile_r * 7.0, -funnel * 12.0 - smile_r * 9.0, 0.0);
-    frame.local_rotations[120] = rot_deg(-smile_r * 10.0, -funnel * 10.0 - smile_r * 12.0, 0.0);
-    frame.local_rotations[121] = rot_deg(0.0, -sneer_l * 10.0 - pucker * 8.0, 0.0);
-    frame.local_rotations[122] = rot_deg(0.0, -sneer_r * 10.0 - pucker * 8.0, 0.0);
-    frame.local_rotations[123] = rot_deg(0.0, -funnel * 14.0 - pucker * 6.0, 0.0);
+    frame.local_rotations[F + 114] = rot_deg(0.0, -funnel * 18.0 - sneer_avg * 10.0, 0.0);
+    frame.local_rotations[F + 115] = rot_deg(smile_l * 4.0, -funnel * 15.0 - smile_l * 6.0, 0.0);
+    frame.local_rotations[F + 116] = rot_deg(smile_l * 7.0, -funnel * 12.0 - smile_l * 9.0, 0.0);
+    frame.local_rotations[F + 117] = rot_deg(smile_l * 10.0, -funnel * 10.0 - smile_l * 12.0, 0.0);
+    frame.local_rotations[F + 118] = rot_deg(-smile_r * 4.0, -funnel * 15.0 - smile_r * 6.0, 0.0);
+    frame.local_rotations[F + 119] = rot_deg(-smile_r * 7.0, -funnel * 12.0 - smile_r * 9.0, 0.0);
+    frame.local_rotations[F + 120] = rot_deg(-smile_r * 10.0, -funnel * 10.0 - smile_r * 12.0, 0.0);
+    frame.local_rotations[F + 121] = rot_deg(0.0, -sneer_l * 10.0 - pucker * 8.0, 0.0);
+    frame.local_rotations[F + 122] = rot_deg(0.0, -sneer_r * 10.0 - pucker * 8.0, 0.0);
+    frame.local_rotations[F + 123] = rot_deg(0.0, -funnel * 14.0 - pucker * 6.0, 0.0);
 
-    // 124..135: Lower Lip (parented to Jaw 52) & Mouth Corners / Dimples
-    frame.local_rotations[124] = rot_deg(0.0, funnel * 18.0 + pucker * 12.0, 0.0);
-    frame.local_rotations[125] = rot_deg(smile_l * 4.0, funnel * 15.0 + pucker * 10.0, 0.0);
-    frame.local_rotations[126] = rot_deg(smile_l * 6.0, funnel * 12.0 + pucker * 9.0, 0.0);
-    frame.local_rotations[127] = rot_deg(smile_l * 8.0, funnel * 10.0 + pucker * 8.0, 0.0);
-    frame.local_rotations[128] = rot_deg(-smile_r * 4.0, funnel * 15.0 + pucker * 10.0, 0.0);
-    frame.local_rotations[129] = rot_deg(-smile_r * 6.0, funnel * 12.0 + pucker * 9.0, 0.0);
-    frame.local_rotations[130] = rot_deg(-smile_r * 8.0, funnel * 10.0 + pucker * 8.0, 0.0);
-    frame.local_rotations[131] = rot_deg(
+    // 124..135: Lower Lip (parented to Jaw) & Mouth Corners / Dimples
+    frame.local_rotations[F + 124] = rot_deg(0.0, funnel * 18.0 + pucker * 12.0, 0.0);
+    frame.local_rotations[F + 125] = rot_deg(smile_l * 4.0, funnel * 15.0 + pucker * 10.0, 0.0);
+    frame.local_rotations[F + 126] = rot_deg(smile_l * 6.0, funnel * 12.0 + pucker * 9.0, 0.0);
+    frame.local_rotations[F + 127] = rot_deg(smile_l * 8.0, funnel * 10.0 + pucker * 8.0, 0.0);
+    frame.local_rotations[F + 128] = rot_deg(-smile_r * 4.0, funnel * 15.0 + pucker * 10.0, 0.0);
+    frame.local_rotations[F + 129] = rot_deg(-smile_r * 6.0, funnel * 12.0 + pucker * 9.0, 0.0);
+    frame.local_rotations[F + 130] = rot_deg(-smile_r * 8.0, funnel * 10.0 + pucker * 8.0, 0.0);
+    frame.local_rotations[F + 131] = rot_deg(
         smile_l * 15.0 - pucker * 20.0,
         frown_l * 18.0 - smile_l * 20.0,
         0.0,
     );
-    frame.local_rotations[132] = rot_deg(
+    frame.local_rotations[F + 132] = rot_deg(
         -smile_r * 15.0 + pucker * 20.0,
         frown_r * 18.0 - smile_r * 20.0,
         0.0,
     );
-    frame.local_rotations[133] = rot_deg(smile_l * 10.0, -smile_l * 10.0, 0.0);
-    frame.local_rotations[134] = rot_deg(-smile_r * 10.0, -smile_r * 10.0, 0.0);
+    frame.local_rotations[F + 133] = rot_deg(smile_l * 10.0, -smile_l * 10.0, 0.0);
+    frame.local_rotations[F + 134] = rot_deg(-smile_r * 10.0, -smile_r * 10.0, 0.0);
 
     // 135..152: Squint, Forehead, Masseter, Temples & Jawline
-    frame.local_rotations[135] = rot_deg(0.0, -squint_l * 12.0, 0.0);
-    frame.local_rotations[136] = rot_deg(0.0, -(squint_l + cheek_l) * 8.0, 0.0);
-    frame.local_rotations[137] = rot_deg(0.0, -squint_r * 12.0, 0.0);
-    frame.local_rotations[138] = rot_deg(0.0, -(squint_r + cheek_r) * 8.0, 0.0);
-    frame.local_rotations[139] = rot_deg(0.0, -brow_in * 10.0, 0.0);
-    frame.local_rotations[140] = rot_deg(0.0, -brow_in * 10.0 + brow_dn_l * 8.0, 0.0);
-    frame.local_rotations[141] = rot_deg(0.0, -(brow_in + brow_out_l) * 5.0 + brow_dn_l * 7.0, 0.0);
-    frame.local_rotations[142] = rot_deg(0.0, -brow_out_l * 10.0 + brow_dn_l * 6.0, 0.0);
-    frame.local_rotations[143] = rot_deg(0.0, -brow_in * 10.0 + brow_dn_r * 8.0, 0.0);
-    frame.local_rotations[144] = rot_deg(0.0, -(brow_in + brow_out_r) * 5.0 + brow_dn_r * 7.0, 0.0);
-    frame.local_rotations[145] = rot_deg(0.0, -brow_out_r * 10.0 + brow_dn_r * 6.0, 0.0);
-    frame.local_rotations[146] = rot_deg(0.0, jaw_open * 8.0, 0.0);
-    frame.local_rotations[147] = rot_deg(0.0, jaw_open * 8.0, 0.0);
-    frame.local_rotations[148] = rot_deg(0.0, -brow_out_l * 4.0, 0.0);
-    frame.local_rotations[149] = rot_deg(0.0, -brow_out_r * 4.0, 0.0);
-    frame.local_rotations[150] = rot_deg(jaw_lat * 3.0, jaw_open * 5.0, 0.0);
-    frame.local_rotations[151] = rot_deg(jaw_lat * 3.0, jaw_open * 5.0, 0.0);
+    frame.local_rotations[F + 135] = rot_deg(0.0, -squint_l * 12.0, 0.0);
+    frame.local_rotations[F + 136] = rot_deg(0.0, -(squint_l + cheek_l) * 8.0, 0.0);
+    frame.local_rotations[F + 137] = rot_deg(0.0, -squint_r * 12.0, 0.0);
+    frame.local_rotations[F + 138] = rot_deg(0.0, -(squint_r + cheek_r) * 8.0, 0.0);
+    frame.local_rotations[F + 139] = rot_deg(0.0, -brow_in * 10.0, 0.0);
+    frame.local_rotations[F + 140] = rot_deg(0.0, -brow_in * 10.0 + brow_dn_l * 8.0, 0.0);
+    frame.local_rotations[F + 141] = rot_deg(0.0, -(brow_in + brow_out_l) * 5.0 + brow_dn_l * 7.0, 0.0);
+    frame.local_rotations[F + 142] = rot_deg(0.0, -brow_out_l * 10.0 + brow_dn_l * 6.0, 0.0);
+    frame.local_rotations[F + 143] = rot_deg(0.0, -brow_in * 10.0 + brow_dn_r * 8.0, 0.0);
+    frame.local_rotations[F + 144] = rot_deg(0.0, -(brow_in + brow_out_r) * 5.0 + brow_dn_r * 7.0, 0.0);
+    frame.local_rotations[F + 145] = rot_deg(0.0, -brow_out_r * 10.0 + brow_dn_r * 6.0, 0.0);
+    frame.local_rotations[F + 146] = rot_deg(0.0, jaw_open * 8.0, 0.0);
+    frame.local_rotations[F + 147] = rot_deg(0.0, jaw_open * 8.0, 0.0);
+    frame.local_rotations[F + 148] = rot_deg(0.0, -brow_out_l * 4.0, 0.0);
+    frame.local_rotations[F + 149] = rot_deg(0.0, -brow_out_r * 4.0, 0.0);
+    frame.local_rotations[F + 150] = rot_deg(jaw_lat * 3.0, jaw_open * 5.0, 0.0);
+    frame.local_rotations[F + 151] = rot_deg(jaw_lat * 3.0, jaw_open * 5.0, 0.0);
 
     frame.update_fk(rig);
 }
@@ -457,13 +458,13 @@ mod tests {
         pts[152] = [0.5, 0.8, 0.0];
 
         apply_head_from_facemesh(&pts, &rig, &mut frame);
-        let head_fwd = frame.world_rotations[15] * glam::Vec3::Z;
+        let head_fwd = frame.world_rotations[bone::HEAD] * glam::Vec3::Z;
         assert!(
             head_fwd.x > 0.3,
             "expected head_fwd.x > 0.3, got {:?}",
             head_fwd
         );
-        assert!((frame.world_rotations[15].determinant() - 1.0).abs() < 1e-4);
+        assert!((frame.world_rotations[bone::HEAD].determinant() - 1.0).abs() < 1e-4);
     }
 
     #[test]
@@ -476,11 +477,11 @@ mod tests {
             ("mouthSmileRight".to_string(), 0.7),
         ];
         apply_face_bones_from_blendshapes(&shapes, &rig, &mut frame);
-        // Jaw (52), LeftUpperLidMid (61), RightLipCorner (132) should all rotate
-        assert!(!frame.local_rotations[52].abs_diff_eq(Mat3::IDENTITY, 1e-2));
-        assert!(!frame.local_rotations[61].abs_diff_eq(Mat3::IDENTITY, 1e-2));
-        assert!(!frame.local_rotations[132].abs_diff_eq(Mat3::IDENTITY, 1e-2));
-        for j in 52..crate::skeleton::BONE_COUNT {
+        // Jaw (+0), LeftUpperLidMid (+9), RightLipCorner (+80) should all rotate
+        assert!(!frame.local_rotations[bone::FACE_START].abs_diff_eq(Mat3::IDENTITY, 1e-2));
+        assert!(!frame.local_rotations[bone::FACE_START + 9].abs_diff_eq(Mat3::IDENTITY, 1e-2));
+        assert!(!frame.local_rotations[bone::FACE_START + 80].abs_diff_eq(Mat3::IDENTITY, 1e-2));
+        for j in bone::FACE_START..crate::skeleton::BONE_COUNT {
             assert!((frame.world_rotations[j].determinant() - 1.0).abs() < 1e-4);
             assert!(frame.world_positions[j].is_finite());
         }

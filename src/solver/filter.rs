@@ -273,6 +273,7 @@ impl PoseTemporalFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::skeleton::bone;
 
     #[test]
     fn test_so3_filter_converges_and_stays_orthonormal() {
@@ -284,12 +285,12 @@ mod tests {
             let mut f =
                 PoseFrame::neutral(&rig, step, step as f64 / 30.0, Vec3::new(0.0, 0.94, 0.0));
             let jitter = if step % 2 == 0 { 0.05 } else { -0.05 };
-            f.local_rotations[16] = target * Mat3::from_rotation_y(jitter);
+            f.local_rotations[bone::L_ARM] = target * Mat3::from_rotation_y(jitter);
             f.update_fk(&rig);
             filter.apply(&mut f, &rig);
-            assert!((f.local_rotations[16].determinant() - 1.0).abs() < 1e-5);
+            assert!((f.local_rotations[bone::L_ARM].determinant() - 1.0).abs() < 1e-5);
             last = f;
         }
-        assert!(last.local_rotations[16].abs_diff_eq(target, 0.1));
+        assert!(last.local_rotations[bone::L_ARM].abs_diff_eq(target, 0.1));
     }
 }

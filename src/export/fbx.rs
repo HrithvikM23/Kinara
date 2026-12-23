@@ -10,7 +10,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::export::coords::{continuous_angles, mat3_to_euler_xyz_rad, ExportBinding};
-use crate::skeleton::{MixamoRig, PoseFrame, BONE_COUNT, FBX_TIME_UNIT};
+use crate::skeleton::{bone, MixamoRig, PoseFrame, BONE_COUNT, FBX_TIME_UNIT};
 
 const FBX_MAGIC: &[u8; 23] = b"Kaydara FBX Binary  \0\x1a\0";
 const FBX_VERSION: u32 = 7400;
@@ -246,12 +246,8 @@ pub fn export_to_fbx_with_options(
     let rest_frames: [DMat3; BONE_COUNT] =
         std::array::from_fn(|j| binding.basis[j] * binding.display[j]);
     let mut bind_positions = [DVec3::ZERO; BONE_COUNT];
-    let origin = DVec3::new(
-        (rig.rest[7].x + rig.rest[8].x) as f64 * 0.5,
-        rig.rest[10].y.min(rig.rest[11].y) as f64,
-        (rig.rest[7].z + rig.rest[8].z) as f64 * 0.5,
-    );
-    // Use exact binding rest positions projected into world Y-up meters so feet sit at Y = 0.
+    // Use exact binding rest origin (`rig.rest[0] - binding.rest[0]`) so aligned limbs still place toes at Y = 0.
+    let origin = rig.rest[0].as_dvec3() - binding.rest[0];
     for j in 0..BONE_COUNT {
         let p = binding.parents[j];
         bind_positions[j] = if p < 0 {
@@ -282,7 +278,10 @@ pub fn export_to_fbx_with_options(
         } else {
             0.0
         };
-        for (arm, elbow, sign) in [(16usize, 18usize, 1.0_f64), (17usize, 19usize, -1.0_f64)] {
+        for (arm, elbow, sign) in [
+            (bone::L_ARM, bone::L_FOREARM, 1.0_f64),
+            (bone::R_ARM, bone::R_FOREARM, -1.0_f64),
+        ] {
             let dir = bind_positions[elbow] - bind_positions[arm];
             let horiz = dir.x.hypot(dir.z);
             let axis = if horiz >= 1e-10 {
@@ -818,9 +817,10 @@ mod tests {
         for joint in &mut source {
             *joint += Vec3::new(0.25, 0.2, -0.1);
         }
-        source[18].y -= 0.12;
+        source[bone::L_FOREARM].y -= 0.12;
         let rig = MixamoRig::from_rest_22(&source);
-        let origin = DVec3::new(0.25, 0.2, -0.1);
+        let binding = ExportBinding::from_rig(&rig);
+        let origin = rig.rest[0].as_dvec3() - binding.rest[0];
         let f0 = PoseFrame::neutral(&rig, 17, 17.0 / 30.0, rig.rest[0]);
         let mut f1 = PoseFrame::neutral(
             &rig,
@@ -829,7 +829,7 @@ mod tests {
             rig.rest[0] + Vec3::new(0.05, 0.02, 0.1),
         );
         f1.local_rotations[0] = Mat3::from_rotation_y(0.6);
-        f1.local_rotations[16] = Mat3::from_rotation_z(-0.5);
+        f1.local_rotations[bone::L_ARM] = Mat3::from_rotation_z(-0.5);
         f1.update_fk(&rig);
         let frames = [f0, f1];
         let dir = TestDir::new();
@@ -847,7 +847,7 @@ mod tests {
             assert_eq!(&bytes[23..27], &FBX_VERSION.to_le_bytes());
             assert!(bytes.ends_with(&FBX_FOOTER_UUID_2));
             assert!(bytes.windows(15).any(|w| w == b"KinaraAnimation"));
-            assert!(bytes.windows(16).any(|w| w == b"LeftToeBase_end\0"));
+            assert!(bytes.windows(14).any(|w| w == b"toes_01.l_end\0"));
             assert!(bytes.windows(4).any(|w| w == b"Jaw\0"));
             assert!(bytes.windows(9).any(|w| w == b"Chin_end\0"));
 

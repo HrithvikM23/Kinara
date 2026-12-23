@@ -2,7 +2,7 @@
 
 use glam::{DMat3, DVec3, Mat3, Quat};
 
-use crate::skeleton::{align_dmat3, unit_dvec3, MixamoRig, Point, PoseFrame};
+use crate::skeleton::{align_dmat3, bone, unit_dvec3, MixamoRig, Point, PoseFrame};
 
 const FINGER_LM_INDICES: [[usize; 4]; 5] = [
     [1, 2, 3, 4],     // Thumb
@@ -34,9 +34,17 @@ pub(crate) fn try_apply_hand_landmarks(
     min_confidence: f32,
     planar: bool,
 ) -> bool {
-    let wrist_bone = if is_right { 21usize } else { 20usize };
+    let wrist_bone = if is_right {
+        bone::R_HAND
+    } else {
+        bone::L_HAND
+    };
     let sign = if is_right { -1.0_f64 } else { 1.0_f64 };
-    let finger_base_bone = if is_right { 37usize } else { 22usize };
+    let finger_base_bone = if is_right {
+        bone::R_FINGERS
+    } else {
+        bone::L_FINGERS
+    };
     let pts: [DVec3; 21] = std::array::from_fn(|i| landmarks_yup[i].vec3().as_dvec3());
     let usable = |i: usize| {
         landmarks_yup[i].confidence.is_finite()
@@ -236,12 +244,17 @@ struct HandHistory {
 
 impl HandRotationCache {
     fn indices(is_right: bool) -> [usize; 16] {
-        std::array::from_fn(|i| match (is_right, i) {
-            (false, 0) => 20,
-            (true, 0) => 21,
-            (false, _) => 21 + i,
-            (true, _) => 36 + i,
-        })
+        let wrist = if is_right {
+            bone::R_HAND
+        } else {
+            bone::L_HAND
+        };
+        let finger_base = if is_right {
+            bone::R_FINGERS
+        } else {
+            bone::L_FINGERS
+        };
+        std::array::from_fn(|i| if i == 0 { wrist } else { finger_base + i - 1 })
     }
 
     pub fn record(&mut self, is_right: bool, frame: &PoseFrame) {
@@ -357,11 +370,11 @@ mod tests {
         hand[4] = Point::new(0.085, -0.025, 0.07, 0.95);
 
         apply_hand_landmarks(&hand, false, &rig, &mut frame, 0.3);
-        for rotation in &frame.world_rotations[22..37] {
+        for rotation in &frame.world_rotations[bone::L_FINGERS..bone::R_FINGERS] {
             assert!((rotation.determinant() - 1.0).abs() < 1e-4);
         }
         // Index fingertip must curl downward compared to neutral T-pose
-        assert!(frame.local_rotations[26] != Mat3::IDENTITY);
+        assert!(frame.local_rotations[bone::L_FINGERS + 4] != Mat3::IDENTITY);
     }
 
     #[test]
@@ -378,16 +391,15 @@ mod tests {
         hand[8] = Point::new(0.160, 0.010, 0.023, 0.95); // upward noise -> clamped >= 0 and coupled to 0.67 * PIP
 
         apply_hand_landmarks(&hand, false, &rig, &mut frame, 0.3);
-        // Bone 25 = LeftHandIndex1 (MCP), 26 = LeftHandIndex2 (PIP), 27 = LeftHandIndex3 (DIP)
-        // DIP must NOT hyperextend upward (y-component of its forward +X axis must be <= 0)
-        assert!(frame.world_rotations[27].x_axis.y <= 1e-4);
-        assert!(frame.world_rotations[27].x_axis.y < -0.2);
+        // Index DIP must NOT hyperextend upward (y-component of its forward +X axis must be <= 0)
+        assert!(frame.world_rotations[bone::L_FINGERS + 5].x_axis.y <= 1e-4);
+        assert!(frame.world_rotations[bone::L_FINGERS + 5].x_axis.y < -0.2);
     }
 
     #[test]
     fn palm_roll_does_not_bend_the_wrist_and_planar_input_cannot_infer_roll() {
         let rig = MixamoRig::default();
-        for (is_right, sign, wrist) in [(false, 1.0_f32, 20), (true, -1.0, 21)] {
+        for (is_right, sign, wrist) in [(false, 1.0_f32, bone::L_HAND), (true, -1.0, bone::R_HAND)] {
             let roll = Mat3::from_rotation_x(105.0_f32.to_radians());
             let mut hand = [Point::zero(); 21];
             for (i, p) in [
@@ -421,21 +433,21 @@ mod tests {
         let rig = MixamoRig::default();
         let mut cache = HandRotationCache::default();
         let mut frame = PoseFrame::neutral(&rig, 0, 0.0, Vec3::new(0.0, 0.94, 0.0));
-        frame.local_rotations[20] = Mat3::from_rotation_x(1.2);
+        frame.local_rotations[bone::L_HAND] = Mat3::from_rotation_x(1.2);
         frame.update_fk(&rig);
         cache.record(false, &frame);
 
-        let mut prev_rot = frame.local_rotations[20];
+        let mut prev_rot = frame.local_rotations[bone::L_HAND];
         for step in 1..=42 {
             let mut f =
                 PoseFrame::neutral(&rig, step, step as f64 / 60.0, Vec3::new(0.0, 0.94, 0.0));
             cache.apply_decay(false, &rig, &mut f);
-            let tr = prev_rot.x_axis.dot(f.local_rotations[20].x_axis)
-                + prev_rot.y_axis.dot(f.local_rotations[20].y_axis)
-                + prev_rot.z_axis.dot(f.local_rotations[20].z_axis);
+            let tr = prev_rot.x_axis.dot(f.local_rotations[bone::L_HAND].x_axis)
+                + prev_rot.y_axis.dot(f.local_rotations[bone::L_HAND].y_axis)
+                + prev_rot.z_axis.dot(f.local_rotations[bone::L_HAND].z_axis);
             let step_deg = ((tr - 1.0) * 0.5).clamp(-1.0, 1.0).acos().to_degrees();
             assert!(step_deg < 10.0, "step {step} snapped by {step_deg} deg");
-            prev_rot = f.local_rotations[20];
+            prev_rot = f.local_rotations[bone::L_HAND];
         }
         assert!(prev_rot.abs_diff_eq(Mat3::IDENTITY, 1e-3));
     }
@@ -469,8 +481,10 @@ mod tests {
         apply_hand_landmarks(&make_hand(-1.0, true), true, &rig, &mut right, 0.3);
 
         // Mirrored opposing thumbs must bend palmar-inward symmetrically on Y and Z
-        let l_tip_dir = left.world_rotations[24] * rig.ends[24].normalize();
-        let r_tip_dir = right.world_rotations[39] * rig.ends[39].normalize();
+        let l_tip_dir = left.world_rotations[bone::L_FINGERS + 2]
+            * rig.ends[bone::L_FINGERS + 2].normalize();
+        let r_tip_dir = right.world_rotations[bone::R_FINGERS + 2]
+            * rig.ends[bone::R_FINGERS + 2].normalize();
         assert!(
             l_tip_dir.y < -0.25 && l_tip_dir.z < 0.1,
             "left thumb failed opposition: {l_tip_dir:?}"
@@ -483,7 +497,8 @@ mod tests {
         // Extreme dorsal hyperextension must remain clamped near neutral rather than snapping upside-down
         let mut hyper = PoseFrame::neutral(&rig, 0, 0.0, rig.rest[0]);
         apply_hand_landmarks(&make_hand(1.0, false), false, &rig, &mut hyper, 0.3);
-        let hyper_dir = hyper.world_rotations[22] * rig.ends[22].normalize();
+        let hyper_dir =
+            hyper.world_rotations[bone::L_FINGERS] * rig.ends[bone::L_FINGERS].normalize();
         assert!(
             hyper_dir.y < 0.35,
             "thumb CMC hyperextended dorsally: {hyper_dir:?}"
@@ -504,17 +519,17 @@ mod tests {
 
         let mut frame = PoseFrame::neutral(&rig, 0, 0.0, rig.rest[0]);
         apply_hand_landmarks(&hand, false, &rig, &mut frame, 0.3);
-        // Bone 27 (DIP) must inherit coupled flexion from bone 26 (PIP) even when tip confidence is 0
-        assert!(frame.local_rotations[27] != Mat3::IDENTITY);
-        assert!(frame.world_rotations[27].x_axis.y < -0.5);
+        // DIP must inherit coupled flexion from PIP even when tip confidence is 0
+        assert!(frame.local_rotations[bone::L_FINGERS + 5] != Mat3::IDENTITY);
+        assert!(frame.world_rotations[bone::L_FINGERS + 5].x_axis.y < -0.5);
 
         // Test deep-curl atan2 wrap-around (-160° local angle relative to PIP) stays flexed, not clamped to 0°
         hand[8] = Point::new(0.115, -0.005, 0.023, 0.95);
         let mut curled = PoseFrame::neutral(&rig, 0, 0.0, rig.rest[0]);
         apply_hand_landmarks(&hand, false, &rig, &mut curled, 0.3);
-        let angle_pip_to_dip = curled.world_rotations[26]
+        let angle_pip_to_dip = curled.world_rotations[bone::L_FINGERS + 4]
             .x_axis
-            .dot(curled.world_rotations[27].x_axis)
+            .dot(curled.world_rotations[bone::L_FINGERS + 5].x_axis)
             .clamp(-1.0, 1.0)
             .acos();
         assert!(
@@ -532,13 +547,13 @@ mod tests {
 
         // Sudden 150-degree wrist flip 1/60s later must be rate-limited cleanly.
         f0.timestamp = 1.0 / 60.0;
-        f0.local_rotations[20] = Mat3::from_rotation_x(150.0_f32.to_radians());
+        f0.local_rotations[bone::L_HAND] = Mat3::from_rotation_x(150.0_f32.to_radians());
         f0.update_fk(&rig);
         cache.accept(false, &rig, &mut f0);
 
-        let tr = f0.local_rotations[20].x_axis.x
-            + f0.local_rotations[20].y_axis.y
-            + f0.local_rotations[20].z_axis.z;
+        let tr = f0.local_rotations[bone::L_HAND].x_axis.x
+            + f0.local_rotations[bone::L_HAND].y_axis.y
+            + f0.local_rotations[bone::L_HAND].z_axis.z;
         let step_deg = ((tr - 1.0) * 0.5).clamp(-1.0, 1.0).acos().to_degrees();
         assert!(step_deg <= 15.5, "wrist snapped by {step_deg} deg");
     }
@@ -548,13 +563,13 @@ mod tests {
         let rig = MixamoRig::default();
         let mut cache = HandRotationCache::default();
         let mut f = PoseFrame::neutral(&rig, 3, 3.0 / 60.0, rig.rest[0]);
-        f.local_rotations[21] = Mat3::from_rotation_x(110.0_f32.to_radians());
+        f.local_rotations[bone::R_HAND] = Mat3::from_rotation_x(110.0_f32.to_radians());
         f.update_fk(&rig);
         cache.accept(true, &rig, &mut f);
 
-        let tr = f.local_rotations[21].x_axis.x
-            + f.local_rotations[21].y_axis.y
-            + f.local_rotations[21].z_axis.z;
+        let tr = f.local_rotations[bone::R_HAND].x_axis.x
+            + f.local_rotations[bone::R_HAND].y_axis.y
+            + f.local_rotations[bone::R_HAND].z_axis.z;
         let step_deg = ((tr - 1.0) * 0.5).clamp(-1.0, 1.0).acos().to_degrees();
         assert!(
             step_deg < 20.0,

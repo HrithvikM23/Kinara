@@ -633,8 +633,13 @@ fn fetch_preset(preset: &str, mp_pose: &str, hmr_model: &str, model_dir: &Path) 
         let p = ensure_model(model_dir, id)?;
         println!("Ready: {:?}", p);
     }
-    if low == "hmr" || low == "all" {
+    if low == "hmr" || (low == "all" && kinara::inference::hmr::is_pear_configured()) {
         fetch_hmr_weights_in(hmr_model, model_dir)?;
+    } else if low == "all" {
+        kinara::logging::info(
+            "models",
+            "Skipped optional HMR/PEAR weights (PEAR engine not configured); pass `--preset hmr` to force download.",
+        );
     }
     Ok(())
 }
@@ -801,7 +806,7 @@ fn run() -> Result<()> {
         Commands::Info { model_dir } => {
             let rig = MixamoRig::default();
             println!(
-                "Kinara MoCap Engine | Bones: {BONE_COUNT} (Mixamo/SMPL-X + 100 Face, Y-up meters, Binary FBX 7.4 & BVH)"
+                "Kinara MoCap Engine | Bones: {BONE_COUNT} (Auto-Rig Pro 24 body + 30 hand + 100 face, Y-up meters, Binary FBX 7.4 & BVH)"
             );
             println!("Rig scale: {:.3}", rig.scale);
             println!("Model cache ({:?}):", model_dir);

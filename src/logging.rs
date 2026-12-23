@@ -262,7 +262,7 @@ pub fn describe_error(err: &anyhow::Error) -> ErrorReport {
     const HINTS: &[(&[&str], &str)] = &[
         (
             &["kinara_python", "setup-hmr", "kinara_pear_engine_dir", "hmr_worker"],
-            "HMR needs a Python environment with PyTorch/CUDA and a PEAR checkout. Run `kinara setup-hmr` and set KINARA_PEAR_ENGINE_DIR, or switch Backend to rtmpose/mediapipe.",
+            "HMR needs Python + PyTorch/CUDA and a PEAR checkout (KINARA_PYTHON is an env var, not a package to install). Run `kinara setup-hmr` for venv-base and set KINARA_PEAR_ENGINE_DIR, or switch Backend to rtmpose/mediapipe (no Python needed).",
         ),
         (
             &["dshow", "v4l2", "camera", "/dev/video", "webcam"],

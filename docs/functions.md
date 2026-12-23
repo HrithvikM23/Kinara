@@ -19,9 +19,9 @@ Technical reference for the Rust engine (`src/`), PyTorch HMR IPC bridge (`tools
 
 ## 1. Skeleton & Kinematics (`src/skeleton.rs`)
 
-- **`MixamoRig::from_rest_22(source_rest: &[Vec3; 22]) -> Self`**: Builds the 152-bone Mixamo/SMPL-X + Face hierarchy (`BODY_NAMES`, `BODY_PARENTS`, `FACE_BONE_DEFS`, `SPINE_PROFILE`, `HINGES`, `FINGER_PROFILE`), computing segment alignment matrices and torso scale.
-- **`MixamoRig::fk(&self, root_pos: Vec3, local: &[Mat3; 152])`**: Computes world positions and world orientations for all 152 bones.
-- **`PoseFrame`**: Stores `frame_index`, `timestamp`, `root_pos`, `local_rotations: [Mat3; 152]`, `world_rotations`, `world_positions`, `confidence`, and optional `face_landmarks` / `face_blendshapes`.
+- **`MixamoRig::from_rest_22(source_rest: &[Vec3; 24]) -> Self`**: Builds the 154-bone Auto-Rig Pro + Face hierarchy (`BODY_NAMES`, `BODY_PARENTS`, `FACE_BONE_DEFS`, `SPINE_PROFILE`, `HINGES`, `FINGER_PROFILE`, matching `assets/skeleton_dummy.fbx`), computing segment alignment matrices and torso scale.
+- **`MixamoRig::fk(&self, root_pos: Vec3, local: &[Mat3; 154])`**: Computes world positions and world orientations for all 154 bones.
+- **`PoseFrame`**: Stores `frame_index`, `timestamp`, `root_pos`, `local_rotations: [Mat3; 154]`, `world_rotations`, `world_positions`, `confidence`, and optional `face_landmarks` / `face_blendshapes`.
 - **`Y_TO_Z: Mat3`**: Proper rotation mapping `(x, y, z) -> (x, -z, y)`.
 - **`reference_frame(delta: DVec3) -> DMat3`**: Zero-roll `+Y` bone frame with deterministic `-Y` singularity handling.
 - **`align_dmat3(a: DVec3, b: DVec3) -> DMat3`**: Shortest-arc proper rotation in `SO(3)`.
@@ -83,7 +83,7 @@ Technical reference for the Rust engine (`src/`), PyTorch HMR IPC bridge (`tools
 
 - **`ExportBinding::from_rig`** (`src/export/coords.rs`): Computes per-bone rest alignment bases, ground-origin offset (`min(toe_y) == 0`), `display` frames, and `tip_local` vectors.
 - **`mat3_to_euler_xyz_rad` / `continuous_angles`** (`src/export/coords.rs`): Extrinsic `xyz` Euler extraction and branch-continuous unwrapping across frames.
-- **`export_to_fbx`** (`src/export/fbx.rs`): Binary FBX 7.4 writer (`PreRotation`, `BindPose`, `_end` terminal `LimbNode`s, `Hips` translation + 52 bone rotation curves).
+- **`export_to_fbx`** (`src/export/fbx.rs`): Binary FBX 7.4 writer (`PreRotation`, `BindPose`, `_end` terminal `LimbNode`s, `root.x` translation + 154 bone rotation curves).
 - **`CanonicalClip`** (`src/export/canonical.rs`): JSON v2 serialization/deserialization (`save_json`, `load_json`, `to_pose_frames`).
 
 ---
@@ -100,7 +100,7 @@ Technical reference for the Rust engine (`src/`), PyTorch HMR IPC bridge (`tools
 ## 7. Blender Add-on (`blender_addon/kinara_stream/`)
 
 - **`constants.py`**: Protocol structs (`SNAPSHOT`, `ACTOR_FRAME`, `SELECTION_COUNT`) and custom property keys.
-- **`rig.py`**: Creates/validates up to `MAX_BONES = 256` (152-bone Mixamo + Face) armatures in `Kinara Stream` collection (`RigTarget.basis` / `apply`).
+- **`rig.py`**: Creates/validates up to `MAX_BONES = 256` (154-bone Auto-Rig Pro + Face) armatures in `Kinara Stream` collection (`RigTarget.basis` / `apply`).
 - **`bake.py`**: `BakeJob` supporting Blender 4.4+/5.0 slotted Actions (`action.slots` / `layers` / `channelbag`) and legacy `action.fcurves` fallback.
 - **`stream.py` & `ui.py`**: `Receiver` TCP state machine + 3D Viewport **Kinara** panel (`Connect`, `Disconnect`, `Bake`, `Clean`).
 

@@ -3,7 +3,7 @@
 use eframe::egui;
 use std::path::PathBuf;
 
-use super::{ACCENT_PURPLE, ACCENT_PURPLE_SOFT, GLINT_WHITE};
+use super::StudioPalette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipTarget {
@@ -64,26 +64,40 @@ impl Default for TimelineState {
 
 impl TimelineState {
     pub fn add_video_file(&mut self, path_str: String) {
+        self.add_video_with_target(path_str, None);
+    }
+
+    pub fn add_video_with_target(&mut self, path_str: String, explicit: Option<ClipTarget>) {
         let name = PathBuf::from(&path_str)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(&path_str)
             .to_string();
-        let has_body = self
-            .clips
-            .iter()
-            .any(|c| c.kind == ClipKind::Video(ClipTarget::Body));
-        let has_head = self
-            .clips
-            .iter()
-            .any(|c| c.kind == ClipKind::Video(ClipTarget::Head));
-        let (target, track) = if !has_body {
-            (ClipTarget::Body, 0)
-        } else if !has_head {
-            (ClipTarget::Head, 1)
-        } else {
-            (ClipTarget::Unassigned, 1)
-        };
+        let target = explicit.unwrap_or_else(|| {
+            let has_body = self
+                .clips
+                .iter()
+                .any(|c| c.kind == ClipKind::Video(ClipTarget::Body));
+            let has_head = self
+                .clips
+                .iter()
+                .any(|c| c.kind == ClipKind::Video(ClipTarget::Head));
+            if !has_body {
+                ClipTarget::Body
+            } else if !has_head {
+                ClipTarget::Head
+            } else {
+                ClipTarget::Unassigned
+            }
+        });
+        if explicit.is_some() && target != ClipTarget::Unassigned {
+            for c in &mut self.clips {
+                if c.kind == ClipKind::Video(target) {
+                    c.kind = ClipKind::Video(ClipTarget::Unassigned);
+                }
+            }
+        }
+        let track = if target == ClipTarget::Body { 0 } else { 1 };
         let dur = 10.0;
         let id = self.next_id;
         self.next_id += 1;
@@ -206,7 +220,7 @@ fn probe_duration_sec(path: &str) -> Option<f64> {
     (total.is_finite() && total > 0.0).then_some(total)
 }
 
-pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
+pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState, pal: &StudioPalette) {
     let mut resolved = Vec::new();
     tl.pending_probes
         .retain(|(id, name, rx)| match rx.try_recv() {
@@ -269,16 +283,16 @@ pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
         }
         ui.label(
             egui::RichText::new(
-                "Drop video files here - Right-click clip for Target (Head / Body), Trim, Split",
+                "Drop video files here · Right-click clip for Target (Head / Body), Trim, Split",
             )
             .small()
-            .color(egui::Color32::from_rgb(145, 160, 180)),
+            .color(pal.ink_muted),
         );
         if let Some(ref msg) = tl.status_msg {
             ui.label(
                 egui::RichText::new(msg)
                     .small()
-                    .color(egui::Color32::from_rgb(230, 185, 95)),
+                    .color(pal.amber_fg),
             );
         }
     });
@@ -292,10 +306,12 @@ pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
     let (rect, ruler_resp) =
         ui.allocate_exact_size(egui::vec2(avail.x, total_h), egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(
+    painter.rect_filled(rect, 6.0, pal.surface);
+    painter.rect_stroke(
         rect,
-        4.0,
-        egui::Color32::from_rgba_unmultiplied(8, 14, 28, 125),
+        6.0,
+        egui::Stroke::new(1.0_f32, pal.border),
+        egui::StrokeKind::Inside,
     );
 
     let origin_x = rect.left() + label_w;
@@ -316,17 +332,13 @@ pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
             egui::pos2(rect.left(), y),
             egui::pos2(rect.right(), y + track_h - 2.0),
         );
-        painter.rect_filled(
-            lane_rect,
-            2.0,
-            egui::Color32::from_rgba_unmultiplied(13, 23, 45, 165),
-        );
+        painter.rect_filled(lane_rect, 2.0, pal.surface_subtle);
         painter.text(
-            egui::pos2(rect.left() + 6.0, y + track_h * 0.5),
+            egui::pos2(rect.left() + 8.0, y + track_h * 0.5),
             egui::Align2::LEFT_CENTER,
             *title,
             egui::FontId::proportional(10.5),
-            ACCENT_PURPLE_SOFT,
+            pal.ink_muted,
         );
     }
 
@@ -339,14 +351,14 @@ pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
                 egui::pos2(x, rect.top() + 12.0),
                 egui::pos2(x, rect.top() + ruler_h),
             ],
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(75, 85, 105)),
+            egui::Stroke::new(1.0_f32, pal.control_border),
         );
         painter.text(
             egui::pos2(x + 3.0, rect.top() + 4.0),
             egui::Align2::LEFT_TOP,
             format!("{s}s"),
             egui::FontId::proportional(10.0),
-            egui::Color32::from_rgb(140, 155, 175),
+            pal.ink_muted,
         );
     }
 
@@ -362,20 +374,17 @@ pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
         let w = (clip.duration_sec() as f32 * tl.px_per_sec).max(18.0);
         let clip_rect = egui::Rect::from_min_size(egui::pos2(x0, y), egui::vec2(w, track_h - 6.0));
 
-        let (fill, stroke) = match clip.kind {
-            ClipKind::Video(ClipTarget::Body) => {
-                (egui::Color32::from_rgb(122, 58, 198), ACCENT_PURPLE_SOFT)
+        let (fill, stroke, text_col) = match clip.kind {
+            ClipKind::Video(ClipTarget::Body) => (pal.blue_bg, pal.blue_fg, pal.blue_fg),
+            ClipKind::Video(ClipTarget::Head) => (pal.amber_bg, pal.amber_fg, pal.amber_fg),
+            ClipKind::Video(ClipTarget::Unassigned) => {
+                (pal.hover, pal.control_border, pal.ink)
             }
-            ClipKind::Video(ClipTarget::Head) => (ACCENT_PURPLE, GLINT_WHITE),
-            ClipKind::Video(ClipTarget::Unassigned) => (
-                egui::Color32::from_rgb(36, 44, 84),
-                egui::Color32::from_rgb(130, 118, 185),
-            ),
         };
-        painter.rect_filled(clip_rect, 8.0, fill);
+        painter.rect_filled(clip_rect, 5.0, fill);
         painter.rect_stroke(
             clip_rect,
-            8.0,
+            5.0,
             egui::Stroke::new(1.0_f32, stroke),
             egui::StrokeKind::Inside,
         );
@@ -391,7 +400,7 @@ pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
             egui::Align2::LEFT_CENTER,
             format!("{tag}{}", clip.name),
             egui::FontId::proportional(11.0),
-            egui::Color32::WHITE,
+            text_col,
         );
 
         let resp = ui.interact(
@@ -454,15 +463,45 @@ pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
         tl.clips.retain(|c| c.id != id);
     }
 
+    // Handle in-app explorer drag-and-drop onto Body (T1) or Head (T2) timeline lanes
+    if egui::DragAndDrop::has_payload_of_type::<PathBuf>(ui.ctx()) {
+        if let Some(pos) = ui.ctx().pointer_interact_pos() {
+            if rect.contains(pos) {
+                let lane = usize::from(pos.y >= rect.top() + ruler_h + track_h);
+                let y = rect.top() + ruler_h + lane as f32 * track_h;
+                let hi = egui::Rect::from_min_max(
+                    egui::pos2(rect.left(), y),
+                    egui::pos2(rect.right(), y + track_h - 2.0),
+                );
+                painter.rect_stroke(
+                    hi,
+                    4.0,
+                    egui::Stroke::new(1.5_f32, pal.cta_bg),
+                    egui::StrokeKind::Inside,
+                );
+                if ui.ctx().input(|i| i.pointer.any_released()) {
+                    if let Some(p) = egui::DragAndDrop::take_payload::<PathBuf>(ui.ctx()) {
+                        let target = if lane == 0 {
+                            ClipTarget::Body
+                        } else {
+                            ClipTarget::Head
+                        };
+                        tl.add_video_with_target(p.to_string_lossy().to_string(), Some(target));
+                    }
+                }
+            }
+        }
+    }
+
     // Playhead line
     let px = origin_x + tl.playhead_sec as f32 * tl.px_per_sec;
     if px >= origin_x && px <= rect.right() {
         painter.line_segment(
             [egui::pos2(px, rect.top()), egui::pos2(px, rect.bottom())],
-            egui::Stroke::new(2.0_f32, GLINT_WHITE),
+            egui::Stroke::new(1.5_f32, pal.cta_bg),
         );
         let cap =
-            egui::Rect::from_center_size(egui::pos2(px, rect.top() + 6.0), egui::vec2(10.0, 10.0));
-        painter.rect_filled(cap, 5.0, ACCENT_PURPLE);
+            egui::Rect::from_center_size(egui::pos2(px, rect.top() + 5.0), egui::vec2(8.0, 8.0));
+        painter.rect_filled(cap, 2.0, pal.cta_bg);
     }
 }

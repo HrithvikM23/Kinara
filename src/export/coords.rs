@@ -1,6 +1,8 @@
 //! Reference coordinate conversions, bind-pose basis preparation, and Euler unwrapping.
 
-use crate::skeleton::{align_dmat3, reference_frame, unit_dvec3, MixamoRig, BONE_COUNT};
+use crate::skeleton::{
+    align_dmat3, bone, finger_bone_name, reference_frame, unit_dvec3, MixamoRig, BONE_COUNT,
+};
 use glam::{DMat3, DVec3, EulerRot};
 
 /// Precomputed bind/display frames for BVH, FBX, and Blender live streaming (`ref/mocap/bvh_bind.py`).
@@ -25,28 +27,40 @@ impl ExportBinding {
         let mut basis = [DMat3::IDENTITY; BONE_COUNT];
 
         // Align limb axes when rig provides non-identity limb alignment matrices.
-        for j in [1usize, 2, 4, 5, 16, 17, 18, 19] {
+        for j in [
+            bone::L_THIGH,
+            bone::R_THIGH,
+            bone::L_LEG,
+            bone::R_LEG,
+            bone::L_ARM,
+            bone::R_ARM,
+            bone::L_FOREARM,
+            bone::R_FOREARM,
+        ] {
             basis[j] = mat3_to_dmat3(rig.alignment[j]);
         }
 
         // Open-hand & thumb reference alignment matching `ref/mocap/bvh_bind.py:35-48`.
-        for &(side, hand, sign) in &[("Left", 20usize, 1.0_f64), ("Right", 21usize, -1.0_f64)] {
-            let middle1_name = format!("{side}HandMiddle1");
+        for &(side_suffix, hand, sign) in &[
+            ("l", bone::L_HAND, 1.0_f64),
+            ("r", bone::R_HAND, -1.0_f64),
+        ] {
+            let middle1_name = finger_bone_name("middle", 0, side_suffix);
             if let Some(middle) = rig.names.iter().position(|n| n == &middle1_name) {
                 let palm = raw_rest[middle] - raw_rest[hand];
                 if palm.length() > 1e-8 {
                     basis[hand] = align_dmat3(DVec3::new(sign, 0.0, 0.0), palm);
                 }
             }
-            for &finger in &["Thumb", "Index", "Middle", "Ring", "Pinky"] {
+            for &finger in &["thumb", "index", "middle", "ring", "pinky"] {
                 let ids: [usize; 3] = std::array::from_fn(|k| {
-                    let target = format!("{side}Hand{finger}{}", k + 1);
+                    let target = finger_bone_name(finger, k, side_suffix);
                     rig.names
                         .iter()
                         .position(|n| n == &target)
                         .expect("finger bone present")
                 });
-                let direction = if finger == "Thumb" {
+                let direction = if finger == "thumb" {
                     unit_dvec3(DVec3::new(sign * 0.769, -0.447, 0.458), DVec3::X * sign)
                 } else {
                     DVec3::new(sign, 0.0, 0.0)
@@ -66,14 +80,14 @@ impl ExportBinding {
         }
 
         // Foot pitch & head alignment matching `bvh_bind.py:52-55`.
-        for (foot, toe) in [(7usize, 10usize), (8usize, 11usize)] {
+        for (foot, toe) in [(bone::L_FOOT, bone::L_TOE), (bone::R_FOOT, bone::R_TOE)] {
             let v = raw_rest[toe] - raw_rest[foot];
             if v.length() > 1e-8 {
                 basis[foot] = align_dmat3(DVec3::new(0.0, -0.632, 0.775), v);
             }
         }
-        if raw_ends[15].length() > 1e-8 {
-            basis[15] = align_dmat3(DVec3::new(0.0, 0.993, -0.121), raw_ends[15]);
+        if raw_ends[bone::HEAD].length() > 1e-8 {
+            basis[bone::HEAD] = align_dmat3(DVec3::new(0.0, 0.993, -0.121), raw_ends[bone::HEAD]);
         }
 
         // Transport rest & ends into the bind basis (`bvh_bind.py:66-74`).
@@ -86,9 +100,9 @@ impl ExportBinding {
 
         // Shift rest origin so toes rest at Y = 0, centered between ankles in X/Z.
         let origin = DVec3::new(
-            (raw_rest[7].x + raw_rest[8].x) * 0.5,
-            raw_rest[10].y.min(raw_rest[11].y),
-            (raw_rest[7].z + raw_rest[8].z) * 0.5,
+            (raw_rest[bone::L_FOOT].x + raw_rest[bone::R_FOOT].x) * 0.5,
+            raw_rest[bone::L_TOE].y.min(raw_rest[bone::R_TOE].y),
+            (raw_rest[bone::L_FOOT].z + raw_rest[bone::R_FOOT].z) * 0.5,
         );
         for p in &mut raw_rest {
             *p -= origin;
@@ -197,7 +211,7 @@ mod tests {
     fn test_export_binding_feet_at_ground() {
         let rig = MixamoRig::default();
         let bind = ExportBinding::from_rig(&rig);
-        let min_toe_y = bind.rest[10].y.min(bind.rest[11].y);
+        let min_toe_y = bind.rest[bone::L_TOE].y.min(bind.rest[bone::R_TOE].y);
         assert!(min_toe_y.abs() < 1e-9);
         for d in bind.display {
             assert!((d.determinant() - 1.0).abs() < 1e-6);

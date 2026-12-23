@@ -2,7 +2,7 @@
 
 use glam::{DMat3, DQuat, DVec3};
 
-use crate::skeleton::{align_dmat3, unit_dvec3, MixamoRig, PoseFrame};
+use crate::skeleton::{align_dmat3, bone, unit_dvec3, MixamoRig, PoseFrame};
 
 #[derive(Debug, Clone)]
 struct ContactState {
@@ -182,7 +182,10 @@ impl LiveFootLock {
         self.last_time = Some(frame.timestamp);
 
         let sole_offsets = rig.sole_offsets();
-        let leg_chains = [(1usize, 4usize, 7usize), (2usize, 5usize, 8usize)];
+        let leg_chains = [
+            (bone::L_THIGH, bone::L_LEG, bone::L_FOOT),
+            (bone::R_THIGH, bone::R_LEG, bone::R_FOOT),
+        ];
 
         let sole_points: [DVec3; 2] = std::array::from_fn(|side| {
             let ankle = leg_chains[side].2;
@@ -476,17 +479,22 @@ mod tests {
     #[test]
     fn test_foot_lock_pins_stationary_planted_foot() {
         let rig = MixamoRig::default();
+        let rest_root_y = rig.rest[bone::ROOT].y - rig.rest[bone::L_TOE].y;
         let mut locker = LiveFootLock::new();
         let mut anchor_pos = None;
         for step in 0..10 {
-            let mut frame =
-                PoseFrame::neutral(&rig, step, step as f64 / 30.0, Vec3::new(0.0, 0.94, 0.0));
+            let mut frame = PoseFrame::neutral(
+                &rig,
+                step,
+                step as f64 / 30.0,
+                Vec3::new(0.0, rest_root_y, 0.0),
+            );
             // Slight sub-threshold micro-jitter (< 0.18 m/s) on planted feet near y=0
             frame.root_pos.x = if step % 2 == 0 { 0.001 } else { -0.001 };
             frame.update_fk(&rig);
             locker.apply(&mut frame, &rig, true);
             if step == 4 {
-                anchor_pos = Some(frame.world_positions[7]);
+                anchor_pos = Some(frame.world_positions[bone::L_FOOT]);
             }
         }
         assert!(anchor_pos.is_some());
@@ -496,15 +504,22 @@ mod tests {
     #[test]
     fn test_following_contact_fade_does_not_override_planted_sole() {
         let rig = MixamoRig::default();
+        let rest_root_y = rig.rest[bone::ROOT].y - rig.rest[bone::L_TOE].y;
         let mut frames: Vec<_> = (0..12)
             .map(|i| {
                 // A rapid step creates a two-frame contact gap at indices 4 and 5.
                 let x = if i < 5 { 0.0 } else { 0.05 };
-                PoseFrame::neutral(&rig, i, i as f64 / 30.0, Vec3::new(x, 0.92, 0.0))
+                PoseFrame::neutral(
+                    &rig,
+                    i,
+                    i as f64 / 30.0,
+                    Vec3::new(x, rest_root_y - 0.02, 0.0),
+                )
             })
             .collect();
         let offset = rig.sole_offsets()[0];
-        let sole = |f: &PoseFrame| f.world_positions[7] + f.world_rotations[7] * offset;
+        let sole =
+            |f: &PoseFrame| f.world_positions[bone::L_FOOT] + f.world_rotations[bone::L_FOOT] * offset;
         let first_x = sole(&frames[0]).x;
         let second_x = sole(&frames[6]).x;
 
@@ -520,9 +535,15 @@ mod tests {
     #[test]
     fn test_offline_foot_contacts_anchors_drift_to_median() {
         let rig = MixamoRig::default();
+        let rest_root_y = rig.rest[bone::ROOT].y - rig.rest[bone::L_TOE].y;
         let mut frames: Vec<PoseFrame> = (0..12)
             .map(|i| {
-                let mut f = PoseFrame::neutral(&rig, i, i as f64 / 30.0, Vec3::new(0.0, 0.94, 0.0));
+                let mut f = PoseFrame::neutral(
+                    &rig,
+                    i,
+                    i as f64 / 30.0,
+                    Vec3::new(0.0, rest_root_y, 0.0),
+                );
                 f.root_pos.x = 0.002 * ((i % 3) as f32 - 1.0);
                 f.update_fk(&rig);
                 f
@@ -531,8 +552,8 @@ mod tests {
         apply_offline_foot_contacts(&mut frames, &rig, true);
         let offset = rig.sole_offsets()[0];
         for f in &frames[4..9] {
-            let sole = f.world_positions[7] + f.world_rotations[7] * offset;
-            assert!((sole.x - rig.rest[7].x).abs() < 1e-4);
+            let sole = f.world_positions[bone::L_FOOT] + f.world_rotations[bone::L_FOOT] * offset;
+            assert!((sole.x - rig.rest[bone::L_FOOT].x).abs() < 1e-4);
         }
     }
 }

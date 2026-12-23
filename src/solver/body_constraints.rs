@@ -5,7 +5,7 @@ use glam::{DMat3, DQuat, DVec3, Mat3, Vec3, Vec3Swizzles};
 use std::collections::HashMap;
 
 use crate::skeleton::{
-    align_dmat3, fit_frame, perpendicular_dvec3, unit_dvec3, MixamoRig, Point, PoseFrame,
+    align_dmat3, bone, fit_frame, perpendicular_dvec3, unit_dvec3, MixamoRig, Point, PoseFrame,
     BODY_BONE_COUNT, BONE_COUNT, HINGES,
 };
 use crate::solver::head_solver::{clamp_head_and_split_neck, solve_head_from_2d};
@@ -50,9 +50,10 @@ impl HingeSolver {
             std::array::from_fn(|j| frame.world_rotations[j].as_dmat3());
 
         for &(upper, middle, end, axis_f) in &HINGES {
-            if preserve_arms && (upper == 16 || upper == 17) {
+            if preserve_arms && (upper == bone::L_ARM || upper == bone::R_ARM) {
                 continue;
             }
+            let is_leg = upper == bone::L_THIGH || upper == bone::R_THIGH;
             let u0 = unit_dvec3(
                 (rig.rest[middle] - rig.rest[upper]).as_dvec3(),
                 DVec3::NEG_Y,
@@ -100,16 +101,16 @@ impl HingeSolver {
             let mut weight = t * t * (3.0 - 2.0 * t);
 
             // Anatomical pole-vector prior: knees bend forward (+Z in pelvis), elbows soft-biased backward/outward
-            let pole_prior = if upper < 3 {
-                unit_dvec3(rotations[0] * DVec3::Z, DVec3::Z)
+            let pole_prior = if is_leg {
+                unit_dvec3(rotations[bone::ROOT] * DVec3::Z, DVec3::Z)
             } else {
-                let lat_x = if upper == 16 { 0.35 } else { -0.35 };
+                let lat_x = if upper == bone::L_ARM { 0.35 } else { -0.35 };
                 unit_dvec3(
-                    rotations[9] * DVec3::new(lat_x, 0.0, -1.0).normalize(),
+                    rotations[bone::SPINE5] * DVec3::new(lat_x, 0.0, -1.0).normalize(),
                     DVec3::NEG_Z,
                 )
             };
-            if upper < 3 && (-candidate.cross(direction)).dot(pole_prior) < 0.0 {
+            if is_leg && (-candidate.cross(direction)).dot(pole_prior) < 0.0 {
                 weight = 0.0;
             }
             let straight_t =
@@ -117,7 +118,7 @@ impl HingeSolver {
             let align_t = ((candidate.dot(hint) + 0.25) / 0.35).clamp(0.0, 1.0);
             let damp = straight_t.min(align_t);
             weight *= damp * damp * (3.0 - 2.0 * damp);
-            if upper < 3 && (-hint.cross(direction)).dot(pole_prior) < 0.0 {
+            if is_leg && (-hint.cross(direction)).dot(pole_prior) < 0.0 {
                 hint = unit_dvec3(pole_prior.cross(direction), hint);
             }
 
@@ -125,20 +126,24 @@ impl HingeSolver {
                 perpendicular_dvec3((1.0 - weight) * hint + weight * candidate, u_obs, hint);
 
             // Reference leg_poles & arm_poles (ref/mocap/mixamo_rig.py:225-238):
-            // - Knees (1, 2): project anatomical pelvis left-right hinge axis (+X) so knees never bend sideways.
-            // - Elbows (16, 17): transport proximal collar/thorax hinge axis along shoulder-to-wrist swing,
+            // - Knees (thighs): project anatomical pelvis left-right hinge axis (+X) so knees never bend sideways.
+            // - Elbows (arms): transport proximal collar/thorax hinge axis along shoulder-to-wrist swing,
             //   blending smoothly with observed plane when confident and consistent with thorax posterior prior.
-            if upper < 3 {
-                let leg_pole = unit_dvec3(rotations[0] * DVec3::X, DVec3::X);
+            if is_leg {
+                let leg_pole = unit_dvec3(rotations[bone::ROOT] * DVec3::X, DVec3::X);
                 let obs_w = 0.35 + 0.50 * weight;
                 let blended = unit_dvec3(obs_w * normal + (1.0 - obs_w) * leg_pole, leg_pole);
                 normal = perpendicular_dvec3(blended, direction, hint);
-                let pelvis_fwd = unit_dvec3(rotations[0] * DVec3::Z, DVec3::Z);
+                let pelvis_fwd = unit_dvec3(rotations[bone::ROOT] * DVec3::Z, DVec3::Z);
                 if (-normal.cross(direction)).dot(pelvis_fwd) < 0.0 {
                     normal = unit_dvec3(pelvis_fwd.cross(direction), leg_pole);
                 }
             } else {
-                let collar = if upper == 16 { 13 } else { 14 };
+                let collar = if upper == bone::L_ARM {
+                    bone::L_SHOULDER
+                } else {
+                    bone::R_SHOULDER
+                };
                 let arm_pole = unit_dvec3(rotations[collar] * normal0, normal0);
                 let rest_arm_dir = unit_dvec3(rotations[collar] * u0, u0);
                 let transported_arm = align_dmat3(rest_arm_dir, direction) * arm_pole;
@@ -170,7 +175,7 @@ impl HingeSolver {
             }
 
             // Clamp flexion angle: knees [2°, 150°], elbows [5°, 155°]
-            let (min_flex, max_flex) = if upper < 3 {
+            let (min_flex, max_flex) = if is_leg {
                 (2.0_f64.to_radians(), 150.0_f64.to_radians())
             } else {
                 (5.0_f64.to_radians(), 155.0_f64.to_radians())
@@ -197,7 +202,7 @@ impl HingeSolver {
             let distance = reach.clamp(min_reach, max_reach);
 
             let mut normal = perpendicular_dvec3(normal, direction, hint);
-            if upper < 3 && (-normal.cross(direction)).dot(pole_prior) < 0.0 {
+            if is_leg && (-normal.cross(direction)).dot(pole_prior) < 0.0 {
                 normal = unit_dvec3(pole_prior.cross(direction), normal);
             }
 
@@ -234,16 +239,16 @@ impl HingeSolver {
             // Propagate delta rotation to distal end-effector (foot/toe or hand/fingers)
             let delta_mid = rotations[middle] * old_mid_rot.transpose();
             rotations[end] = delta_mid * rotations[end];
-            if end == 7 {
-                rotations[10] = delta_mid * rotations[10];
-            } else if end == 8 {
-                rotations[11] = delta_mid * rotations[11];
-            } else if end == 20 {
-                for rot in &mut rotations[22..37] {
+            if end == bone::L_FOOT {
+                rotations[bone::L_TOE] = delta_mid * rotations[bone::L_TOE];
+            } else if end == bone::R_FOOT {
+                rotations[bone::R_TOE] = delta_mid * rotations[bone::R_TOE];
+            } else if end == bone::L_HAND {
+                for rot in &mut rotations[bone::L_FINGERS..bone::R_FINGERS] {
                     *rot = delta_mid * *rot;
                 }
-            } else if end == 21 {
-                for rot in &mut rotations[37..52] {
+            } else if end == bone::R_HAND {
+                for rot in &mut rotations[bone::R_FINGERS..bone::FACE_START] {
                     *rot = delta_mid * *rot;
                 }
             }
@@ -353,10 +358,11 @@ impl PoseRetargeter {
             })
         };
 
-        let rig_sh_mid = (rig.rest[16] + rig.rest[17]) * 0.5;
-        let rig_torso_rest = (rig_sh_mid - rig.rest[0]).length().max(0.35) as f64;
-        let rig_sh_half = ((rig.rest[16] - rig.rest[17]).length() * 0.5).max(0.14) as f64;
-        let rig_hip_half = ((rig.rest[1] - rig.rest[2]).length() * 0.5).max(0.07) as f64;
+        let rig_sh_mid = (rig.rest[bone::L_ARM] + rig.rest[bone::R_ARM]) * 0.5;
+        let hip_rest_mid = (rig.rest[bone::L_THIGH] + rig.rest[bone::R_THIGH]) * 0.5;
+        let rig_torso_rest = (rig_sh_mid - hip_rest_mid).length().max(0.35) as f64;
+        let rig_sh_half = ((rig.rest[bone::L_ARM] - rig.rest[bone::R_ARM]).length() * 0.5).max(0.14) as f64;
+        let rig_hip_half = ((rig.rest[bone::L_THIGH] - rig.rest[bone::R_THIGH]).length() * 0.5).max(0.07) as f64;
 
         let sh_l_ok = in_frame_ok(11, 0.25);
         let sh_r_ok = in_frame_ok(12, 0.25);
@@ -402,7 +408,7 @@ impl PoseRetargeter {
             && in_frame_ok(26, 0.28)
             && in_frame_ok(27, 0.28)
             && in_frame_ok(28, 0.28);
-        let rig_leg_h = (rig.rest[0].y - rig.rest[7].y).max(0.5) as f64;
+        let rig_leg_h = (hip_rest_mid.y - rig.rest[bone::L_FOOT].y).max(0.5) as f64;
         let legs_straight = legs_vis
             && ((pts33[23] - pts33[27]).length() > 0.72 * rig_leg_h
                 || (pts33[24] - pts33[28]).length() > 0.72 * rig_leg_h);
@@ -435,25 +441,39 @@ impl PoseRetargeter {
         }
 
         let mut joints = [DVec3::ZERO; BODY_BONE_COUNT];
-        joints[0] = hip_mid;
-        joints[1] = pts33[23];
-        joints[2] = pts33[24];
-        joints[4] = pts33[25];
-        joints[5] = pts33[26];
-        joints[7] = pts33[27];
-        joints[8] = pts33[28];
-        joints[10] = pts33[31];
-        joints[11] = pts33[32];
+        joints[bone::ROOT] = hip_mid.lerp(shoulder_mid, 0.49);
+        joints[bone::L_THIGH] = pts33[23];
+        joints[bone::R_THIGH] = pts33[24];
+        joints[bone::L_LEG] = pts33[25];
+        joints[bone::R_LEG] = pts33[26];
+        joints[bone::L_FOOT] = pts33[27];
+        joints[bone::R_FOOT] = pts33[28];
+        joints[bone::L_TOE] = pts33[31];
+        joints[bone::R_TOE] = pts33[32];
 
         // Replace or smoothly blend occluded/off-screen knees, ankles, and toes with stable standing legs.
-        let thigh_len = (rig.rest[4] - rig.rest[1]).length().max(0.25) as f64;
-        let shin_len = (rig.rest[7] - rig.rest[4]).length().max(0.25) as f64;
+        let thigh_len = (rig.rest[bone::L_LEG] - rig.rest[bone::L_THIGH]).length().max(0.25) as f64;
+        let shin_len = (rig.rest[bone::L_FOOT] - rig.rest[bone::L_LEG]).length().max(0.25) as f64;
         for &(hip_mp, knee_mp, ankle_mp, toe_mp, j_hip, j_knee, j_ankle, j_toe) in &[
             (
-                23usize, 25usize, 27usize, 31usize, 1usize, 4usize, 7usize, 10usize,
+                23usize,
+                25usize,
+                27usize,
+                31usize,
+                bone::L_THIGH,
+                bone::L_LEG,
+                bone::L_FOOT,
+                bone::L_TOE,
             ),
             (
-                24usize, 26usize, 28usize, 32usize, 2usize, 5usize, 8usize, 11usize,
+                24usize,
+                26usize,
+                28usize,
+                32usize,
+                bone::R_THIGH,
+                bone::R_LEG,
+                bone::R_FOOT,
+                bone::R_TOE,
             ),
         ] {
             let _ = hip_mp;
@@ -499,35 +519,41 @@ impl PoseRetargeter {
             }
         }
 
-        joints[3] = hip_mid.lerp(shoulder_mid, 0.28);
-        joints[6] = hip_mid.lerp(shoulder_mid, 0.62);
-        joints[9] = hip_mid.lerp(shoulder_mid, 0.92);
-        joints[12] = shoulder_mid + unit_dvec3(shoulder_mid - hip_mid, DVec3::Y) * (0.14 * torso_h);
+        for (sp, t) in [
+            (bone::SPINE1, 0.49),
+            (bone::SPINE2, 0.62),
+            (bone::SPINE3, 0.74),
+            (bone::SPINE4, 0.86),
+            (bone::SPINE5, 0.99),
+        ] {
+            joints[sp] = hip_mid.lerp(shoulder_mid, t);
+        }
+        joints[bone::NECK] = shoulder_mid + unit_dvec3(shoulder_mid - hip_mid, DVec3::Y) * (0.14 * torso_h);
         let ear_mid = (pts33[7] + pts33[8]) * 0.5;
         let ears_ok = in_frame_ok(7, 0.20) && in_frame_ok(8, 0.20);
-        joints[15] = if ears_ok {
+        joints[bone::HEAD] = if ears_ok {
             ear_mid
         } else if in_frame_ok(0, 0.20) {
             pts33[0]
         } else {
-            joints[12] + DVec3::Y * 0.11
+            joints[bone::NECK] + DVec3::Y * 0.11
         };
-        joints[13] = shoulder_mid.lerp(pts33[11], 0.35);
-        joints[14] = shoulder_mid.lerp(pts33[12], 0.35);
-        joints[16] = pts33[11];
-        joints[17] = pts33[12];
-        joints[18] = pts33[13];
-        joints[19] = pts33[14];
-        joints[20] = pts33[15];
-        joints[21] = pts33[16];
+        joints[bone::L_SHOULDER] = shoulder_mid.lerp(pts33[11], 0.35);
+        joints[bone::R_SHOULDER] = shoulder_mid.lerp(pts33[12], 0.35);
+        joints[bone::L_ARM] = pts33[11];
+        joints[bone::R_ARM] = pts33[12];
+        joints[bone::L_FOREARM] = pts33[13];
+        joints[bone::R_FOREARM] = pts33[14];
+        joints[bone::L_HAND] = pts33[15];
+        joints[bone::R_HAND] = pts33[16];
 
         // Keep severely occluded arms (e.g. behind torso in side view) in a natural resting hang.
-        let uarm_len = (rig.rest[18] - rig.rest[16]).length().max(0.2) as f64;
-        let farm_len = (rig.rest[20] - rig.rest[18]).length().max(0.2) as f64;
+        let uarm_len = (rig.rest[bone::L_FOREARM] - rig.rest[bone::L_ARM]).length().max(0.2) as f64;
+        let farm_len = (rig.rest[bone::L_HAND] - rig.rest[bone::L_FOREARM]).length().max(0.2) as f64;
         let torso_fwd = unit_dvec3(sh_lr_now.cross(shoulder_mid - hip_mid), hip_fwd_mp);
         for &(elb_mp, wri_mp, j_sh, j_elb, j_wri) in &[
-            (13usize, 15usize, 16usize, 18usize, 20usize),
-            (14usize, 16usize, 17usize, 19usize, 21usize),
+            (13usize, 15usize, bone::L_ARM, bone::L_FOREARM, bone::L_HAND),
+            (14usize, 16usize, bone::R_ARM, bone::R_FOREARM, bone::R_HAND),
         ] {
             if !in_frame_ok(elb_mp, 0.20) {
                 joints[j_elb] = joints[j_sh] - DVec3::Y * uarm_len;
@@ -553,12 +579,15 @@ impl PoseRetargeter {
                     .map(|k| pts33[k].y - 0.07)
                     .reduce(f64::min)
             });
+        let root_hip_dy = (rig.rest[bone::ROOT].y - hip_rest_mid.y) as f64;
         let pelvis_above_floor = if let Some(min_foot_y) = visible_foot_y {
-            let h = (hip_mid.y - min_foot_y + 0.045).clamp(0.45, rig.rest[0].y as f64 + 0.12);
+            let h = (hip_mid.y - min_foot_y + root_hip_dy - rig.rest[bone::L_TOE].y as f64)
+                .clamp(0.45, rig.rest[bone::ROOT].y as f64 + 0.12);
             self.prev_pelvis_above_floor = Some(h);
             h
         } else {
-            self.prev_pelvis_above_floor.unwrap_or(rig.rest[0].y as f64)
+            self.prev_pelvis_above_floor
+                .unwrap_or(rig.rest[bone::ROOT].y as f64)
         };
 
         let root_pos = if let Some(scr) = screen_33 {
@@ -639,8 +668,11 @@ impl PoseRetargeter {
         let [img_w, img_h] = ctx.img_size;
         let mid_sh_2d = (kpts17[5].xy() + kpts17[6].xy()) * 0.5;
         let mid_hip_2d = (kpts17[11].xy() + kpts17[12].xy()) * 0.5;
-        let rig_sh_mid = (rig.rest[16] + rig.rest[17]) * 0.5;
-        let rig_torso = (rig_sh_mid - rig.rest[0]).length().max(0.35);
+        let rig_sh_mid = (rig.rest[bone::L_ARM] + rig.rest[bone::R_ARM]) * 0.5;
+        let hip_rest_mid = (rig.rest[bone::L_THIGH] + rig.rest[bone::R_THIGH]) * 0.5;
+        // Nominal anatomical hip-to-shoulder vertical span for 2D weak-perspective pixel scaling.
+        let rig_torso = (0.51 * rig.scale).max(0.35);
+        let _ = rig_sh_mid;
         let px_torso = (mid_hip_2d - mid_sh_2d).length().max(12.0);
         let meters_per_px = rig_torso / px_torso;
 
@@ -648,7 +680,9 @@ impl PoseRetargeter {
         let focal = img_w.max(img_h).max(64.0) * 1.2;
         let depth = (focal * meters_per_px).clamp(0.6, 15.0) as f64;
         let cam_x = ((mid_hip_2d.x - img_w * 0.5) * meters_per_px) as f64;
-        let rig_leg_h = (rig.rest[0].y - rig.rest[7].y).max(0.5) as f64;
+        let rig_leg_h = (hip_rest_mid.y - rig.rest[bone::L_FOOT].y).max(0.5) as f64;
+        let root_hip_dy = (rig.rest[bone::ROOT].y - hip_rest_mid.y) as f64;
+        let foot_ground_off = rig.rest[bone::L_FOOT].y as f64 + root_hip_dy;
         let mut max_leg_seg_px = 0.0_f32;
         for &(hip_i, knee_i, ankle_i) in &[(11usize, 13usize, 15usize), (12usize, 14usize, 16usize)]
         {
@@ -676,13 +710,14 @@ impl PoseRetargeter {
                 }
             })
             .unwrap_or_else(|| (rig.rest[0].y - 0.08).max(0.5) as f64);
-        let placed = DVec3::new(cam_x, pelvis_above_ankle + 0.08, -depth);
+        let placed = DVec3::new(cam_x, pelvis_above_ankle + foot_ground_off, -depth);
         let origin = *self
             .origin
             .get_or_insert(DVec3::new(placed.x, 0.0, placed.z));
         let root_pos = Vec3::new(
             (placed.x - origin.x) as f32,
-            (pelvis_above_ankle as f32 + 0.08).clamp(0.45, rig.rest[0].y + 0.12),
+            (pelvis_above_ankle as f32 + foot_ground_off as f32)
+                .clamp(0.45, rig.rest[bone::ROOT].y + 0.12),
             (placed.z - origin.z) as f32,
         );
 
@@ -690,11 +725,10 @@ impl PoseRetargeter {
             let dx = ((pt.x - mid_hip_2d.x) * meters_per_px) as f64;
             let dy = -((pt.y - mid_hip_2d.y) * meters_per_px) as f64;
             let dz = -(pt.z * meters_per_px) as f64;
-            DVec3::new(dx, dy + pelvis_above_ankle + 0.08, dz)
+            DVec3::new(dx, dy + pelvis_above_ankle + rig.rest[bone::L_FOOT].y as f64, dz)
         };
 
         let mut joints = [DVec3::ZERO; BODY_BONE_COUNT];
-        joints[0] = DVec3::new(0.0, pelvis_above_ankle + 0.08, 0.0);
         let mut hip_l = lift(&kpts17[11]);
         let mut hip_r = lift(&kpts17[12]);
 
@@ -707,8 +741,8 @@ impl PoseRetargeter {
         // The reference span adapts to the observed subject instead of the fixed rig rest
         // width: a person whose natural span is narrower than the rig would otherwise be
         // reconstructed as permanently twisted (a ~15% shortfall becomes ~37 deg of yaw).
-        let rest_hip_w = (rig.rest[1] - rig.rest[2]).length().max(0.14) as f64;
-        let rest_sh_w = (rig.rest[16] - rig.rest[17]).length().max(0.28) as f64;
+        let rest_hip_w = (rig.rest[bone::L_THIGH] - rig.rest[bone::R_THIGH]).length().max(0.14) as f64;
+        let rest_sh_w = (rig.rest[bone::L_ARM] - rig.rest[bone::R_ARM]).length().max(0.28) as f64;
         let sh_dx_raw = sh_l_raw.x - sh_r_raw.x;
         let sh_dy_raw = sh_l_raw.y - sh_r_raw.y;
         let sh_span_obs = sh_dx_raw.hypot(sh_dy_raw);
@@ -844,12 +878,13 @@ impl PoseRetargeter {
         );
         self.prev_hip_lr = Some(unit_dvec3(hip_l - hip_r, DVec3::X));
 
-        joints[1] = hip_l;
-        joints[2] = hip_r;
-        let hip_span_v = joints[1] - joints[2];
+        joints[bone::L_THIGH] = hip_l;
+        joints[bone::R_THIGH] = hip_r;
+        let hip_mid = (hip_l + hip_r) * 0.5;
+        let hip_span_v = joints[bone::L_THIGH] - joints[bone::R_THIGH];
         let hips_fwd_xz = unit_dvec3(DVec3::new(-hip_span_v.z, 0.0, hip_span_v.x), DVec3::Z);
-        let leg_rest_len = ((rig.rest[4] - rig.rest[1]).length()
-            + (rig.rest[7] - rig.rest[4]).length())
+        let leg_rest_len = ((rig.rest[bone::L_LEG] - rig.rest[bone::L_THIGH]).length()
+            + (rig.rest[bone::L_FOOT] - rig.rest[bone::L_LEG]).length())
         .max(0.4) as f64;
         let l_leg_2d = (lift(&kpts17[15]) - hip_l).xy().length();
         let r_leg_2d = (lift(&kpts17[16]) - hip_r).xy().length();
@@ -857,39 +892,49 @@ impl PoseRetargeter {
             ((1.0 - (l_leg_2d / leg_rest_len).clamp(0.0, 1.0)) * 2.5).clamp(0.05, 1.0) * 0.35;
         let r_knee_bias =
             ((1.0 - (r_leg_2d / leg_rest_len).clamp(0.0, 1.0)) * 2.5).clamp(0.05, 1.0) * 0.35;
-        let thigh_l_len = (rig.rest[4] - rig.rest[1]).length() as f64;
-        let thigh_r_len = (rig.rest[5] - rig.rest[2]).length() as f64;
-        let shin_l_len = (rig.rest[7] - rig.rest[4]).length() as f64;
-        let shin_r_len = (rig.rest[8] - rig.rest[5]).length() as f64;
+        let thigh_l_len = (rig.rest[bone::L_LEG] - rig.rest[bone::L_THIGH]).length() as f64;
+        let thigh_r_len = (rig.rest[bone::R_LEG] - rig.rest[bone::R_THIGH]).length() as f64;
+        let shin_l_len = (rig.rest[bone::L_FOOT] - rig.rest[bone::L_LEG]).length() as f64;
+        let shin_r_len = (rig.rest[bone::R_FOOT] - rig.rest[bone::R_LEG]).length() as f64;
         if kpts17[13].confidence > 0.2 && kpts17[15].confidence > 0.2 {
-            joints[4] = solve_depth_child_dir(
-                joints[1],
+            joints[bone::L_LEG] = solve_depth_child_dir(
+                joints[bone::L_THIGH],
                 lift(&kpts17[13]),
                 thigh_l_len,
                 hips_fwd_xz,
                 l_knee_bias,
             );
-            joints[7] =
-                solve_depth_child_dir(joints[4], lift(&kpts17[15]), shin_l_len, hips_fwd_xz, -0.10);
+            joints[bone::L_FOOT] = solve_depth_child_dir(
+                joints[bone::L_LEG],
+                lift(&kpts17[15]),
+                shin_l_len,
+                hips_fwd_xz,
+                -0.10,
+            );
         } else {
-            joints[4] = joints[1] - DVec3::Y * thigh_l_len + hips_fwd_xz * 0.02;
-            joints[7] = joints[4] - DVec3::Y * shin_l_len - hips_fwd_xz * 0.02;
+            joints[bone::L_LEG] = joints[bone::L_THIGH] - DVec3::Y * thigh_l_len + hips_fwd_xz * 0.02;
+            joints[bone::L_FOOT] = joints[bone::L_LEG] - DVec3::Y * shin_l_len - hips_fwd_xz * 0.02;
         }
         if kpts17[14].confidence > 0.2 && kpts17[16].confidence > 0.2 {
-            joints[5] = solve_depth_child_dir(
-                joints[2],
+            joints[bone::R_LEG] = solve_depth_child_dir(
+                joints[bone::R_THIGH],
                 lift(&kpts17[14]),
                 thigh_r_len,
                 hips_fwd_xz,
                 r_knee_bias,
             );
-            joints[8] =
-                solve_depth_child_dir(joints[5], lift(&kpts17[16]), shin_r_len, hips_fwd_xz, -0.10);
+            joints[bone::R_FOOT] = solve_depth_child_dir(
+                joints[bone::R_LEG],
+                lift(&kpts17[16]),
+                shin_r_len,
+                hips_fwd_xz,
+                -0.10,
+            );
         } else {
-            joints[5] = joints[2] - DVec3::Y * thigh_r_len + hips_fwd_xz * 0.02;
-            joints[8] = joints[5] - DVec3::Y * shin_r_len - hips_fwd_xz * 0.02;
+            joints[bone::R_LEG] = joints[bone::R_THIGH] - DVec3::Y * thigh_r_len + hips_fwd_xz * 0.02;
+            joints[bone::R_FOOT] = joints[bone::R_LEG] - DVec3::Y * shin_r_len - hips_fwd_xz * 0.02;
         }
-        for (ankle, toe, landmark) in [(7, 10, 0), (8, 11, 3)] {
+        for (ankle, toe, landmark) in [(bone::L_FOOT, bone::L_TOE, 0), (bone::R_FOOT, bone::R_TOE, 3)] {
             let observed = feet6
                 .map(|feet| &feet[landmark])
                 .filter(|point| usable_foot_landmark(point))
@@ -907,18 +952,25 @@ impl PoseRetargeter {
         let sh_mid = (sh_l + sh_r) * 0.5;
         let sh_span_v = sh_l - sh_r;
         let sh_fwd_xz = unit_dvec3(DVec3::new(-sh_span_v.z, 0.0, sh_span_v.x), hips_fwd_xz);
-        joints[3] = joints[0].lerp(sh_mid, 0.28);
-        joints[6] = joints[0].lerp(sh_mid, 0.62);
-        joints[9] = joints[0].lerp(sh_mid, 0.92);
-        joints[12] = sh_mid + DVec3::new(0.0, 0.07, 0.0);
-        joints[15] = DVec3::new(nose.x, nose.y + 0.02, joints[12].z + sh_fwd_xz.z * 0.03);
-        joints[13] = sh_mid.lerp(sh_l, 0.35);
-        joints[14] = sh_mid.lerp(sh_r, 0.35);
-        joints[16] = sh_l;
-        joints[17] = sh_r;
-        let uarm_len = (rig.rest[18] - rig.rest[16]).length().max(0.2) as f64;
-        let farm_l_len = (rig.rest[20] - rig.rest[18]).length().max(0.2) as f64;
-        let farm_r_len = (rig.rest[21] - rig.rest[19]).length().max(0.2) as f64;
+        joints[bone::ROOT] = hip_mid.lerp(sh_mid, 0.49);
+        for (sp, t) in [
+            (bone::SPINE1, 0.49),
+            (bone::SPINE2, 0.62),
+            (bone::SPINE3, 0.74),
+            (bone::SPINE4, 0.86),
+            (bone::SPINE5, 0.99),
+        ] {
+            joints[sp] = hip_mid.lerp(sh_mid, t);
+        }
+        joints[bone::NECK] = sh_mid + DVec3::new(0.0, 0.12, 0.0);
+        joints[bone::HEAD] = DVec3::new(nose.x, nose.y + 0.02, joints[bone::NECK].z + sh_fwd_xz.z * 0.03);
+        joints[bone::L_SHOULDER] = sh_mid.lerp(sh_l, 0.25);
+        joints[bone::R_SHOULDER] = sh_mid.lerp(sh_r, 0.25);
+        joints[bone::L_ARM] = sh_l;
+        joints[bone::R_ARM] = sh_r;
+        let uarm_len = (rig.rest[bone::L_FOREARM] - rig.rest[bone::L_ARM]).length().max(0.2) as f64;
+        let farm_l_len = (rig.rest[bone::L_HAND] - rig.rest[bone::L_FOREARM]).length().max(0.2) as f64;
+        let farm_r_len = (rig.rest[bone::R_HAND] - rig.rest[bone::R_FOREARM]).length().max(0.2) as f64;
         let arm_biases = |sh: DVec3, raw_elb: DVec3, raw_wri: DVec3, farm_len: f64| -> (f64, f64) {
             let elb_drop = (sh.y - raw_elb.y) / uarm_len;
             let wri_lift = (raw_wri.y - raw_elb.y) / farm_len;
@@ -935,8 +987,8 @@ impl PoseRetargeter {
             (elb_bias, wri_bias)
         };
         for &(elb_k, wri_k, j_sh, j_elb, j_wri, farm_len) in &[
-            (7usize, 9usize, 16usize, 18usize, 20usize, farm_l_len),
-            (8usize, 10usize, 17usize, 19usize, 21usize, farm_r_len),
+            (7usize, 9usize, bone::L_ARM, bone::L_FOREARM, bone::L_HAND, farm_l_len),
+            (8usize, 10usize, bone::R_ARM, bone::R_FOREARM, bone::R_HAND, farm_r_len),
         ] {
             let sh = joints[j_sh];
             let stand_elb = sh - DVec3::Y * uarm_len;
@@ -993,21 +1045,27 @@ impl PoseRetargeter {
         let mut world_rot = [DMat3::IDENTITY; BONE_COUNT];
 
         // 1. Pelvis rigid orientation via fit_frame
-        let hip_lr_rest = unit_dvec3((rig.rest[1] - rig.rest[2]).as_dvec3(), DVec3::X);
-        let hip_up_rest = unit_dvec3((rig.rest[3] - rig.rest[0]).as_dvec3(), DVec3::Y);
-        let hip_lr_obs = unit_dvec3(pts[1] - pts[2], DVec3::X);
-        let hip_up_obs = unit_dvec3(pts[9] - pts[0], DVec3::Y);
+        let hip_lr_rest = unit_dvec3(
+            (rig.rest[bone::L_THIGH] - rig.rest[bone::R_THIGH]).as_dvec3(),
+            DVec3::X,
+        );
+        let hip_up_rest = unit_dvec3(
+            (rig.rest[bone::SPINE5] - rig.rest[bone::ROOT]).as_dvec3(),
+            DVec3::Y,
+        );
+        let hip_lr_obs = unit_dvec3(pts[bone::L_THIGH] - pts[bone::R_THIGH], DVec3::X);
+        let hip_up_obs = unit_dvec3(pts[bone::SPINE5] - pts[bone::ROOT], DVec3::Y);
         let hip_fwd_obs = unit_dvec3(hip_lr_obs.cross(hip_up_obs), DVec3::Z);
         let hip_up_orth = unit_dvec3(hip_fwd_obs.cross(hip_lr_obs), DVec3::Y);
         let r_hips = fit_frame(
             &[hip_lr_rest, hip_up_rest, hip_lr_rest.cross(hip_up_rest)],
             &[hip_lr_obs, hip_up_orth, hip_fwd_obs],
         );
-        world_rot[0] = r_hips;
+        world_rot[bone::ROOT] = r_hips;
 
-        // 2. Thorax frame interpolated smoothly across Spine -> Spine1 -> Spine2
-        let sh_lr_obs = unit_dvec3(pts[16] - pts[17], hip_lr_obs);
-        let th_up_obs = unit_dvec3(pts[12] - pts[3], hip_up_orth);
+        // 2. Thorax frame interpolated smoothly across spine_01.x -> spine_05.x
+        let sh_lr_obs = unit_dvec3(pts[bone::L_ARM] - pts[bone::R_ARM], hip_lr_obs);
+        let th_up_obs = unit_dvec3(pts[bone::NECK] - pts[bone::SPINE1], hip_up_orth);
         let th_fwd_obs = unit_dvec3(sh_lr_obs.cross(th_up_obs), DVec3::Z);
         let th_up_orth = unit_dvec3(th_fwd_obs.cross(sh_lr_obs), DVec3::Y);
         let r_thorax = fit_frame(
@@ -1019,35 +1077,44 @@ impl PoseRetargeter {
         if q_hips.dot(q_thorax) < 0.0 {
             q_thorax = -q_thorax;
         }
-        world_rot[3] = DMat3::from_quat(q_hips.slerp(q_thorax, 0.35));
-        world_rot[6] = DMat3::from_quat(q_hips.slerp(q_thorax, 0.70));
-        world_rot[9] = r_thorax;
+        for (sp, t) in [
+            (bone::SPINE1, 0.15),
+            (bone::SPINE2, 0.35),
+            (bone::SPINE3, 0.60),
+            (bone::SPINE4, 0.85),
+        ] {
+            world_rot[sp] = DMat3::from_quat(q_hips.slerp(q_thorax, t));
+        }
+        world_rot[bone::SPINE5] = r_thorax;
 
         // 3. Neck & Head
         match head_target {
             Some(HeadTarget::Basis(hl, hu, hf)) => {
                 let r_head_raw = fit_frame(&[DVec3::X, DVec3::Y, DVec3::Z], &[hl, hu, hf]);
                 let (r_neck, r_head) = clamp_head_and_split_neck(r_thorax, r_head_raw);
-                world_rot[12] = r_neck;
-                world_rot[15] = r_head;
+                world_rot[bone::NECK] = r_neck;
+                world_rot[bone::HEAD] = r_head;
             }
             Some(HeadTarget::Keypoints2d { kpts17, face68 }) => {
                 let (r_neck, r_head) = solve_head_from_2d(kpts17, face68, r_thorax);
-                world_rot[12] = r_neck;
-                world_rot[15] = r_head;
+                world_rot[bone::NECK] = r_neck;
+                world_rot[bone::HEAD] = r_head;
             }
             None => {
                 let neck_r = align_dmat3(
-                    r_thorax * (rig.rest[15] - rig.rest[12]).as_dvec3(),
-                    pts[15] - pts[12],
+                    r_thorax * (rig.rest[bone::HEAD] - rig.rest[bone::NECK]).as_dvec3(),
+                    pts[bone::HEAD] - pts[bone::NECK],
                 ) * r_thorax;
-                world_rot[12] = neck_r;
-                world_rot[15] = neck_r;
+                world_rot[bone::NECK] = neck_r;
+                world_rot[bone::HEAD] = neck_r;
             }
         }
 
         // 4. Collars + Limbs
-        for &(collar, arm) in &[(13usize, 16usize), (14usize, 17usize)] {
+        for &(collar, arm) in &[
+            (bone::L_SHOULDER, bone::L_ARM),
+            (bone::R_SHOULDER, bone::R_ARM),
+        ] {
             let rest_c = (rig.rest[arm] - rig.rest[collar]).as_dvec3();
             let obs_c = pts[arm] - pts[collar];
             let swing = align_dmat3(r_thorax * rest_c, obs_c);
@@ -1055,10 +1122,10 @@ impl PoseRetargeter {
         }
 
         for &(parent_frame_idx, upper, mid, end) in &[
-            (0usize, 1usize, 4usize, 7usize),
-            (0usize, 2usize, 5usize, 8usize),
-            (13usize, 16usize, 18usize, 20usize),
-            (14usize, 17usize, 19usize, 21usize),
+            (bone::ROOT, bone::L_THIGH, bone::L_LEG, bone::L_FOOT),
+            (bone::ROOT, bone::R_THIGH, bone::R_LEG, bone::R_FOOT),
+            (bone::L_SHOULDER, bone::L_ARM, bone::L_FOREARM, bone::L_HAND),
+            (bone::R_SHOULDER, bone::R_ARM, bone::R_FOREARM, bone::R_HAND),
         ] {
             let p_rot = world_rot[parent_frame_idx];
             let r_upper_dir = p_rot * (rig.rest[mid] - rig.rest[upper]).as_dvec3();
@@ -1071,7 +1138,7 @@ impl PoseRetargeter {
         }
 
         // Feet orientation from ankle->toe
-        for &(ankle, toe) in &[(7usize, 10usize), (8usize, 11usize)] {
+        for &(ankle, toe) in &[(bone::L_FOOT, bone::L_TOE), (bone::R_FOOT, bone::R_TOE)] {
             let rest_f = world_rot[ankle] * (rig.rest[toe] - rig.rest[ankle]).as_dvec3();
             let obs_f = pts[toe] - pts[ankle];
             if obs_f.length() > 0.02 {
@@ -1081,7 +1148,7 @@ impl PoseRetargeter {
         }
 
         // Inherit rest-relative frames onto fingers by default (overridden when hand model active)
-        for j in 22..BONE_COUNT {
+        for j in bone::L_FINGERS..BONE_COUNT {
             world_rot[j] = world_rot[rig.parents[j] as usize];
         }
 
@@ -1210,9 +1277,12 @@ mod tests {
             assert!(pose.world_positions[j].is_finite());
         }
         // Left hand should extend to +X side of pelvis
-        assert!(pose.world_positions[20].x > pose.world_positions[21].x);
+        assert!(pose.world_positions[bone::L_HAND].x > pose.world_positions[bone::R_HAND].x);
 
-        for (bad, good, fallback, driven) in [(0, 3, 7, 8), (3, 0, 8, 7)] {
+        for (bad, good, fallback, driven) in [
+            (0, 3, bone::L_FOOT, bone::R_FOOT),
+            (3, 0, bone::R_FOOT, bone::L_FOOT),
+        ] {
             for unusable in [
                 Point::new(600.0, 430.0, 0.0, 0.01),
                 Point::new(f32::NAN, 430.0, 0.0, 0.95),
@@ -1235,8 +1305,8 @@ mod tests {
     fn lifted_hinges_keep_joint_angles_when_projected_limbs_are_short() {
         let rig = MixamoRig::default();
         for (upper, middle, end, down, bent) in [
-            (1, 4, 7, Vec3::NEG_Y, Vec3::NEG_Z),
-            (16, 18, 20, Vec3::X, Vec3::NEG_Y),
+            (bone::L_THIGH, bone::L_LEG, bone::L_FOOT, Vec3::NEG_Y, Vec3::NEG_Z),
+            (bone::L_ARM, bone::L_FOREARM, bone::L_HAND, Vec3::X, Vec3::NEG_Y),
         ] {
             for (lower_direction, flexion_range) in [(down, 0.0..6.0), (bent, 89.0..91.0)] {
                 let mut frame = PoseFrame::neutral(&rig, 0, 0.0, rig.rest[0]);
@@ -1341,11 +1411,11 @@ mod tests {
                 body_ik: true,
             },
         );
-        // Thorax (Spine2 = 9) must stay upright rather than snapping backward/upside-down
+        // Thorax (spine_05.x) must stay upright rather than snapping backward/upside-down
         assert!(
-            pose.world_rotations[9].y_axis.y > 0.75,
+            pose.world_rotations[bone::SPINE5].y_axis.y > 0.75,
             "profile thorax tilted: {:?}",
-            pose.world_rotations[9].y_axis
+            pose.world_rotations[bone::SPINE5].y_axis
         );
 
         // MediaPipe 33 with arms overhead and noisy backward +Z (in MP coords, becomes -Z in Y-up)
@@ -1378,9 +1448,9 @@ mod tests {
             },
         );
         assert!(
-            mp_pose.world_rotations[9].y_axis.y > 0.80,
+            mp_pose.world_rotations[bone::SPINE5].y_axis.y > 0.80,
             "MP overhead backbend too large: {:?}",
-            mp_pose.world_rotations[9].y_axis
+            mp_pose.world_rotations[bone::SPINE5].y_axis
         );
         assert!(
             mp_pose.root_pos.y > 0.80,
@@ -1539,15 +1609,15 @@ mod tests {
             pose.root_pos.y
         );
         assert!(
-            pose.world_rotations[9].y_axis.y > 0.94,
+            pose.world_rotations[bone::SPINE5].y_axis.y > 0.94,
             "standing thorax leaned backward: {:?}",
-            pose.world_rotations[9].y_axis
+            pose.world_rotations[bone::SPINE5].y_axis
         );
         assert!(
-            pose.world_positions[7].y < 0.20 && pose.world_positions[8].y < 0.20,
+            pose.world_positions[bone::L_FOOT].y < 0.20 && pose.world_positions[bone::R_FOOT].y < 0.20,
             "occluded legs folded upward instead of standing: L={:?} R={:?}",
-            pose.world_positions[7],
-            pose.world_positions[8]
+            pose.world_positions[bone::L_FOOT],
+            pose.world_positions[bone::R_FOOT]
         );
 
         // Overhead and hanging arm hinge stability
@@ -1555,12 +1625,12 @@ mod tests {
         for arm_dir in [Vec3::Y, Vec3::NEG_Y, Vec3::NEG_X] {
             let mut f = PoseFrame::neutral(&rig, 0, 0.0, rig.rest[0]);
             let mut obs: [Vec3; BODY_BONE_COUNT] = std::array::from_fn(|j| f.world_positions[j]);
-            obs[18] = obs[16] + arm_dir * 0.28 + Vec3::Z * 0.02;
-            obs[20] = obs[18] + arm_dir * 0.25 + Vec3::Z * 0.04;
+            obs[bone::L_FOREARM] = obs[bone::L_ARM] + arm_dir * 0.28 + Vec3::Z * 0.02;
+            obs[bone::L_HAND] = obs[bone::L_FOREARM] + arm_dir * 0.25 + Vec3::Z * 0.04;
             solver.constrain_hinges(&rig, Some(&obs), &mut f, false);
-            assert!((f.world_rotations[16].determinant() - 1.0).abs() < 1e-4);
-            assert!((f.world_rotations[18].determinant() - 1.0).abs() < 1e-4);
-            assert!(f.world_positions[20].is_finite());
+            assert!((f.world_rotations[bone::L_ARM].determinant() - 1.0).abs() < 1e-4);
+            assert!((f.world_rotations[bone::L_FOREARM].determinant() - 1.0).abs() < 1e-4);
+            assert!(f.world_positions[bone::L_HAND].is_finite());
         }
     }
 
@@ -1661,7 +1731,7 @@ mod tests {
                 f.world_rotations[0].z_axis
             );
             if step == 3 {
-                let r_upper = (f.world_positions[19] - f.world_positions[17]).normalize();
+                let r_upper = (f.world_positions[bone::R_FOREARM] - f.world_positions[bone::R_ARM]).normalize();
                 assert!(
                     r_upper.z > 0.0,
                     "foreshortened raised right arm shot backward at step {step}: {r_upper:?}"
@@ -1700,7 +1770,7 @@ mod tests {
                 body_ik: true,
             },
         );
-        for foot in [7usize, 8] {
+        for foot in [bone::L_FOOT, bone::R_FOOT] {
             assert!(
                 pose.world_rotations[foot].z_axis.y > -0.55,
                 "foot {foot} plunged vertically: z_axis={:?}",
@@ -1778,9 +1848,9 @@ mod tests {
         }
         let frontal = last.unwrap();
         assert!(
-            frontal.world_rotations[9].z_axis.z > 0.90,
+            frontal.world_rotations[bone::SPINE5].z_axis.z > 0.90,
             "chest locked sideways after early outlier: {:?}",
-            frontal.world_rotations[9].z_axis
+            frontal.world_rotations[bone::SPINE5].z_axis
         );
 
         // 3. Frontal lateral side bend (40 deg roll in XY) must stay frontal (+Z), not twist into yaw
@@ -1802,9 +1872,9 @@ mod tests {
         }
         let bent = bent.unwrap();
         assert!(
-            bent.world_rotations[9].z_axis.z > 0.85,
+            bent.world_rotations[bone::SPINE5].z_axis.z > 0.85,
             "frontal lateral bend twisted chest sideways: {:?}",
-            bent.world_rotations[9].z_axis
+            bent.world_rotations[bone::SPINE5].z_axis
         );
     }
 }

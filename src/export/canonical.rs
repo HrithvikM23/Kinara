@@ -193,17 +193,17 @@ impl CanonicalClip {
 mod tests {
     use super::*;
     use crate::export::{tests::TestDir, ExportBinding};
-    use crate::skeleton::canonical_rest_22;
+    use crate::skeleton::{bone, canonical_rest_22};
 
     #[test]
     fn test_canonical_json_roundtrip() {
         let mut source = canonical_rest_22();
-        source[18].y -= 0.12;
-        source[20].z += 0.15;
+        source[bone::L_FOREARM].y -= 0.12;
+        source[bone::L_HAND].z += 0.15;
         let rig = MixamoRig::from_rest_22(&source);
-        assert!(!rig.alignment[16].abs_diff_eq(Mat3::IDENTITY, 1e-3));
-        let mut f = PoseFrame::neutral(&rig, 14, 14.0 / 30.0, Vec3::new(0.0, 0.94, 0.0));
-        f.local_rotations[16] = Mat3::from_rotation_x(0.4);
+        assert!(!rig.alignment[bone::L_ARM].abs_diff_eq(Mat3::IDENTITY, 1e-3));
+        let mut f = PoseFrame::neutral(&rig, 14, 14.0 / 30.0, rig.rest[0]);
+        f.local_rotations[bone::L_ARM] = Mat3::from_rotation_x(0.4);
         f.update_fk(&rig);
 
         let dir = TestDir::new();
@@ -228,7 +228,7 @@ mod tests {
         clip.save_json(&path).unwrap();
         let loaded = CanonicalClip::load_json(&path).unwrap();
         assert!(loaded.rig_alignment.is_none());
-        assert!(loaded.build_rig().unwrap().alignment[16].abs_diff_eq(Mat3::IDENTITY, 1e-6));
+        assert!(loaded.build_rig().unwrap().alignment[bone::L_ARM].abs_diff_eq(Mat3::IDENTITY, 1e-6));
     }
 
     #[test]

@@ -3,8 +3,9 @@
 use eframe::egui;
 use glam::Vec3;
 
-use crate::skeleton::{MixamoRig, PoseFrame, BONE_COUNT};
+use crate::skeleton::{bone, MixamoRig, PoseFrame, BONE_COUNT};
 use crate::ui::mannequin::MannequinMesh;
+use crate::ui::StudioPalette;
 
 pub struct ViewportCamera {
     pub yaw: f32,
@@ -43,6 +44,7 @@ pub fn draw_3d_viewport(
     mannequin: Option<&MannequinMesh>,
     poses: &[(u64, PoseFrame)],
     size: egui::Vec2,
+    pal: &StudioPalette,
 ) {
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::drag());
     if resp.dragged_by(egui::PointerButton::Primary) {
@@ -62,11 +64,11 @@ pub fn draw_3d_viewport(
     }
 
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(8, 15, 30));
+    painter.rect_filled(rect, 8.0, pal.vp_bg);
     painter.rect_stroke(
         rect,
         8.0,
-        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 58, 104)),
+        egui::Stroke::new(1.0_f32, pal.border),
         egui::StrokeKind::Inside,
     );
 
@@ -85,15 +87,11 @@ pub fn draw_3d_viewport(
         (egui::pos2(center.x + x * s, center.y - y * s), z, persp)
     };
 
-    // Blender-style floor grid (dark blue)
-    let grid_color = egui::Color32::from_rgb(22, 38, 70);
+    // Minimalist studio floor grid
+    let grid_color = pal.vp_grid;
     for g in -4..=4 {
         let f = g as f32 * 0.4;
-        let c = if g == 0 {
-            egui::Color32::from_rgb(42, 74, 130)
-        } else {
-            grid_color
-        };
+        let c = if g == 0 { pal.vp_axis } else { grid_color };
         let (a1, _, _) = project(Vec3::new(f, 0.0, -1.6));
         let (b1, _, _) = project(Vec3::new(f, 0.0, 1.6));
         painter.line_segment([a1, b1], egui::Stroke::new(1.0_f32, c));
@@ -103,26 +101,28 @@ pub fn draw_3d_viewport(
     }
 
     // Figurine anatomical segments: (bone_a, bone_b, radius_m, base_rgb)
-    const FIGURINE_SEGMENTS: [(usize, usize, f32, [u8; 3]); 19] = [
-        (0, 3, 0.115, [62, 130, 175]),    // Pelvis -> Spine
-        (3, 6, 0.110, [68, 145, 195]),    // Spine -> Spine1
-        (6, 9, 0.125, [76, 160, 215]),    // Spine1 -> Spine2 (chest)
-        (9, 12, 0.052, [190, 205, 225]),  // Neck
-        (9, 16, 0.058, [70, 150, 200]),   // L Collar/Shoulder
-        (9, 17, 0.058, [70, 150, 200]),   // R Collar/Shoulder
-        (16, 18, 0.046, [85, 175, 225]),  // L UpperArm
-        (18, 20, 0.038, [105, 195, 235]), // L ForeArm
-        (17, 19, 0.046, [85, 175, 225]),  // R UpperArm
-        (19, 21, 0.038, [105, 195, 235]), // R ForeArm
-        (1, 4, 0.068, [60, 135, 185]),    // L Thigh
-        (4, 7, 0.048, [75, 155, 205]),    // L Shin
-        (7, 10, 0.042, [215, 225, 240]),  // L Foot
-        (2, 5, 0.068, [60, 135, 185]),    // R Thigh
-        (5, 8, 0.048, [75, 155, 205]),    // R Shin
-        (8, 11, 0.042, [215, 225, 240]),  // R Foot
-        (15, 15, 0.095, [220, 230, 245]), // Head
-        (20, 20, 0.036, [215, 225, 240]), // L Hand
-        (21, 21, 0.036, [215, 225, 240]), // R Hand
+    const FIGURINE_SEGMENTS: [(usize, usize, f32, [u8; 3]); 21] = [
+        (bone::ROOT, bone::SPINE1, 0.115, [62, 130, 175]),
+        (bone::SPINE1, bone::SPINE2, 0.112, [65, 138, 185]),
+        (bone::SPINE2, bone::SPINE3, 0.110, [68, 145, 195]),
+        (bone::SPINE3, bone::SPINE4, 0.118, [72, 152, 205]),
+        (bone::SPINE4, bone::SPINE5, 0.125, [76, 160, 215]),
+        (bone::SPINE5, bone::NECK, 0.052, [190, 205, 225]),
+        (bone::SPINE5, bone::L_ARM, 0.058, [70, 150, 200]),
+        (bone::SPINE5, bone::R_ARM, 0.058, [70, 150, 200]),
+        (bone::L_ARM, bone::L_FOREARM, 0.046, [85, 175, 225]),
+        (bone::L_FOREARM, bone::L_HAND, 0.038, [105, 195, 235]),
+        (bone::R_ARM, bone::R_FOREARM, 0.046, [85, 175, 225]),
+        (bone::R_FOREARM, bone::R_HAND, 0.038, [105, 195, 235]),
+        (bone::L_THIGH, bone::L_LEG, 0.068, [60, 135, 185]),
+        (bone::L_LEG, bone::L_FOOT, 0.048, [75, 155, 205]),
+        (bone::L_FOOT, bone::L_TOE, 0.042, [215, 225, 240]),
+        (bone::R_THIGH, bone::R_LEG, 0.068, [60, 135, 185]),
+        (bone::R_LEG, bone::R_FOOT, 0.048, [75, 155, 205]),
+        (bone::R_FOOT, bone::R_TOE, 0.042, [215, 225, 240]),
+        (bone::HEAD, bone::HEAD, 0.095, [220, 230, 245]),
+        (bone::L_HAND, bone::L_HAND, 0.036, [215, 225, 240]),
+        (bone::R_HAND, bone::R_HAND, 0.036, [215, 225, 240]),
     ];
 
     // If no live poses yet, show neutral mannequin standing on the grid
@@ -195,8 +195,8 @@ pub fn draw_3d_viewport(
         for (_, pose) in display_poses {
             for &(i, j, rad_m, rgb) in &FIGURINE_SEGMENTS {
                 let p_a = pose.world_positions[i];
-                let p_b = if i == 15 && j == 15 {
-                    p_a + pose.world_rotations[15] * Vec3::new(0.0, 0.08, 0.0)
+                let p_b = if i == bone::HEAD && j == bone::HEAD {
+                    p_a + pose.world_rotations[bone::HEAD] * Vec3::new(0.0, 0.08, 0.0)
                 } else {
                     pose.world_positions[j]
                 };
@@ -211,14 +211,14 @@ pub fn draw_3d_viewport(
                     (rgb[2] as f32 * shade).min(255.0) as u8,
                 );
                 let (head_fwd, _, _) =
-                    project(p_a + pose.world_rotations[15] * Vec3::new(0.0, 0.05, 0.11));
+                    project(p_a + pose.world_rotations[bone::HEAD] * Vec3::new(0.0, 0.05, 0.11));
                 parts.push(DrawPart {
                     depth,
                     a: sa,
                     b: sb,
                     radius: rad_m * base_scale * persp,
                     color,
-                    is_head: i == 15 && j == 15,
+                    is_head: i == bone::HEAD && j == bone::HEAD,
                     head_fwd,
                 });
             }
@@ -226,7 +226,7 @@ pub fn draw_3d_viewport(
 
         parts.sort_by(|x, y| x.depth.total_cmp(&y.depth));
         for part in &parts {
-            let outline = egui::Color32::from_rgb(14, 18, 26);
+            let outline = pal.vp_outline;
             if part.is_head {
                 painter.circle_filled(part.b, part.radius * 1.08, outline);
                 painter.circle_filled(part.b, part.radius, part.color);
@@ -251,9 +251,9 @@ pub fn draw_3d_viewport(
                 let p = rig.parents[j] as usize;
                 let (a, _, _) = project(pose.world_positions[p]);
                 let (b, _, _) = project(pose.world_positions[j]);
-                let color = if j < 22 {
+                let color = if j < crate::skeleton::BODY_BONE_COUNT {
                     egui::Color32::from_rgb(80, 225, 255)
-                } else if j < 52 {
+                } else if j < bone::FACE_START {
                     egui::Color32::from_rgb(110, 245, 165)
                 } else {
                     egui::Color32::from_rgb(255, 195, 95)

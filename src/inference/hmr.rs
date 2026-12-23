@@ -1,7 +1,7 @@
 //! Thin PyTorch HMR subprocess IPC bridge (`tools/hmr_worker.py`).
 
 use anyhow::{bail, Context, Result};
-use glam::{Mat3, Vec3};
+use glam::{Mat3, Quat, Vec3};
 use crate::video::RgbImage;
 use serde::Deserialize;
 use std::ffi::OsString;
@@ -9,9 +9,52 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use crate::skeleton::{MixamoRig, PoseFrame, BONE_COUNT};
+use crate::skeleton::{bone, MixamoRig, PoseFrame, BONE_COUNT};
 
 const HMR_MODEL: &str = "pear";
+const PEAR_ENGINE_FILES: &[&str] = &[
+    "models/pipeline/ehm_pipeline.py",
+    "models/smplx/smplx_head.py",
+    "configs/infer.yaml",
+    "assets/SMPLX/smpl_mean_params.npz",
+];
+
+fn pear_candidate_dir(explicit: Option<OsString>) -> std::path::PathBuf {
+    explicit
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| super::resolve_bundled_path("tools/pear_engine"))
+        .unwrap_or_else(|| std::path::PathBuf::from("tools/pear_engine"))
+}
+
+/// Validates that a PEAR checkout exists with all required source and SMPL-X files.
+pub fn validate_pear_engine_in(dir: &Path) -> Result<()> {
+    let missing: Vec<&str> = PEAR_ENGINE_FILES
+        .iter()
+        .copied()
+        .filter(|rel| !dir.join(rel).is_file())
+        .collect();
+    if !missing.is_empty() {
+        bail!(
+            "PEAR engine is not configured at {:?} (missing {}). Clone https://github.com/Pixel-Talk/PEAR with SMPL-X assets and set KINARA_PEAR_ENGINE_DIR, or switch Backend to rtmpose/mediapipe (no Python or PEAR needed).",
+            dir,
+            missing.join(", "),
+        );
+    }
+    Ok(())
+}
+
+/// Validates the active `KINARA_PEAR_ENGINE_DIR` or bundled `tools/pear_engine` directory.
+pub fn validate_pear_engine() -> Result<std::path::PathBuf> {
+    let dir = pear_candidate_dir(std::env::var_os("KINARA_PEAR_ENGINE_DIR"));
+    validate_pear_engine_in(&dir)?;
+    Ok(dir)
+}
+
+/// Returns `true` when an external or bundled PEAR checkout has all required files.
+pub fn is_pear_configured() -> bool {
+    validate_pear_engine().is_ok()
+}
 
 pub fn validate_hmr_model(s: &str) -> Result<()> {
     let low = s.trim().to_ascii_lowercase();
@@ -88,8 +131,11 @@ impl HmrIpcClient {
         self_test: bool,
         model_dir: &Path,
     ) -> Result<Self> {
-        let py = find_python_exe();
         let script = resolve_hmr_script()?;
+        if !self_test {
+            validate_pear_engine()?;
+        }
+        let py = find_python_exe();
         if !self_test {
             validate_hmr_environment(&py)?;
         }
@@ -107,7 +153,7 @@ impl HmrIpcClient {
         }
         super::configure_no_window(&mut cmd);
         let mut child = ChildGuard(Some(cmd.spawn().with_context(|| {
-            format!("Failed to launch HMR via {py:?}; set KINARA_PYTHON to the Python interpreter in your HMR environment")
+            format!("Failed to launch HMR via {py:?}; run `kinara setup-hmr` or set env var KINARA_PYTHON to your Python executable")
         })?));
         let c_ref = child.0.as_mut().unwrap();
         let stdin = BufWriter::with_capacity(
@@ -151,9 +197,18 @@ impl HmrIpcClient {
     }
 }
 
-/// HMR IPC protocol emits the 52 body + hand SMPL-X bones (face bones 52..152 stay identity).
+/// HMR IPC protocol emits 52 SMPL-X body + hand rotations mapped onto the 54 Auto-Rig Pro body/hand bones.
 const HMR_BONE_COUNT: usize = 52;
 const KP_RECORD_BYTES: usize = 2 + 4 + 8 + 4 + 12 + HMR_BONE_COUNT * 36;
+
+/// Splits an orthogonal rotation half-way (`sqrt`) along its geodesic from identity.
+fn half_rot(rot: Mat3) -> Mat3 {
+    let mut q = Quat::from_mat3(&rot).normalize();
+    if q.w < 0.0 {
+        q = -q;
+    }
+    Mat3::from_quat(Quat::IDENTITY.slerp(q, 0.5))
+}
 
 fn parse_kp_record(buf: &[u8], rig: &MixamoRig, frame_index: usize) -> Result<PoseFrame> {
     if buf.len() != KP_RECORD_BYTES || &buf[0..2] != b"KP" {
@@ -173,9 +228,9 @@ fn parse_kp_record(buf: &[u8], rig: &MixamoRig, frame_index: usize) -> Result<Po
         bail!("Invalid HMR pose timestamp, confidence, or root position");
     }
 
-    let mut local_rotations = [Mat3::IDENTITY; BONE_COUNT];
+    let mut smplx = [Mat3::IDENTITY; HMR_BONE_COUNT];
     let base = 30usize;
-    for (j, slot) in local_rotations[..HMR_BONE_COUNT].iter_mut().enumerate() {
+    for (j, slot) in smplx.iter_mut().enumerate() {
         let mut row_major = [0.0_f32; 9];
         for (k, val) in row_major.iter_mut().enumerate() {
             let off = base + (j * 9 + k) * 4;
@@ -191,14 +246,52 @@ fn parse_kp_record(buf: &[u8], rig: &MixamoRig, frame_index: usize) -> Result<Po
         );
     }
 
+    let mut local_rotations = [Mat3::IDENTITY; BONE_COUNT];
+    // Map SMPL-X pelvis, legs, and spine1 directly; distribute spine2/spine3 across spine_02..05.x
+    // so the cumulative thorax orientation matches `smplx[3] * smplx[6] * smplx[9]`.
+    let spine2_half = half_rot(smplx[6]);
+    let spine3_half = half_rot(smplx[9]);
+    for (dst, src) in [
+        (bone::ROOT, smplx[0]),
+        (bone::L_THIGH, smplx[1]),
+        (bone::R_THIGH, smplx[2]),
+        (bone::SPINE1, smplx[3]),
+        (bone::L_LEG, smplx[4]),
+        (bone::R_LEG, smplx[5]),
+        (bone::SPINE2, spine2_half),
+        (bone::L_FOOT, smplx[7]),
+        (bone::R_FOOT, smplx[8]),
+        (bone::SPINE3, spine2_half),
+        (bone::L_TOE, smplx[10]),
+        (bone::R_TOE, smplx[11]),
+        (bone::SPINE4, spine3_half),
+        (bone::SPINE5, spine3_half),
+        (bone::NECK, smplx[12]),
+        (bone::L_SHOULDER, smplx[13]),
+        (bone::R_SHOULDER, smplx[14]),
+        (bone::HEAD, smplx[15]),
+        (bone::L_ARM, smplx[16]),
+        (bone::R_ARM, smplx[17]),
+        (bone::L_FOREARM, smplx[18]),
+        (bone::R_FOREARM, smplx[19]),
+        (bone::L_HAND, smplx[20]),
+        (bone::R_HAND, smplx[21]),
+    ] {
+        local_rotations[dst] = src;
+    }
+    local_rotations[bone::L_FINGERS..bone::R_FINGERS].copy_from_slice(&smplx[22..37]);
+    local_rotations[bone::R_FINGERS..bone::FACE_START].copy_from_slice(&smplx[37..52]);
+
     let (mut world_positions, mut world_rotations) = rig.fk(root_pos, &local_rotations);
     let sole_offsets = rig.sole_offsets();
-    let left_heel_y = world_positions[7].y + (world_rotations[7] * sole_offsets[0]).y;
-    let right_heel_y = world_positions[8].y + (world_rotations[8] * sole_offsets[1]).y;
+    let left_heel_y =
+        world_positions[bone::L_FOOT].y + (world_rotations[bone::L_FOOT] * sole_offsets[0]).y;
+    let right_heel_y =
+        world_positions[bone::R_FOOT].y + (world_rotations[bone::R_FOOT] * sole_offsets[1]).y;
     let min_sole_y = left_heel_y
         .min(right_heel_y)
-        .min(world_positions[10].y)
-        .min(world_positions[11].y);
+        .min(world_positions[bone::L_TOE].y)
+        .min(world_positions[bone::R_TOE].y);
     let mut root_pos = root_pos;
     if min_sole_y.is_finite() && min_sole_y.abs() > 1e-4 {
         root_pos.y =
@@ -255,7 +348,7 @@ pub fn fetch_hmr_weights_in(model: &str, model_dir: &Path) -> Result<()> {
     }
     super::configure_no_window(&mut cmd);
     let output = cmd.output().with_context(|| {
-        format!("Failed to invoke {py:?} for HMR asset download; check KINARA_PYTHON")
+        format!("Failed to invoke {py:?} for HMR asset download; check Python / env var KINARA_PYTHON")
     })?;
     print!("{}", String::from_utf8_lossy(&output.stdout));
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -280,13 +373,13 @@ pub fn validate_hmr_environment(py: &std::ffi::OsStr) -> Result<()> {
     super::configure_no_window(&mut cmd);
     let out = cmd.output().with_context(|| {
         format!(
-            "Failed to launch Python interpreter {py:?}; run `kinara setup-hmr` or set KINARA_PYTHON"
+            "Failed to launch Python interpreter {py:?}; run `kinara setup-hmr` or set env var KINARA_PYTHON to your Python executable"
         )
     })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         bail!(
-            "Python environment {py:?} is missing HMR dependencies ({}). Run `kinara setup-hmr` or set KINARA_PYTHON.",
+            "Python environment {py:?} is missing HMR dependencies ({}). Run `kinara setup-hmr` or set env var KINARA_PYTHON (optional; rtmpose/mediapipe need no Python).",
             stderr.lines().last().unwrap_or("import check failed").trim()
         );
     }
@@ -361,6 +454,12 @@ pub fn setup_hmr_venv(venv_dir: &Path, cuda: Option<&str>) -> Result<()> {
         .context("Failed to install HMR Python dependencies")?;
     if !status.success() {
         bail!("pip install failed with {status}");
+    }
+    if let Err(err) = validate_pear_engine() {
+        crate::logging::warn(
+            "hmr_setup",
+            &format!("venv-base base packages installed, but HMR still needs external setup: {err}"),
+        );
     }
     Ok(())
 }
@@ -454,12 +553,13 @@ mod tests {
             let frame = client.infer_frame(&img, &rig, idx, ts).unwrap();
             assert_eq!(frame.frame_index, idx);
             assert_eq!(frame.timestamp, ts);
-            assert_eq!(frame.root_pos, Vec3::new(0.0, 0.94, 0.0));
+            let expected_y = rig.rest[bone::ROOT].y - rig.rest[bone::L_TOE].y;
+            assert!((frame.root_pos - Vec3::new(0.0, expected_y, 0.0)).length() < 1e-4);
             // Signed check detects accidentally interpreting row-major as column-major.
             let expected_arm = Mat3::from_rotation_z(ts as f32 * 0.5);
-            assert!(frame.local_rotations[16].abs_diff_eq(expected_arm, 1e-6));
-            assert_eq!(frame.local_rotations[17], Mat3::IDENTITY);
-            assert_eq!(frame.local_rotations[52], Mat3::IDENTITY);
+            assert!(frame.local_rotations[bone::L_ARM].abs_diff_eq(expected_arm, 1e-6));
+            assert_eq!(frame.local_rotations[bone::R_ARM], Mat3::IDENTITY);
+            assert_eq!(frame.local_rotations[bone::FACE_START], Mat3::IDENTITY);
         }
     }
 
@@ -488,5 +588,21 @@ mod tests {
             panic!("unsupported HMR model accepted");
         };
         assert!(error.to_string().contains("Unknown HMR model 'flowhmr'"));
+    }
+
+    #[test]
+    fn validate_pear_engine_requires_all_upstream_files() {
+        let tmp = std::env::temp_dir().join(format!("kinara_pear_check_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let err = validate_pear_engine_in(&tmp).unwrap_err();
+        assert!(err.to_string().contains("KINARA_PEAR_ENGINE_DIR"));
+        for rel in PEAR_ENGINE_FILES {
+            let p = tmp.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"ok").unwrap();
+        }
+        validate_pear_engine_in(&tmp).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

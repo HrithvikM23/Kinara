@@ -106,7 +106,7 @@ def fetch_hmr_assets(model: str) -> None:
         if dst.is_file() and sha256_file(dst) == expected_sha:
             print(f"[Kinara] Verified cached {dst}", flush=True)
             continue
-        tmp = dst.with_suffix(dst.suffix + ".tmp")
+        tmp = dst.with_suffix(f"{dst.suffix}.{os.getpid()}.tmp")
         print(f"[Kinara] Fetching {rel} from {url} ...", flush=True)
         try:
             subprocess.run([curl, "-sSfL", "--retry", "2", "-o", str(tmp), url], check=True, **_no_window_kwargs())
@@ -677,7 +677,7 @@ def prepare_pear(device: str) -> PearRunner:
         raise RuntimeError(
             f"PEAR dependency import failed in {sys.executable}: {exc}. "
             f"Install the upstream requirements (including full PyTorch3D) from {PEAR_UPSTREAM} "
-            "in a dedicated environment and set KINARA_PYTHON to its interpreter."
+            "into a dedicated environment (or run `kinara setup-hmr`) and set the KINARA_PYTHON env var to its python executable."
         ) from exc
     except Exception as exc:
         raise RuntimeError(f"PEAR startup failed using engine {engine_dir} and checkpoint {checkpoint}: {exc}") from exc
