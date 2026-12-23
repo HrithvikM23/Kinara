@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Kinara — Real-Time & Offline Markerless 3D Motion Capture CLI & Desktop UI.
 
 use anyhow::{bail, Context, Result};

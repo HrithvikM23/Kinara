@@ -1640,9 +1640,25 @@ impl eframe::App for KinaraApp {
     }
 }
 
+fn load_app_icon() -> Option<Arc<egui::IconData>> {
+    let img = image::load_from_memory(include_bytes!("../../assets/logo.png"))
+        .ok()?
+        .into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(Arc::new(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    }))
+}
+
 pub fn launch_desktop_ui() -> Result<()> {
+    let mut viewport = egui::ViewportBuilder::default().with_inner_size([1240.0, 740.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1240.0, 740.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

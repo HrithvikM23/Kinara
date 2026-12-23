@@ -243,7 +243,7 @@ impl BlenderStreamServer {
     /// Set the rate used to index recorded poses before capture begins.
     pub fn set_capture_fps(&mut self, fps: f64) {
         if self.recorded_actors.is_empty() && fps.is_finite() && fps > 0.0 {
-            self.fps = fps;
+            self.fps = fps.clamp(1.0, 240.0);
         }
     }
 

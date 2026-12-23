@@ -87,8 +87,11 @@ if exist "dist\ffmpeg.exe" (
 ) else (
     ffmpeg -version >nul 2>&1
     if not errorlevel 1 (
-        echo [4/4] Using the FFmpeg installation on PATH.
-        goto :ffmpeg_done
+        for /f "delims=" %%F in ('where ffmpeg') do (
+            echo [4/4] Copying system FFmpeg into .\dist\ffmpeg.exe ...
+            copy /Y "%%F" "dist\ffmpeg.exe" >nul || goto :package_failed
+            goto :ffmpeg_done
+        )
     )
 )
 echo [4/4] Downloading static FFmpeg essentials (~85 MB)...
@@ -102,7 +105,7 @@ powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $dir=Join-Path ([
     echo cd /d "%%~dp0"
     echo set "PATH=%%~dp0;%%PATH%%"
     echo start "" "%%~dp0kinara.exe"
-) > "dist\Kinara.cmd" || goto :package_failed || goto :package_failed
+) > "dist\Kinara.cmd" || goto :package_failed
 
 echo.
 echo ==================================================

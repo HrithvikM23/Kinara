@@ -41,7 +41,7 @@ class HmrWorkerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         response = json.loads(result.stdout)
         self.assertFalse(response["ready"])
-        for detail in (engine, "models/pipeline/ehm_pipeline.py", "smpl_mean_params.npz", "KINARA_PEAR_ENGINE_DIR"):
+        for detail in (str(Path(engine).resolve()), "models/pipeline/ehm_pipeline.py", "smpl_mean_params.npz", "KINARA_PEAR_ENGINE_DIR"):
             self.assertIn(detail, response["error"])
 
     def test_missing_explicit_checkpoint_is_not_silently_replaced(self):
@@ -52,7 +52,7 @@ class HmrWorkerTests(unittest.TestCase):
             env = dict(os.environ, KINARA_PEAR_ENGINE_DIR=str(engine), KINARA_HMR_CHECKPOINT=str(checkpoint))
             result = self.worker("--preflight", env=env)
         self.assertEqual(result.returncode, 1)
-        self.assertIn(f"KINARA_HMR_CHECKPOINT does not point to a file: {checkpoint}", json.loads(result.stdout)["error"])
+        self.assertIn(f"KINARA_HMR_CHECKPOINT does not point to a file: {checkpoint.resolve()}", json.loads(result.stdout)["error"])
 
     def test_missing_runtime_recommends_the_configured_python_environment(self):
         with TemporaryDirectory() as tmp:

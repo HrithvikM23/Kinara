@@ -1020,8 +1020,7 @@ fn build_field(
         size_seed: vec![0.0; total],
     };
 
-    for i in 0..total {
-        let cell = cells[i];
+    for (i, &cell) in cells.iter().enumerate().take(total) {
         let hx = -width * margin
             + (((cell % cols) as f32 + 0.5 + (rng.next_f32() - 0.5) * 0.85) / cols as f32) * span_x;
         let hy = -height * margin
