@@ -542,11 +542,27 @@ fn fetch_preset(preset: &str, mp_pose: &str, hmr_model: &str, model_dir: &Path) 
     Ok(())
 }
 
-fn main() -> Result<()> {
+fn main() {
+    if let Err(err) = run() {
+        let report = kinara::logging::report_error("cli", &err);
+        eprintln!("Error: {}", report.details);
+        if let Some(hint) = report.hint {
+            eprintln!("Why / Fix: {hint}");
+        }
+        if let Some(log_path) = kinara::logging::log_file_path() {
+            eprintln!("Log: {}", log_path.display());
+        }
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
     let cli = CliArgs::parse();
     kinara::logging::init(cli.log_file.as_deref(), cli.verbose)?;
     let Some(cmd) = cli.command else {
-        return launch_desktop_ui();
+        let res = launch_desktop_ui();
+        kinara::logging::info("kinara", "Session ended");
+        return res;
     };
     match cmd {
         Commands::Process {
@@ -702,6 +718,7 @@ fn main() -> Result<()> {
             }
         }
     }
+    kinara::logging::info("kinara", "Session ended");
     Ok(())
 }
 

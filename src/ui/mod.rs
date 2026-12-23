@@ -51,6 +51,7 @@ struct UiSharedState {
     running: bool,
     paused: bool,
     logs: Vec<String>,
+    last_error: Option<crate::logging::ErrorReport>,
 }
 
 pub struct KinaraApp {
@@ -286,8 +287,13 @@ impl KinaraApp {
             let mut s = shared.lock().unwrap();
             s.running = true;
             s.paused = false;
+            s.last_error = None;
             s.status = "Initializing capture & models...".to_string();
         }
+        crate::logging::info(
+            "capture",
+            &format!("Start backend='{backend_str}' device='{device}' source='{input_src}'"),
+        );
 
         self.worker_handle = Some(std::thread::spawn(move || {
             let mut has_recorded = false;
@@ -500,12 +506,22 @@ impl KinaraApp {
                 if stop.load(Ordering::SeqCst) != 2 {
                     st.status = match res {
                         Ok(()) if has_recorded => {
-                            format!("Finished - {} frame(s) (buffered)", st.recorded.len())
+                            let n = st.recorded.len();
+                            crate::logging::info("capture", &format!("Finished ({n} frames recorded)"));
+                            format!("Finished - {n} frame(s) (buffered)")
                         }
-                        Ok(()) => "No new poses recorded; previous take kept".to_owned(),
+                        Ok(()) => {
+                            crate::logging::info("capture", "Finished with no new poses recorded");
+                            "No new poses recorded; previous take kept".to_owned()
+                        }
                         Err(e) => {
-                            let msg = format!("Error: {e:#}");
+                            let report = crate::logging::report_error("capture", &e);
+                            let msg = format!("Error: {}", report.summary);
                             st.logs.push(format!("[Capture] {msg}"));
+                            if let Some(hint) = report.hint {
+                                st.logs.push(format!("[Hint] {hint}"));
+                            }
+                            st.last_error = Some(report);
                             msg
                         }
                     };
@@ -545,10 +561,14 @@ impl KinaraApp {
         };
         let path = PathBuf::from(&self.export_path);
         if std::fs::symlink_metadata(&path).is_ok() {
-            return format!(
-                "Output exists: {}. Choose a new export path.",
+            let err = anyhow::anyhow!(
+                "Output file already exists: {}. Choose a new path.",
                 path.display()
             );
+            let report = crate::logging::report_error("export", &err);
+            let msg = format!("Export error: {}", report.summary);
+            self.shared.lock().unwrap().last_error = Some(report);
+            return msg;
         }
         let ext = path
             .extension()
@@ -571,8 +591,17 @@ impl KinaraApp {
             )),
         };
         match res {
-            Ok(()) => format!("Exported {} frames -> {}", frames.len(), path.display()),
-            Err(e) => format!("Export error: {e}"),
+            Ok(()) => {
+                let msg = format!("Exported {} frames -> {}", frames.len(), path.display());
+                crate::logging::info("export", &msg);
+                msg
+            }
+            Err(e) => {
+                let report = crate::logging::report_error("export", &e);
+                let msg = format!("Export error: {}", report.summary);
+                self.shared.lock().unwrap().last_error = Some(report);
+                msg
+            }
         }
     }
 
@@ -627,10 +656,16 @@ impl KinaraApp {
             })();
             let mut st = shared.lock().unwrap();
             match res {
-                Ok(n) => st
-                    .logs
-                    .push(format!("[Models] Ready ({n} model(s) verified).")),
-                Err(e) => st.logs.push(format!("[Models] Error: {e}")),
+                Ok(n) => {
+                    crate::logging::info("models", &format!("Ready ({n} model(s) verified)"));
+                    st.logs.push(format!("[Models] Ready ({n} model(s) verified)."));
+                }
+                Err(e) => {
+                    let report = crate::logging::report_error("models", &e);
+                    st.logs.push(format!("[Models] Error: {}", report.summary));
+                    st.status = format!("Error: {}", report.summary);
+                    st.last_error = Some(report);
+                }
             }
         });
     }
@@ -746,6 +781,56 @@ impl KinaraApp {
                     });
             });
         self.show_logs = open;
+    }
+
+    fn draw_error_window(&mut self, ctx: &egui::Context) {
+        let Some(report) = self.shared.lock().unwrap().last_error.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut dismiss = false;
+        egui::Window::new("Error Details")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(480.0)
+            .show(ctx, |ui| {
+                ui.colored_label(
+                    egui::Color32::from_rgb(245, 115, 130),
+                    egui::RichText::new(&report.summary).strong(),
+                );
+                if report.details != report.summary {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(&report.details).small());
+                }
+                if let Some(hint) = report.hint {
+                    ui.add_space(6.0);
+                    ui.group(|ui| {
+                        ui.label(egui::RichText::new("Why this might have happened").strong());
+                        ui.label(hint);
+                    });
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Open Logs").clicked() {
+                        self.show_logs = true;
+                    }
+                    if ui.button("Copy").clicked() {
+                        let mut text = report.details.clone();
+                        if let Some(h) = report.hint {
+                            text.push_str("\nHint: ");
+                            text.push_str(h);
+                        }
+                        ctx.copy_text(text);
+                    }
+                    if ui.button("Dismiss").clicked() {
+                        dismiss = true;
+                    }
+                });
+            });
+        if !open || dismiss {
+            self.shared.lock().unwrap().last_error = None;
+        }
     }
 
     fn render_ui(&mut self, ctx: &egui::Context) {
@@ -1145,6 +1230,7 @@ impl KinaraApp {
         if self.show_logs {
             self.draw_logs_window(ctx);
         }
+        self.draw_error_window(ctx);
 
         if self.show_timeline {
             egui::TopBottomPanel::bottom("kinara_timeline")
