@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use kinara::export::bvh::export_to_bvh;
 use kinara::export::canonical::CanonicalClip;
 use kinara::export::fbx::{export_to_fbx_with_options, FbxExportOptions, RestPose};
-use kinara::inference::hmr::{fetch_hmr_weights_in, setup_hmr_venv, HmrModel};
+use kinara::inference::hmr::{fetch_hmr_weights_in, setup_hmr_venv};
 use kinara::inference::mediapipe::{FaceMeshTracker, MediaPipePoseVariant};
 use kinara::inference::models::{
     all_model_statuses, ensure_model, ExecutionBackend, ModelId, ModelStatus,
@@ -634,7 +634,7 @@ fn fetch_preset(preset: &str, mp_pose: &str, hmr_model: &str, model_dir: &Path) 
         println!("Ready: {:?}", p);
     }
     if low == "hmr" || low == "all" {
-        fetch_hmr_weights_in(HmrModel::parse(hmr_model)?, model_dir)?;
+        fetch_hmr_weights_in(hmr_model, model_dir)?;
     }
     Ok(())
 }

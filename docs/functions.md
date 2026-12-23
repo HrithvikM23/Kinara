@@ -60,7 +60,7 @@ Technical reference for the Rust engine (`src/`), PyTorch HMR IPC bridge (`tools
   - Face: `mp_face_det.onnx` (`896` anchors, with BlazePose head-ROI fallback) -> `mp_face_mesh.onnx` (`478` 3D landmarks + geometric `jawOpen`, `mouthSmile`, `eyeBlinkLeft`, `eyeBlinkRight`, `browInnerUp`).
 
 ### `src/inference/hmr.rs` & `tools/hmr_worker.py`
-- **`HmrModel`**: `Pear` (external `Pixel-Talk/PEAR` CUDA checkout via `KINARA_PEAR_ENGINE_DIR`).
+- **`validate_hmr_model`**: Validates `pear` (external `Pixel-Talk/PEAR` CUDA checkout via `KINARA_PEAR_ENGINE_DIR`).
 - **`setup_hmr_venv`**: Provisions `venv-base` using Python dependencies listed in `Cargo.toml` (`[package.metadata.hmr]`).
 - **`HmrIpcClient`**: Spawns Python worker over binary stdin/stdout (`<IId` request + `KP` binary response containing `root_pos` and `52` local `3x3` rotations), piping worker `stderr` into `kinara::logging`.
 

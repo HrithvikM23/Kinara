@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use crate::export::bvh::export_to_bvh;
 use crate::export::canonical::CanonicalClip;
 use crate::export::fbx::{export_to_fbx_with_options, FbxExportOptions, RestPose};
-use crate::inference::hmr::{fetch_hmr_weights_in, HmrModel};
+use crate::inference::hmr::fetch_hmr_weights_in;
 use crate::inference::mediapipe::FaceMeshTracker;
 use crate::inference::models::{ensure_model, ExecutionBackend, ModelId};
 use crate::inference::{
@@ -648,7 +648,7 @@ impl KinaraApp {
                     }
                 }
                 if p == "hmr" || p == "all" {
-                    fetch_hmr_weights_in(HmrModel::parse(&hmr_model)?, &dir)?;
+                    fetch_hmr_weights_in(&hmr_model, &dir)?;
                     count += 1;
                 }
                 Ok(count)

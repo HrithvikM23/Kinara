@@ -11,24 +11,12 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use crate::skeleton::{MixamoRig, PoseFrame, BONE_COUNT};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HmrModel {
-    Pear,
-}
+const HMR_MODEL: &str = "pear";
 
-impl HmrModel {
-    pub fn parse(s: &str) -> Result<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "pear" => Ok(Self::Pear),
-            other => bail!("Unknown HMR model '{other}'. Expected: pear"),
-        }
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Pear => "pear",
-        }
-    }
+pub fn validate_hmr_model(s: &str) -> Result<()> {
+    let low = s.trim().to_ascii_lowercase();
+    anyhow::ensure!(low == HMR_MODEL, "Unknown HMR model '{low}'. Expected: {HMR_MODEL}");
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -52,12 +40,11 @@ fn resolve_hmr_script() -> Result<std::path::PathBuf> {
 
 fn read_handshake(
     stdout: &mut impl BufRead,
-    model: HmrModel,
     py: &std::ffi::OsStr,
     script: &Path,
 ) -> Result<()> {
     let mut line = String::new();
-    let context = || format!("HMR '{}' via {py:?} ({script:?})", model.as_str());
+    let context = || format!("HMR '{HMR_MODEL}' via {py:?} ({script:?})");
     if stdout
         .read_line(&mut line)
         .with_context(|| format!("Failed waiting for {} startup handshake", context()))?
@@ -92,12 +79,11 @@ fn spawn_stderr_drain(stderr: Option<std::process::ChildStderr>) {
 }
 
 impl HmrIpcClient {
-    pub fn spawn(model: HmrModel, device: &str, self_test: bool) -> Result<Self> {
-        Self::spawn_with_model_dir(model, device, self_test, Path::new("models"))
+    pub fn spawn(device: &str, self_test: bool) -> Result<Self> {
+        Self::spawn_with_model_dir(device, self_test, Path::new("models"))
     }
 
     pub(crate) fn spawn_with_model_dir(
-        model: HmrModel,
         device: &str,
         self_test: bool,
         model_dir: &Path,
@@ -109,7 +95,7 @@ impl HmrIpcClient {
         }
         let mut cmd = Command::new(&py);
         cmd.arg(&script)
-            .args(["--model", model.as_str(), "--device", device])
+            .args(["--model", HMR_MODEL, "--device", device])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -131,7 +117,7 @@ impl HmrIpcClient {
         let mut stdout = BufReader::new(c_ref.stdout.take().context("Missing worker stdout")?);
         spawn_stderr_drain(c_ref.stderr.take());
 
-        read_handshake(&mut stdout, model, &py, &script)?;
+        read_handshake(&mut stdout, &py, &script)?;
 
         Ok(Self {
             child: child.0.take().unwrap(),
@@ -252,17 +238,18 @@ impl Drop for HmrIpcClient {
 }
 
 /// Fetches open-weight PyTorch HMR checkpoints into `models/` using `tools/hmr_worker.py --fetch-hmr`.
-pub fn fetch_hmr_weights(model: HmrModel) -> Result<()> {
+pub fn fetch_hmr_weights(model: &str) -> Result<()> {
     fetch_hmr_weights_in(model, Path::new("models"))
 }
 
-pub fn fetch_hmr_weights_in(model: HmrModel, model_dir: &Path) -> Result<()> {
+pub fn fetch_hmr_weights_in(model: &str, model_dir: &Path) -> Result<()> {
+    validate_hmr_model(model)?;
     let py = find_python_exe();
     let script = resolve_hmr_script()?;
     validate_hmr_environment(&py)?;
     let mut cmd = Command::new(&py);
     cmd.arg(&script)
-        .args(["--model", model.as_str(), "--fetch-hmr"]);
+        .args(["--model", HMR_MODEL, "--fetch-hmr"]);
     if model_dir != Path::new("models") {
         cmd.env("KINARA_HMR_MODEL_DIR", model_dir);
     }
@@ -274,8 +261,7 @@ pub fn fetch_hmr_weights_in(model: HmrModel, model_dir: &Path) -> Result<()> {
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
         bail!(
-            "HMR '{}' checkpoint fetch failed ({}): {}",
-            model.as_str(),
+            "HMR '{HMR_MODEL}' checkpoint fetch failed ({}): {}",
             output.status,
             stderr.trim()
         );
@@ -460,7 +446,7 @@ mod tests {
 
     #[test]
     fn test_hmr_worker_ipc_binary_roundtrip() {
-        let mut client = HmrIpcClient::spawn(HmrModel::Pear, "cpu", true)
+        let mut client = HmrIpcClient::spawn("cpu", true)
             .expect("spawn hmr_worker.py self-test");
         let rig = MixamoRig::default();
         let img = RgbImage::new(64, 64);
@@ -498,7 +484,7 @@ mod tests {
 
     #[test]
     fn unsupported_hmr_model_is_rejected() {
-        let Err(error) = HmrModel::parse("flowhmr") else {
+        let Err(error) = validate_hmr_model("flowhmr") else {
             panic!("unsupported HMR model accepted");
         };
         assert!(error.to_string().contains("Unknown HMR model 'flowhmr'"));

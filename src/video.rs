@@ -1,5 +1,6 @@
 //! Cross-platform video & image ingestion pipeline (direct FFmpeg PPM pipe + native PNG/PPM).
 
+use crate::inference::configure_no_window;
 use anyhow::{anyhow, bail, Context};
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
@@ -351,23 +352,13 @@ pub(crate) fn ffmpeg_path() -> PathBuf {
     PathBuf::from(bin)
 }
 
-fn no_window(cmd: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    #[cfg(not(windows))]
-    let _ = cmd;
-}
-
 fn ensure_ffmpeg() -> anyhow::Result<PathBuf> {
     let bin = ffmpeg_path();
     let mut cmd = Command::new(&bin);
     cmd.arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    no_window(&mut cmd);
+    configure_no_window(&mut cmd);
     let ok = cmd.status().is_ok_and(|s| s.success());
     if !ok {
         bail!(
@@ -395,7 +386,7 @@ pub fn open_image_rgb(path: &Path) -> anyhow::Result<RgbImage> {
         .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "ppm", "pipe:1"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    no_window(&mut cmd);
+    configure_no_window(&mut cmd);
     let out = cmd
         .output()
         .with_context(|| format!("Failed to decode image {path:?} via FFmpeg"))?;
@@ -463,15 +454,6 @@ pub fn is_camera_source(src: &str) -> bool {
         .any(|prefix| src.starts_with(prefix))
 }
 
-#[cfg(windows)]
-fn camera_name(src: &str) -> &str {
-    src.strip_prefix("camera:")
-        .or_else(|| src.strip_prefix("webcam:"))
-        .or_else(|| src.strip_prefix("dshow:"))
-        .unwrap_or(src)
-}
-
-#[cfg(not(windows))]
 fn camera_name(src: &str) -> &str {
     src.strip_prefix("camera:")
         .or_else(|| src.strip_prefix("webcam:"))
@@ -482,7 +464,7 @@ fn camera_name(src: &str) -> &str {
 #[cfg(windows)]
 fn dshow_camera_name(ffmpeg_bin: &Path, index: usize) -> anyhow::Result<String> {
     let mut cmd = Command::new(ffmpeg_bin);
-    no_window(&mut cmd);
+    configure_no_window(&mut cmd);
     let output = cmd
         .args([
             "-hide_banner",
@@ -530,7 +512,7 @@ fn ffprobe_video_fps(ffmpeg_bin: &Path, path: &str) -> Option<f64> {
     } else {
         PathBuf::from(exe)
     });
-    no_window(&mut cmd);
+    configure_no_window(&mut cmd);
     let output = cmd
         .args([
             "-v",
@@ -563,7 +545,7 @@ fn probe_video_fps(ffmpeg_bin: &Path, path: &str) -> Option<f64> {
     }
     let mut cmd = Command::new(ffmpeg_bin);
     cmd.args(["-i", path]);
-    no_window(&mut cmd);
+    configure_no_window(&mut cmd);
     let out = cmd.output().ok()?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     for line in stderr.lines() {
@@ -699,7 +681,7 @@ impl VideoInputSource {
                     .or_else(|| fps_hint.filter(|f| f.is_finite() && *f > 0.0))
             };
             let mut cmd = Command::new(&ffmpeg_bin);
-            no_window(&mut cmd);
+            configure_no_window(&mut cmd);
             cmd.args(["-nostdin", "-hide_banner", "-loglevel", "warning"]);
             if !is_webcam {
                 cmd.arg("-xerror");

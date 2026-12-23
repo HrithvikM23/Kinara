@@ -9,7 +9,7 @@ use anyhow::{bail, Result};
 use crate::video::RgbImage;
 use std::path::PathBuf;
 
-use crate::inference::hmr::{HmrIpcClient, HmrModel};
+use crate::inference::hmr::{validate_hmr_model, HmrIpcClient};
 use crate::inference::mediapipe::{MediaPipePipeline, MediaPipePoseVariant};
 use crate::inference::models::ExecutionBackend;
 use crate::inference::rtmpose::{RtmposePipeline, YoloxVariant};
@@ -26,9 +26,7 @@ pub enum InferenceBackendKind {
         hands: bool,
         face: bool,
     },
-    Hmr {
-        model: HmrModel,
-    },
+    Hmr,
 }
 
 impl InferenceBackendKind {
@@ -41,9 +39,8 @@ impl InferenceBackendKind {
     ) -> Result<Self> {
         let low = backend_str.trim().to_ascii_lowercase();
         if let Some(rest) = low.strip_prefix("hmr:") {
-            return Ok(Self::Hmr {
-                model: HmrModel::parse(rest)?,
-            });
+            validate_hmr_model(rest)?;
+            return Ok(Self::Hmr);
         }
         match low.as_str() {
             "rtmpose" | "rtmpose-wholebody" | "wholebody" | "onnx" => Ok(Self::Rtmpose {
@@ -63,9 +60,10 @@ impl InferenceBackendKind {
                 hands: mp_hand,
                 face: mp_face,
             }),
-            "hmr" => Ok(Self::Hmr {
-                model: HmrModel::parse(hmr_model.unwrap_or("pear"))?,
-            }),
+            "hmr" => {
+                validate_hmr_model(hmr_model.unwrap_or("pear"))?;
+                Ok(Self::Hmr)
+            }
             other => bail!(
                 "Unsupported backend '{other}'. Options: rtmpose, rtmpose-body, mediapipe, hmr[:pear]"
             ),
@@ -117,9 +115,8 @@ impl MotionInferenceSession {
                     *face,
                 )?)))
             }
-            InferenceBackendKind::Hmr { model } => {
+            InferenceBackendKind::Hmr => {
                 Ok(Self::Hmr(HmrIpcClient::spawn_with_model_dir(
-                    *model,
                     hmr_device(opts.execution),
                     false,
                     &opts.model_dir,
