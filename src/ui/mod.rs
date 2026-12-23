@@ -1569,10 +1569,12 @@ impl KinaraApp {
             });
         });
 
-        if self.show_explorer {
+          if self.show_explorer {
             egui::SidePanel::left("kinara_explorer")
+                .resizable(true)
                 .default_width(255.0)
-                .min_width(215.0)
+                .min_width(180.0)
+                .max_width(360.0)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("Explorer").strong().size(13.5).color(pal.ink));
@@ -1904,10 +1906,11 @@ impl KinaraApp {
             }
             self.last_tl_head = head_tl;
         }
-
         egui::CentralPanel::default().show(ctx, |ui| {
             let avail = ui.available_size();
-            let half_w = (avail.x * 0.44 - 8.0).max(160.0);
+            let sep_w = ui.spacing().item_spacing.x;
+            let usable_w = (avail.x - sep_w).max(1.0);
+            let half_w = (usable_w * 0.44).clamp(120.0, (usable_w - 120.0).max(120.0));
             let dragging_file = egui::DragAndDrop::has_payload_of_type::<PathBuf>(ctx);
             let mut dropped_body: Option<String> = None;
             let mut dropped_face: Option<String> = None;
@@ -2045,7 +2048,7 @@ impl KinaraApp {
 
                 ui.separator();
 
-                let right_w = ui.available_width().max(220.0);
+                let right_w = ui.available_width().max(1.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(right_w, avail.y),
                     egui::Layout::top_down(egui::Align::Min),
@@ -2064,7 +2067,7 @@ impl KinaraApp {
                                 };
                             }
                         });
-                        let vp_h = ui.available_height().max(120.0);
+                        let vp_h = ui.available_height().max(1.0);
                         draw_3d_viewport(
                             ui,
                             &mut self.viewport_cam,
