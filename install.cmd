@@ -30,15 +30,28 @@ if exist "%USERPROFILE%\.cargo\bin\cargo.exe" (
 echo   Downloading rustup-init.exe (~12 MB)...
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$req=[Net.HttpWebRequest]::Create('https://win.rustup.rs/x86_64'); $resp=$req.GetResponse(); $tot=$resp.ContentLength; $in=$resp.GetResponseStream(); $fs=[IO.File]::Create('%TEMP%\rustup-init.exe'); $buf=New-Object byte[] 65536; $done=0L; while(($n=$in.Read($buf,0,$buf.Length)) -gt 0){ $fs.Write($buf,0,$n); $done+=$n; if($tot -gt 0){ $pct=[int]($done*100/$tot); Write-Host -NoNewline (\"`r  rustup-init.exe: $([math]::Round($done/1MB,1)) / $([math]::Round($tot/1MB,1)) MB ($pct%%)   \") } }; $fs.Close(); $in.Close(); $resp.Close(); Write-Host ''"
 if not exist "%TEMP%\rustup-init.exe" (
-    echo ERROR: Failed to download rustup-init.exe.
-    pause
-    exit /b 1
+    goto :rust_missing
 )
 echo   Running Rustup installer...
 "%TEMP%\rustup-init.exe" -y --default-toolchain stable
 set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 
 :rust_ready
+where cargo >nul 2>&1
+if not errorlevel 1 goto :cargo_ok
+
+:rust_missing
+echo.
+echo ERROR: Rust/Cargo is not installed and automatic setup could not complete.
+echo Here's what you can do:
+echo   1. Install Rust from https://rustup.rs/ (or run: winget install Rustlang.Rustup)
+echo   2. Install Visual Studio C++ Build Tools: https://visualstudio.microsoft.com/visual-cpp-build-tools/
+echo   3. Open a new terminal and re-run install.cmd
+pause
+endlocal
+exit /b 1
+
+:cargo_ok
 
 :: 2. Build Kinara release binary (UI + CLI + DirectML)
 echo.
@@ -121,6 +134,21 @@ where python >nul 2>&1
 if errorlevel 1 (
     echo   Python not found on PATH; attempting winget install Python.Python.3.11...
     where winget >nul 2>&1 && winget install --id Python.Python.3.11 -e --accept-package-agreements --accept-source-agreements
+    for /d %%P in ("%LocalAppData%\Programs\Python\Python3*") do (
+        if exist "%%~fP\python.exe" set "PATH=%%~fP;%%~fP\Scripts;%PATH%"
+    )
+)
+where python >nul 2>&1
+if errorlevel 1 (
+    echo.
+    echo Python is not installed ^(or not on PATH^).
+    echo Here's what you can do:
+    echo   1. Install Python 3.10+ from https://www.python.org/downloads/ ^(check "Add Python to PATH"^)
+    echo      or run: winget install Python.Python.3.11
+    echo   2. Open a new terminal and run: dist\kinara.exe setup-hmr
+    echo   3. Or set KINARA_PYTHON to your Python executable before launching Kinara.
+    echo Native ONNX backends ^(RTMPose / MediaPipe^) still work without Python.
+    goto :hmr_done
 )
 echo [5/5] Provisioning venv-base via kinara setup-hmr...
 "dist\kinara.exe" setup-hmr --venv "venv-base"
