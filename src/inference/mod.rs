@@ -67,7 +67,7 @@ impl InferenceBackendKind {
                 model: HmrModel::parse(hmr_model.unwrap_or("pear"))?,
             }),
             other => bail!(
-                "Unsupported backend '{other}'. Options: rtmpose, rtmpose-body, mediapipe, hmr[:pear|exmr|flowhmr|gvhmr|gemx|prompthmr]"
+                "Unsupported backend '{other}'. Options: rtmpose, rtmpose-body, mediapipe, hmr[:pear]"
             ),
         }
     }
@@ -156,6 +156,29 @@ impl MotionInferenceSession {
             Self::Hmr(h) => Ok(vec![(1, h.infer_frame(img, rig, frame_index, timestamp)?)]),
         }
     }
+}
+
+pub(crate) fn configure_no_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+pub fn resolve_bundled_path(rel: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(rel);
+    if p.exists() {
+        return Some(p);
+    }
+    let exe = std::env::current_exe().ok()?;
+    exe.ancestors()
+        .skip(1)
+        .take(3)
+        .map(|base| base.join(rel))
+        .find(|cand| cand.exists())
 }
 
 #[cfg(test)]

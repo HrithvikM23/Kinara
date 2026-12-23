@@ -288,12 +288,6 @@ class PearRunner:
         # dedicated process; the checkpoint, detector and video paths are absolute.
         os.chdir(engine_dir)
         sys.path.insert(0, str(engine_dir))
-        # Fall back to the bundled pure-Python pytorch3d.transforms subset if full
-        # pytorch3d is not installed in the active environment (never shadow real pytorch3d).
-        if importlib.util.find_spec("pytorch3d") is None:
-            pear_pkgs = TOOLS_DIR / "pear_packages"
-            if pear_pkgs.is_dir():
-                sys.path.append(str(pear_pkgs))
         from models.pipeline.ehm_pipeline import Ehm_Pipeline
 
         cfg = OmegaConf.load(engine_dir / "configs" / "infer.yaml")

@@ -14,36 +14,19 @@ use crate::skeleton::{MixamoRig, PoseFrame, BONE_COUNT};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HmrModel {
     Pear,
-    Exmr,
-    FlowHmr,
-    Gvhmr,
-    Gemx,
-    PromptHmr,
 }
 
 impl HmrModel {
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "pear" => Ok(Self::Pear),
-            "exmr" => Ok(Self::Exmr),
-            "flowhmr" | "flow" => Ok(Self::FlowHmr),
-            "gvhmr" => Ok(Self::Gvhmr),
-            "gemx" | "gem-x" => Ok(Self::Gemx),
-            "prompthmr" | "prompt" => Ok(Self::PromptHmr),
-            other => bail!(
-                "Unknown HMR model '{other}'. Expected: pear, exmr, flowhmr, gvhmr, gemx, prompthmr"
-            ),
+            other => bail!("Unknown HMR model '{other}'. Expected: pear"),
         }
     }
 
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Pear => "pear",
-            Self::Exmr => "exmr",
-            Self::FlowHmr => "flowhmr",
-            Self::Gvhmr => "gvhmr",
-            Self::Gemx => "gemx",
-            Self::PromptHmr => "prompthmr",
         }
     }
 }
@@ -61,31 +44,10 @@ pub struct HmrIpcClient {
     stdout: BufReader<ChildStdout>,
 }
 
-fn configure_no_window(cmd: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    #[cfg(not(windows))]
-    let _ = cmd;
-}
-
 fn resolve_hmr_script() -> Result<std::path::PathBuf> {
-    let rel = Path::new("tools/hmr_worker.py");
-    if rel.is_file() {
-        return Ok(rel.to_path_buf());
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        // Also search the repository root for binaries in target/debug or target/release.
-        for base in exe.ancestors().skip(1).take(3) {
-            let candidate = base.join(rel);
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-    bail!("HMR IPC worker script missing: expected tools/hmr_worker.py in the working directory or next to the Kinara installation")
+    super::resolve_bundled_path("tools/hmr_worker.py")
+        .filter(|p| p.is_file())
+        .context("HMR IPC worker script missing: expected tools/hmr_worker.py in the working directory or next to the Kinara installation")
 }
 
 fn read_handshake(
@@ -142,7 +104,7 @@ impl HmrIpcClient {
     ) -> Result<Self> {
         let py = find_python_exe();
         let script = resolve_hmr_script()?;
-        if !self_test && model == HmrModel::Pear {
+        if !self_test {
             validate_hmr_environment(&py)?;
         }
         let mut cmd = Command::new(&py);
@@ -157,7 +119,7 @@ impl HmrIpcClient {
         if self_test {
             cmd.arg("--protocol-self-test");
         }
-        configure_no_window(&mut cmd);
+        super::configure_no_window(&mut cmd);
         let mut child = ChildGuard(Some(cmd.spawn().with_context(|| {
             format!("Failed to launch HMR via {py:?}; set KINARA_PYTHON to the Python interpreter in your HMR environment")
         })?));
@@ -272,60 +234,6 @@ fn parse_kp_record(buf: &[u8], rig: &MixamoRig, frame_index: usize) -> Result<Po
     })
 }
 
-/// Runs sequence-level HMR inference over an entire video clip via `tools/hmr_worker.py --batch-video`.
-pub fn infer_video_batch(
-    model: HmrModel,
-    device: &str,
-    video_path: &Path,
-    rig: &MixamoRig,
-) -> Result<Vec<PoseFrame>> {
-    let py = find_python_exe();
-    let script = resolve_hmr_script()?;
-    if model == HmrModel::Pear {
-        validate_hmr_environment(&py)?;
-    }
-    let mut cmd = Command::new(&py);
-    cmd.arg(&script)
-        .args([
-            "--model",
-            model.as_str(),
-            "--device",
-            device,
-            "--batch-video",
-        ])
-        .arg(video_path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    configure_no_window(&mut cmd);
-    let mut child =
-        ChildGuard(Some(cmd.spawn().with_context(|| {
-            format!("Failed to spawn batch HMR worker via {py:?}")
-        })?));
-    let c_ref = child.0.as_mut().unwrap();
-    let mut stdout = BufReader::new(c_ref.stdout.take().context("Missing worker stdout")?);
-    spawn_stderr_drain(c_ref.stderr.take());
-    read_handshake(&mut stdout, model, &py, &script)?;
-    let mut frames = Vec::new();
-    let mut buf = [0u8; KP_RECORD_BYTES];
-    let mut idx = 0usize;
-    loop {
-        match stdout.read_exact(&mut buf[..1]) {
-            Ok(()) => {
-                stdout.read_exact(&mut buf[1..])?;
-                frames.push(parse_kp_record(&buf, rig, idx)?);
-                idx += 1;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    let status = child.0.take().unwrap().wait()?;
-    if !status.success() {
-        bail!("Batch HMR worker exited with status {status}");
-    }
-    Ok(frames)
-}
-
 struct ChildGuard(Option<Child>);
 impl Drop for ChildGuard {
     fn drop(&mut self) {
@@ -351,16 +259,14 @@ pub fn fetch_hmr_weights(model: HmrModel) -> Result<()> {
 pub fn fetch_hmr_weights_in(model: HmrModel, model_dir: &Path) -> Result<()> {
     let py = find_python_exe();
     let script = resolve_hmr_script()?;
-    if model == HmrModel::Pear {
-        validate_hmr_environment(&py)?;
-    }
+    validate_hmr_environment(&py)?;
     let mut cmd = Command::new(&py);
     cmd.arg(&script)
         .args(["--model", model.as_str(), "--fetch-hmr"]);
     if model_dir != Path::new("models") {
         cmd.env("KINARA_HMR_MODEL_DIR", model_dir);
     }
-    configure_no_window(&mut cmd);
+    super::configure_no_window(&mut cmd);
     let output = cmd.output().with_context(|| {
         format!("Failed to invoke {py:?} for HMR asset download; check KINARA_PYTHON")
     })?;
@@ -385,7 +291,7 @@ pub fn validate_hmr_environment(py: &std::ffi::OsStr) -> Result<()> {
         "-c",
         "import numpy, torch, torchvision, cv2, omegaconf, yaml, safetensors, ultralytics",
     ]);
-    configure_no_window(&mut cmd);
+    super::configure_no_window(&mut cmd);
     let out = cmd.output().with_context(|| {
         format!(
             "Failed to launch Python interpreter {py:?}; run `kinara setup-hmr` or set KINARA_PYTHON"
@@ -401,31 +307,17 @@ pub fn validate_hmr_environment(py: &std::ffi::OsStr) -> Result<()> {
     Ok(())
 }
 
-fn resolve_requirements_hmr() -> Result<std::path::PathBuf> {
-    let rel = Path::new("requirements-hmr.txt");
-    if rel.is_file() {
-        return Ok(rel.to_path_buf());
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for base in exe.ancestors().skip(1).take(3) {
-            let candidate = base.join(rel);
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-    bail!("requirements-hmr.txt not found in the working directory or next to the Kinara installation")
-}
-
 fn has_nvidia_gpu() -> bool {
     let mut cmd = Command::new("nvidia-smi");
-    configure_no_window(&mut cmd);
+    super::configure_no_window(&mut cmd);
     cmd.output().is_ok_and(|o| o.status.success())
 }
 
 /// Creates a `venv-base` virtual environment and installs `requirements-hmr.txt`.
 pub fn setup_hmr_venv(venv_dir: &Path, cuda: Option<&str>) -> Result<()> {
-    let req = resolve_requirements_hmr()?;
+    let req = super::resolve_bundled_path("requirements-hmr.txt")
+        .filter(|p| p.is_file())
+        .context("requirements-hmr.txt not found in the working directory or next to the Kinara installation")?;
     if !venv_dir.exists() {
         let base_py = std::env::var_os("KINARA_PYTHON").unwrap_or_else(|| "python".into());
         crate::logging::info("hmr_setup", &format!("Creating virtual environment at {venv_dir:?}..."));
@@ -586,10 +478,10 @@ mod tests {
     }
 
     #[test]
-    fn unfinished_sequence_backend_fails_at_startup() {
-        let Err(error) = HmrIpcClient::spawn(HmrModel::FlowHmr, "cpu", false) else {
-            panic!("unfinished sequence backend reported successful startup");
+    fn unsupported_hmr_model_is_rejected() {
+        let Err(error) = HmrModel::parse("flowhmr") else {
+            panic!("unsupported HMR model accepted");
         };
-        assert!(error.to_string().contains("'flowhmr' is not implemented"));
+        assert!(error.to_string().contains("Unknown HMR model 'flowhmr'"));
     }
 }

@@ -220,16 +220,6 @@ fn find_onnx_in_dir(dir: &Path) -> Option<PathBuf> {
     fallback
 }
 
-fn configure_no_window(cmd: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    #[cfg(not(windows))]
-    let _ = cmd;
-}
-
 struct DownloadDir(PathBuf);
 
 impl DownloadDir {
@@ -335,7 +325,7 @@ pub fn ensure_model(model_dir: &Path, id: ModelId) -> Result<PathBuf> {
     ])
     .arg(&downloaded)
     .arg(spec.url);
-    configure_no_window(&mut cmd);
+    super::configure_no_window(&mut cmd);
     let status = cmd
         .status()
         .with_context(|| format!("Failed to launch {curl} for {}", spec.url))?;
@@ -351,7 +341,7 @@ pub fn ensure_model(model_dir: &Path, id: ModelId) -> Result<PathBuf> {
         let status = if cfg!(windows) {
             let mut tar = Command::new("tar");
             tar.arg("-xf").arg(&downloaded).arg("-C").arg(&extract_dir);
-            configure_no_window(&mut tar);
+            super::configure_no_window(&mut tar);
             tar.status()
                 .context("Failed to launch tar to extract ONNX archive")?
         } else {

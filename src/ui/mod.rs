@@ -1,10 +1,8 @@
 //! Native desktop studio UI and live 3D skeleton viewport (`kinara ui`).
 
-pub mod antigravity;
 pub mod mannequin;
 pub mod timeline;
 pub mod viewport3d;
-pub mod wave_effect;
 
 pub(crate) const ACCENT_PURPLE: egui::Color32 = egui::Color32::from_rgb(168, 85, 247);
 pub(crate) const ACCENT_PURPLE_SOFT: egui::Color32 = egui::Color32::from_rgb(192, 132, 252);
@@ -26,23 +24,16 @@ use crate::export::fbx::{export_to_fbx_with_options, FbxExportOptions, RestPose}
 use crate::inference::hmr::{fetch_hmr_weights_in, HmrModel};
 use crate::inference::mediapipe::FaceMeshTracker;
 use crate::inference::models::{ensure_model, ExecutionBackend, ModelId};
-use crate::inference::{InferenceBackendKind, InferenceOptions, MotionInferenceSession};
+use crate::inference::{
+    resolve_bundled_path, InferenceBackendKind, InferenceOptions, MotionInferenceSession,
+};
 use crate::network::{BlenderStreamServer, BLENDER_STREAM_PORT};
-use crate::skeleton::{MixamoRig, PoseFrame, BONE_COUNT};
+use crate::skeleton::{MixamoRig, PoseFrame};
 use crate::solver::{apply_face_bones_from_blendshapes, LiveFootLock, PoseTemporalFilter};
 use crate::video::{is_camera_source, VideoInputSource};
-use antigravity::{AntigravityConfig, AntigravityEffect, ColorMode, ParticleShape};
 use mannequin::MannequinMesh;
 use timeline::{draw_timeline, ClipTarget, TimelineState};
 use viewport3d::{draw_3d_viewport, ViewportCamera};
-use wave_effect::{WaveFieldConfig, WaveFieldEffect};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BackgroundEffect {
-    Antigravity,
-    WaveGlow,
-    Off,
-}
 
 #[derive(Default)]
 struct UiSharedState {
@@ -97,60 +88,28 @@ pub struct KinaraApp {
     face_tex: Option<egui::TextureHandle>,
     viewport_cam: ViewportCamera,
     timeline: TimelineState,
-    header_wave: WaveFieldEffect,
-    controls_wave: WaveFieldEffect,
-    timeline_wave: WaveFieldEffect,
-    terminal_wave: WaveFieldEffect,
-    header_antigravity: AntigravityEffect,
-    controls_antigravity: AntigravityEffect,
-    timeline_antigravity: AntigravityEffect,
-    terminal_antigravity: AntigravityEffect,
-    feed_antigravity: AntigravityEffect,
-    bg_effect: BackgroundEffect,
-    antigravity_shape: ParticleShape,
-    antigravity_color_mode: ColorMode,
     latest_capture_sec: f64,
     show_controls: bool,
     show_timeline: bool,
-    show_terminal: bool,
     show_logs: bool,
     log_level_filter: usize,
     log_export_path: String,
-    terminal_input: String,
     theme_applied: bool,
 }
 
 fn resolve_model_dir(path: &str) -> PathBuf {
     if path == "models" {
-        resolve_studio_path(path)
+        resolve_bundled_path(path).unwrap_or_else(|| PathBuf::from(path))
     } else {
         PathBuf::from(path)
     }
 }
 
-fn resolve_studio_path(rel: &str) -> PathBuf {
-    let p = PathBuf::from(rel);
-    if p.exists() {
-        return p;
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for base in [exe.parent(), exe.parent().and_then(|d| d.parent())]
-            .into_iter()
-            .flatten()
-        {
-            let cand = base.join(rel);
-            if cand.exists() {
-                return cand;
-            }
-        }
-    }
-    p
-}
-
 impl Default for KinaraApp {
     fn default() -> Self {
         let rig = MixamoRig::default();
-        let dummy_path = resolve_studio_path("assets/dummy.fbx");
+        let dummy_path =
+            resolve_bundled_path("assets/dummy.fbx").unwrap_or_else(|| PathBuf::from("assets/dummy.fbx"));
         let mannequin = MannequinMesh::load_from_fbx(&dummy_path, &rig);
         let mut logs = vec!["[Kinara] Studio initialized.".to_string()];
         if mannequin.is_none() {
@@ -195,52 +154,15 @@ impl Default for KinaraApp {
             face_tex: None,
             viewport_cam: ViewportCamera::default(),
             timeline: TimelineState::default(),
-            header_wave: WaveFieldEffect::new(),
-            controls_wave: WaveFieldEffect::new(),
-            timeline_wave: WaveFieldEffect::new(),
-            terminal_wave: WaveFieldEffect::new(),
-            header_antigravity: AntigravityEffect::new(),
-            controls_antigravity: AntigravityEffect::new(),
-            timeline_antigravity: AntigravityEffect::new(),
-            terminal_antigravity: AntigravityEffect::new(),
-            feed_antigravity: AntigravityEffect::new(),
-            bg_effect: BackgroundEffect::Antigravity,
-            antigravity_shape: ParticleShape::Capsule,
-            antigravity_color_mode: ColorMode::Conic,
             latest_capture_sec: 0.0,
             show_controls: true,
             show_timeline: true,
-            show_terminal: false,
             show_logs: false,
             log_level_filter: 0,
             log_export_path: "logs/kinara.log".to_string(),
-            terminal_input: String::new(),
             theme_applied: false,
         }
     }
-}
-
-fn split_shell_args(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    for ch in raw.chars() {
-        match quote {
-            Some(q) if ch == q => quote = None,
-            Some(_) => cur.push(ch),
-            None if ch == '"' || ch == '\'' => quote = Some(ch),
-            None if ch.is_whitespace() => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            None => cur.push(ch),
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
 }
 
 fn sanitized_fps(fps: f64) -> f64 {
@@ -249,53 +171,6 @@ fn sanitized_fps(fps: f64) -> f64 {
     } else {
         30.0
     }
-}
-
-#[derive(clap::Parser, Default)]
-#[command(no_binary_name = true)]
-struct TerminalFlags {
-    #[arg(short, long)]
-    input: Option<String>,
-    #[arg(long)]
-    face_input: Option<String>,
-    #[arg(short, long)]
-    output: Option<String>,
-    #[arg(long)]
-    fps: Option<f64>,
-    #[arg(long)]
-    backend: Option<String>,
-    #[arg(long)]
-    mediapipe_pose: Option<String>,
-    #[arg(long)]
-    no_mediapipe_hand: bool,
-    #[arg(long)]
-    mediapipe_face: bool,
-    #[arg(long)]
-    hmr_model: Option<String>,
-    #[arg(long)]
-    device: Option<String>,
-    #[arg(long)]
-    model_dir: Option<String>,
-    #[arg(long)]
-    filter_strength: Option<f64>,
-    #[arg(long)]
-    max_people: Option<usize>,
-    #[arg(long)]
-    no_body_ik: bool,
-    #[arg(long)]
-    no_hand_ik: bool,
-    #[arg(long)]
-    no_foot_lock: bool,
-    #[arg(long)]
-    port: Option<u16>,
-    #[arg(long)]
-    hold: bool,
-    #[arg(long)]
-    rest_pose: Option<String>,
-    #[arg(long)]
-    prepend_tpose: bool,
-    #[arg(long)]
-    preset: Option<String>,
 }
 
 impl KinaraApp {
@@ -759,153 +634,6 @@ impl KinaraApp {
             }
         });
     }
-
-    fn run_terminal_command(&mut self, raw: &str) {
-        let tokens = split_shell_args(raw);
-        if tokens.is_empty() {
-            return;
-        }
-        let cmd = tokens[0].to_ascii_lowercase();
-        let flag_start = if matches!(cmd.as_str(), "process" | "stream" | "set" | "fetch-models") {
-            1
-        } else {
-            0
-        };
-        let mut start_after = matches!(cmd.as_str(), "process" | "stream" | "start");
-        if cmd == "stream" {
-            self.stream_blender = true;
-        }
-
-        if let Ok(f) = <TerminalFlags as clap::Parser>::try_parse_from(&tokens[flag_start..]) {
-            if let Some(v) = f.input {
-                self.input_source = v;
-            }
-            if let Some(v) = f.face_input {
-                self.face_input_source = v;
-            }
-            if let Some(v) = f.output {
-                self.export_path = v;
-            }
-            if let Some(v) = f.fps {
-                self.fps = v.max(1.0);
-            }
-            if let Some(v) = f.backend {
-                self.backend = v;
-            }
-            if let Some(v) = f.mediapipe_pose {
-                self.mp_pose = v;
-            }
-            if f.no_mediapipe_hand {
-                self.mp_hand = false;
-            }
-            if f.mediapipe_face {
-                self.mp_face = true;
-            }
-            if let Some(v) = f.hmr_model {
-                self.hmr_model = v;
-            }
-            if let Some(v) = f.device {
-                self.device = v;
-            }
-            if let Some(v) = f.model_dir {
-                self.model_dir = v;
-            }
-            if let Some(v) = f.filter_strength {
-                self.filter_strength = v.clamp(1.0, 100.0);
-            }
-            if let Some(v) = f.max_people {
-                self.max_people = v.clamp(1, 16);
-            }
-            if f.no_body_ik {
-                self.body_ik = false;
-            }
-            if f.no_hand_ik {
-                self.hand_ik = false;
-            }
-            if f.no_foot_lock {
-                self.foot_lock = false;
-            }
-            if let Some(v) = f.port {
-                self.stream_port = v;
-            }
-            if f.hold {
-                self.hold_stream = true;
-            }
-            if let Some(v) = f.rest_pose {
-                self.rest_pose = v;
-            }
-            if f.prepend_tpose {
-                self.prepend_tpose = true;
-            }
-            if let Some(v) = f.preset {
-                self.fetch_preset = v;
-            }
-        }
-
-        match cmd.as_str() {
-            "help" => {
-                self.shared.lock().unwrap().logs.push(
-                    "[CLI] Commands: process | stream | set | fetch-models | export | info | start | pause | resume | stop | kill | clear\n  Flags: --input --face-input --output --fps --backend --mediapipe-pose --no-mediapipe-hand --mediapipe-face --hmr-model --device --model-dir --filter-strength --max-people --no-body-ik --no-hand-ik --no-foot-lock --port --hold --rest-pose --prepend-tpose".to_string()
-                );
-                start_after = false;
-            }
-            "info" => {
-                self.shared.lock().unwrap().logs.push(format!(
-                    "[Info] Bones: {BONE_COUNT} | Scale: {:.3} | Backend: {} | Device: {} | FPS: {} | Rest: {}",
-                    self.rig.scale, self.backend, self.device, self.fps, self.rest_pose
-                ));
-                start_after = false;
-            }
-            "fetch-models" => {
-                self.fetch_models_bg(self.fetch_preset.clone());
-                start_after = false;
-            }
-            "export" => {
-                let msg = self.export_recorded();
-                self.shared
-                    .lock()
-                    .unwrap()
-                    .logs
-                    .push(format!("[Export] {msg}"));
-                start_after = false;
-            }
-            "pause" => {
-                self.pause_flag.store(true, Ordering::SeqCst);
-                let mut st = self.shared.lock().unwrap();
-                st.paused = true;
-                st.status = "Paused".to_string();
-                start_after = false;
-            }
-            "resume" => {
-                self.pause_flag.store(false, Ordering::SeqCst);
-                self.shared.lock().unwrap().paused = false;
-                start_after = false;
-            }
-            "stop" => {
-                self.stop_state.store(1, Ordering::SeqCst);
-                start_after = false;
-            }
-            "kill" => {
-                self.kill_all();
-                start_after = false;
-            }
-            "clear" => {
-                self.shared.lock().unwrap().logs.clear();
-                start_after = false;
-            }
-            "process" | "stream" | "set" | "start" => {}
-            other => {
-                self.shared.lock().unwrap().logs.push(format!(
-                    "[CLI] Unknown command '{other}'. Type 'help' for commands."
-                ));
-                start_after = false;
-            }
-        }
-
-        if start_after {
-            self.start_worker();
-        }
-    }
 }
 
 fn update_texture(
@@ -924,63 +652,6 @@ fn update_texture(
         } else {
             *slot = Some(ctx.load_texture(name, color_img, egui::TextureOptions::LINEAR));
         }
-    }
-}
-
-struct PanelEffectTargets<'a> {
-    wave: &'a mut WaveFieldEffect,
-    antigravity: &'a mut AntigravityEffect,
-    wave_opacity: f32,
-    antigravity_opacity: f32,
-    particle_count: usize,
-    full_height: bool,
-}
-
-fn finish_panel_effect(
-    ui: &egui::Ui,
-    slot: egui::layers::ShapeIdx,
-    bg_effect: BackgroundEffect,
-    shape: ParticleShape,
-    color_mode: ColorMode,
-    targets: PanelEffectTargets<'_>,
-) {
-    if bg_effect == BackgroundEffect::Off {
-        return;
-    }
-    let min_r = ui.min_rect();
-    let max_r = ui.max_rect();
-    let rect = egui::Rect::from_min_max(
-        min_r.min,
-        egui::pos2(
-            max_r.max.x.max(min_r.max.x),
-            if targets.full_height {
-                max_r.max.y.max(min_r.max.y)
-            } else {
-                min_r.max.y
-            },
-        ),
-    )
-    .expand2(egui::vec2(8.0, 4.0))
-    .intersect(ui.clip_rect());
-
-    let built = match bg_effect {
-        BackgroundEffect::Antigravity => {
-            let cfg = AntigravityConfig::kinara_panel(
-                targets.antigravity_opacity,
-                targets.particle_count,
-                shape,
-                color_mode,
-            );
-            targets.antigravity.build_shape(ui, rect, &cfg)
-        }
-        BackgroundEffect::WaveGlow => {
-            let cfg = WaveFieldConfig::kinara_purple_swell(targets.wave_opacity);
-            targets.wave.build_shape(ui, rect, &cfg)
-        }
-        BackgroundEffect::Off => None,
-    };
-    if let Some(built_shape) = built {
-        ui.painter().set(slot, built_shape);
     }
 }
 
@@ -1135,7 +806,6 @@ impl KinaraApp {
         }
 
         egui::TopBottomPanel::top("kinara_header").show(ctx, |ui| {
-            let header_slot = ui.painter().add(egui::Shape::Noop);
             egui::menu::bar(ui, |ui| {
                 egui::Frame::new()
                     .fill(egui::Color32::from_rgb(26, 24, 62))
@@ -1177,38 +847,9 @@ impl KinaraApp {
                 ui.menu_button("View", |ui| {
                     ui.checkbox(&mut self.show_controls, "Controls Panel");
                     ui.checkbox(&mut self.show_timeline, "Video Timeline");
-                    ui.checkbox(&mut self.show_terminal, "Terminal");
+                    ui.checkbox(&mut self.show_logs, "Logs Window");
                     ui.separator();
                     ui.checkbox(&mut self.viewport_cam.show_bones, "3D Skeleton Overlay");
-                    ui.menu_button("Background Effect", |ui| {
-                        ui.radio_value(
-                            &mut self.bg_effect,
-                            BackgroundEffect::Antigravity,
-                            "Antigravity (Particles)",
-                        );
-                        ui.radio_value(
-                            &mut self.bg_effect,
-                            BackgroundEffect::WaveGlow,
-                            "Wave Glow (MicroSlats)",
-                        );
-                        ui.radio_value(&mut self.bg_effect, BackgroundEffect::Off, "Off");
-                        if self.bg_effect == BackgroundEffect::Antigravity {
-                            ui.separator();
-                            ui.label(egui::RichText::new("Particle Shape").small().strong());
-                            for shape in ParticleShape::ALL {
-                                ui.radio_value(&mut self.antigravity_shape, shape, shape.label());
-                            }
-                            ui.separator();
-                            ui.label(egui::RichText::new("Color Mode").small().strong());
-                            for mode in ColorMode::ALL {
-                                ui.radio_value(
-                                    &mut self.antigravity_color_mode,
-                                    mode,
-                                    mode.label(),
-                                );
-                            }
-                        }
-                    });
                     if ui.button("Reset 3D Camera").clicked() {
                         self.viewport_cam = ViewportCamera {
                             show_bones: self.viewport_cam.show_bones,
@@ -1217,7 +858,8 @@ impl KinaraApp {
                         ui.close_menu();
                     }
                     if ui.button("Reload Mannequin").clicked() {
-                        let dummy_path = resolve_studio_path("assets/dummy.fbx");
+                        let dummy_path = resolve_bundled_path("assets/dummy.fbx")
+                            .unwrap_or_else(|| PathBuf::from("assets/dummy.fbx"));
                         self.mannequin = MannequinMesh::load_from_fbx(&dummy_path, &self.rig);
                         if let Ok(mut st) = self.shared.lock() {
                             st.logs.push(if self.mannequin.is_some() {
@@ -1226,23 +868,6 @@ impl KinaraApp {
                                 "[Kinara] Failed to reload assets/dummy.fbx.".to_string()
                             });
                         }
-                        ui.close_menu();
-                    }
-                });
-
-                ui.menu_button("Terminal", |ui| {
-                    let label = if self.show_terminal {
-                        "Hide Terminal"
-                    } else {
-                        "Open Terminal"
-                    };
-                    if ui.button(label).clicked() {
-                        self.show_terminal = !self.show_terminal;
-                        ui.close_menu();
-                    }
-                    if ui.button("Clear Logs").clicked() {
-                        self.shared.lock().unwrap().logs.clear();
-                        crate::logging::clear();
                         ui.close_menu();
                     }
                 });
@@ -1336,26 +961,10 @@ impl KinaraApp {
                         });
                 });
             });
-            finish_panel_effect(
-                ui,
-                header_slot,
-                self.bg_effect,
-                self.antigravity_shape,
-                self.antigravity_color_mode,
-                PanelEffectTargets {
-                    wave: &mut self.header_wave,
-                    antigravity: &mut self.header_antigravity,
-                    wave_opacity: 0.38,
-                    antigravity_opacity: 0.55,
-                    particle_count: 140,
-                    full_height: false,
-                },
-            );
         });
 
         if self.show_controls {
             egui::SidePanel::left("kinara_controls").min_width(280.0).show(ctx, |ui| {
-            let controls_slot = ui.painter().add(egui::Shape::Noop);
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.label(egui::RichText::new("CAPTURE SOURCES").small().strong().color(ACCENT_PURPLE_SOFT));
                 ui.add_enabled_ui(!running, |ui| {
@@ -1530,21 +1139,6 @@ impl KinaraApp {
                     }
                 }
             });
-            finish_panel_effect(
-                ui,
-                controls_slot,
-                self.bg_effect,
-                self.antigravity_shape,
-                self.antigravity_color_mode,
-                PanelEffectTargets {
-                    wave: &mut self.controls_wave,
-                    antigravity: &mut self.controls_antigravity,
-                    wave_opacity: 0.34,
-                    antigravity_opacity: 0.52,
-                    particle_count: 360,
-                    full_height: true,
-                },
-            );
             });
         }
 
@@ -1552,82 +1146,12 @@ impl KinaraApp {
             self.draw_logs_window(ctx);
         }
 
-        if self.show_terminal {
-            egui::TopBottomPanel::bottom("kinara_terminal")
-                .resizable(true)
-                .min_height(110.0)
-                .show(ctx, |ui| {
-                    let terminal_slot = ui.painter().add(egui::Shape::Noop);
-                    ui.horizontal(|ui| {
-                        ui.strong("TERMINAL");
-                        if ui.small_button("Clear").clicked() {
-                            self.shared.lock().unwrap().logs.clear();
-                        }
-                        if ui.small_button("Close").clicked() {
-                            self.show_terminal = false;
-                        }
-                    });
-                    let logs = self.shared.lock().unwrap().logs.clone();
-                    egui::ScrollArea::vertical()
-                        .max_height(80.0)
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            for line in &logs {
-                                ui.monospace(egui::RichText::new(line).size(11.5));
-                            }
-                        });
-                    ui.horizontal(|ui| {
-                        ui.monospace(">");
-                        let resp = ui.text_edit_singleline(&mut self.terminal_input);
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            let cmd = self.terminal_input.trim().to_string();
-                            self.terminal_input.clear();
-                            if !cmd.is_empty() {
-                                self.shared.lock().unwrap().logs.push(format!("> {cmd}"));
-                                self.run_terminal_command(&cmd);
-                            }
-                        }
-                    });
-                    finish_panel_effect(
-                        ui,
-                        terminal_slot,
-                        self.bg_effect,
-                        self.antigravity_shape,
-                        self.antigravity_color_mode,
-                        PanelEffectTargets {
-                            wave: &mut self.terminal_wave,
-                            antigravity: &mut self.terminal_antigravity,
-                            wave_opacity: 0.32,
-                            antigravity_opacity: 0.48,
-                            particle_count: 200,
-                            full_height: false,
-                        },
-                    );
-                });
-        }
-
         if self.show_timeline {
             egui::TopBottomPanel::bottom("kinara_timeline")
                 .resizable(true)
                 .min_height(145.0)
                 .show(ctx, |ui| {
-                    let timeline_slot = ui.painter().add(egui::Shape::Noop);
                     draw_timeline(ui, &mut self.timeline);
-                    finish_panel_effect(
-                        ui,
-                        timeline_slot,
-                        self.bg_effect,
-                        self.antigravity_shape,
-                        self.antigravity_color_mode,
-                        PanelEffectTargets {
-                            wave: &mut self.timeline_wave,
-                            antigravity: &mut self.timeline_antigravity,
-                            wave_opacity: 0.42,
-                            antigravity_opacity: 0.62,
-                            particle_count: 380,
-                            full_height: true,
-                        },
-                    );
                 });
         }
 
@@ -1673,16 +1197,6 @@ impl KinaraApp {
                                 ui.allocate_exact_size(box_size, egui::Sense::hover());
                             let painter = ui.painter_at(rect);
                             painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(8, 15, 30));
-                            if self.bg_effect == BackgroundEffect::Antigravity {
-                                let cfg = AntigravityConfig::kinara_panel(
-                                    0.85,
-                                    450,
-                                    self.antigravity_shape,
-                                    self.antigravity_color_mode,
-                                );
-                                self.feed_antigravity
-                                    .draw(ui, &painter, rect, &cfg, None);
-                            }
                             painter.rect_stroke(
                                 rect,
                                 8.0,
@@ -1885,47 +1399,5 @@ mod tests {
             style.visuals.widgets.inactive.corner_radius,
             egui::CornerRadius::same(12)
         );
-    }
-
-    #[test]
-    fn antigravity_background_renders_all_panels_within_bounds() {
-        let ctx = egui::Context::default();
-        let mut app = KinaraApp {
-            show_terminal: true,
-            ..Default::default()
-        };
-        let raw = || egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1240.0, 740.0),
-            )),
-            ..Default::default()
-        };
-        let mut used = egui::Rect::NOTHING;
-        for _ in 0..2 {
-            let _ = ctx.run(raw(), |ctx| {
-                app.render_ui(ctx);
-                used = ctx.used_rect();
-            });
-        }
-        assert!(
-            used.is_finite() && used.min.x >= -0.5 && used.max.x <= 1240.5,
-            "Antigravity UI overflowed window bounds: {used:?}"
-        );
-        assert!(app
-            .feed_antigravity
-            .build_shape(
-                &egui::Ui::new(
-                    ctx.clone(),
-                    egui::Id::new("probe"),
-                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(300.0, 200.0),
-                    )),
-                ),
-                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 200.0)),
-                &AntigravityConfig::default()
-            )
-            .is_some());
     }
 }
