@@ -113,6 +113,9 @@ pub struct KinaraApp {
     show_controls: bool,
     show_timeline: bool,
     show_terminal: bool,
+    show_logs: bool,
+    log_level_filter: usize,
+    log_export_path: String,
     terminal_input: String,
     theme_applied: bool,
 }
@@ -208,6 +211,9 @@ impl Default for KinaraApp {
             show_controls: true,
             show_timeline: true,
             show_terminal: false,
+            show_logs: false,
+            log_level_filter: 0,
+            log_export_path: "logs/kinara.log".to_string(),
             terminal_input: String::new(),
             theme_applied: false,
         }
@@ -979,6 +985,98 @@ fn finish_panel_effect(
 }
 
 impl KinaraApp {
+    fn collected_logs(&self) -> Vec<String> {
+        let mut out = crate::logging::recent_logs();
+        let ui_logs = self.shared.lock().unwrap().logs.clone();
+        out.extend(ui_logs);
+        out
+    }
+
+    fn export_logs_to_disk(&self) {
+        let path = PathBuf::from(self.log_export_path.trim());
+        let target = if path.as_os_str().is_empty() {
+            PathBuf::from("logs/kinara.log")
+        } else {
+            path
+        };
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let content = self.collected_logs().join("\n");
+        let mut st = self.shared.lock().unwrap();
+        match std::fs::write(&target, content) {
+            Ok(()) => st.logs.push(format!("[Logs] Exported to {target:?}")),
+            Err(e) => st.logs.push(format!("[Logs] Export failed: {e}")),
+        }
+    }
+
+    fn open_logs_folder(&self) {
+        let target = PathBuf::from(self.log_export_path.trim());
+        let dir = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("logs"));
+        let _ = std::fs::create_dir_all(dir);
+        #[cfg(target_os = "windows")]
+        let _ = std::process::Command::new("explorer").arg(dir).spawn();
+        #[cfg(target_os = "macos")]
+        let _ = std::process::Command::new("open").arg(dir).spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+
+    fn draw_logs_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_logs;
+        egui::Window::new("Kinara Logs")
+            .open(&mut open)
+            .default_size([680.0, 360.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Level:");
+                    for (idx, label) in ["All", "Info", "Warn", "Error"].iter().enumerate() {
+                        ui.selectable_value(&mut self.log_level_filter, idx, *label);
+                    }
+                    ui.separator();
+                    if ui.button("Copy All").clicked() {
+                        ctx.copy_text(self.collected_logs().join("\n"));
+                    }
+                    if ui.button("Clear").clicked() {
+                        self.shared.lock().unwrap().logs.clear();
+                        crate::logging::clear();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Export path:");
+                    ui.text_edit_singleline(&mut self.log_export_path);
+                    if ui.button("Export").clicked() {
+                        self.export_logs_to_disk();
+                    }
+                    if ui.button("Open Folder").clicked() {
+                        self.open_logs_folder();
+                    }
+                });
+                ui.separator();
+                let filter = self.log_level_filter;
+                let logs = self.collected_logs();
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for line in &logs {
+                            let show = match filter {
+                                1 => line.contains("[INFO]") || !line.contains('['),
+                                2 => line.contains("[WARN]"),
+                                3 => line.contains("[ERROR]") || line.contains("Error"),
+                                _ => true,
+                            };
+                            if show {
+                                ui.monospace(egui::RichText::new(line).size(11.5));
+                            }
+                        }
+                    });
+            });
+        self.show_logs = open;
+    }
+
     fn render_ui(&mut self, ctx: &egui::Context) {
         self.apply_studio_theme(ctx);
 
@@ -1144,6 +1242,32 @@ impl KinaraApp {
                     }
                     if ui.button("Clear Logs").clicked() {
                         self.shared.lock().unwrap().logs.clear();
+                        crate::logging::clear();
+                        ui.close_menu();
+                    }
+                });
+
+                ui.menu_button("Logs", |ui| {
+                    let label = if self.show_logs {
+                        "Hide Logs"
+                    } else {
+                        "Open Logs"
+                    };
+                    if ui.button(label).clicked() {
+                        self.show_logs = !self.show_logs;
+                        ui.close_menu();
+                    }
+                    if ui.button("Export Logs").clicked() {
+                        self.export_logs_to_disk();
+                        ui.close_menu();
+                    }
+                    if ui.button("Open Logs Folder").clicked() {
+                        self.open_logs_folder();
+                        ui.close_menu();
+                    }
+                    if ui.button("Clear Logs").clicked() {
+                        self.shared.lock().unwrap().logs.clear();
+                        crate::logging::clear();
                         ui.close_menu();
                     }
                 });
@@ -1422,6 +1546,10 @@ impl KinaraApp {
                 },
             );
             });
+        }
+
+        if self.show_logs {
+            self.draw_logs_window(ctx);
         }
 
         if self.show_terminal {

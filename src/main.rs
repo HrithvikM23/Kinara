@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use kinara::export::bvh::export_to_bvh;
 use kinara::export::canonical::CanonicalClip;
 use kinara::export::fbx::{export_to_fbx_with_options, FbxExportOptions, RestPose};
-use kinara::inference::hmr::{fetch_hmr_weights_in, HmrModel};
+use kinara::inference::hmr::{fetch_hmr_weights_in, setup_hmr_venv, HmrModel};
 use kinara::inference::mediapipe::{FaceMeshTracker, MediaPipePoseVariant};
 use kinara::inference::models::{
     all_model_statuses, ensure_model, ExecutionBackend, ModelId, ModelStatus,
@@ -32,6 +32,14 @@ use kinara::video::{is_camera_source, VideoInputSource};
     about = "Markerless 152-bone motion capture with ONNX/DirectML/CUDA, MediaPipe, HMR IPC, Blender live stream, FBX 7.4 & BVH"
 )]
 struct CliArgs {
+    /// Write diagnostic logs to a file (in addition to in-app Logs view)
+    #[arg(long, global = true)]
+    log_file: Option<PathBuf>,
+
+    /// Enable verbose diagnostic logging
+    #[arg(long, short = 'v', global = true)]
+    verbose: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -183,6 +191,16 @@ enum Commands {
         hmr_model: String,
         #[arg(long, default_value = "models")]
         model_dir: PathBuf,
+    },
+
+    /// Create venv-base and install Python dependencies from requirements-hmr.txt
+    SetupHmr {
+        /// Target virtual environment directory
+        #[arg(long, default_value = "venv-base")]
+        venv: PathBuf,
+        /// Optional PyTorch CUDA wheel tag (e.g. cu121, cu124) or cpu
+        #[arg(long)]
+        cuda: Option<String>,
     },
 
     /// Launch native desktop live capture & 3D skeleton preview UI
@@ -526,6 +544,7 @@ fn fetch_preset(preset: &str, mp_pose: &str, hmr_model: &str, model_dir: &Path) 
 
 fn main() -> Result<()> {
     let cli = CliArgs::parse();
+    kinara::logging::init(cli.log_file.as_deref(), cli.verbose)?;
     let Some(cmd) = cli.command else {
         return launch_desktop_ui();
     };
@@ -650,6 +669,10 @@ fn main() -> Result<()> {
             model_dir,
         } => {
             fetch_preset(&preset, &mediapipe_pose, &hmr_model, &model_dir)?;
+        }
+        Commands::SetupHmr { venv, cuda } => {
+            setup_hmr_venv(&venv, cuda.as_deref())?;
+            println!("HMR Python environment ready at {venv:?}");
         }
         Commands::Ui => {
             launch_desktop_ui()?;

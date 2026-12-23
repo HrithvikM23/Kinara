@@ -123,7 +123,7 @@ fn spawn_stderr_drain(stderr: Option<std::process::ChildStderr>) {
         std::thread::spawn(move || {
             let reader = BufReader::new(err);
             for line in reader.lines().map_while(Result::ok) {
-                eprintln!("[hmr_worker] {line}");
+                crate::logging::warn("hmr_worker", &line);
             }
         });
     }
@@ -142,6 +142,9 @@ impl HmrIpcClient {
     ) -> Result<Self> {
         let py = find_python_exe();
         let script = resolve_hmr_script()?;
+        if !self_test && model == HmrModel::Pear {
+            validate_hmr_environment(&py)?;
+        }
         let mut cmd = Command::new(&py);
         cmd.arg(&script)
             .args(["--model", model.as_str(), "--device", device])
@@ -278,6 +281,9 @@ pub fn infer_video_batch(
 ) -> Result<Vec<PoseFrame>> {
     let py = find_python_exe();
     let script = resolve_hmr_script()?;
+    if model == HmrModel::Pear {
+        validate_hmr_environment(&py)?;
+    }
     let mut cmd = Command::new(&py);
     cmd.arg(&script)
         .args([
@@ -345,6 +351,9 @@ pub fn fetch_hmr_weights(model: HmrModel) -> Result<()> {
 pub fn fetch_hmr_weights_in(model: HmrModel, model_dir: &Path) -> Result<()> {
     let py = find_python_exe();
     let script = resolve_hmr_script()?;
+    if model == HmrModel::Pear {
+        validate_hmr_environment(&py)?;
+    }
     let mut cmd = Command::new(&py);
     cmd.arg(&script)
         .args(["--model", model.as_str(), "--fetch-hmr"]);
@@ -366,6 +375,79 @@ pub fn fetch_hmr_weights_in(model: HmrModel, model_dir: &Path) -> Result<()> {
         );
     }
     eprint!("{stderr}");
+    Ok(())
+}
+
+/// Validates that the selected Python interpreter can import core HMR dependencies.
+pub fn validate_hmr_environment(py: &std::ffi::OsStr) -> Result<()> {
+    let mut cmd = Command::new(py);
+    cmd.args([
+        "-c",
+        "import numpy, torch, torchvision, cv2, omegaconf, yaml, safetensors, ultralytics",
+    ]);
+    configure_no_window(&mut cmd);
+    let out = cmd.output().with_context(|| {
+        format!(
+            "Failed to launch Python interpreter {py:?}; run `kinara setup-hmr` or set KINARA_PYTHON"
+        )
+    })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "Python environment {py:?} is missing HMR dependencies ({}). Run `kinara setup-hmr` (or `pip install -r requirements-hmr.txt`) or set KINARA_PYTHON.",
+            stderr.lines().last().unwrap_or("import check failed").trim()
+        );
+    }
+    Ok(())
+}
+
+/// Creates a `venv-base` virtual environment and installs `requirements-hmr.txt`.
+pub fn setup_hmr_venv(venv_dir: &Path, cuda: Option<&str>) -> Result<()> {
+    let req = Path::new("requirements-hmr.txt");
+    if !req.is_file() {
+        bail!("requirements-hmr.txt not found in the current directory");
+    }
+    if !venv_dir.exists() {
+        let base_py = std::env::var_os("KINARA_PYTHON").unwrap_or_else(|| "python".into());
+        crate::logging::info("hmr_setup", &format!("Creating virtual environment at {venv_dir:?}..."));
+        let status = Command::new(&base_py)
+            .arg("-m")
+            .arg("venv")
+            .arg(venv_dir)
+            .status()
+            .with_context(|| format!("Failed to run {base_py:?} -m venv {venv_dir:?}"))?;
+        if !status.success() {
+            bail!("python -m venv {venv_dir:?} failed with {status}");
+        }
+    }
+    let venv_py = if cfg!(windows) {
+        venv_dir.join("Scripts").join("python.exe")
+    } else {
+        venv_dir.join("bin").join("python")
+    };
+    if !venv_py.is_file() {
+        bail!("Expected Python executable missing at {venv_py:?}");
+    }
+    if let Some(tag) = cuda.filter(|s| !s.eq_ignore_ascii_case("cpu")) {
+        let index_url = format!("https://download.pytorch.org/whl/{tag}");
+        crate::logging::info("hmr_setup", &format!("Installing PyTorch ({tag}) from {index_url}..."));
+        let status = Command::new(&venv_py)
+            .args(["-m", "pip", "install", "torch", "torchvision", "--index-url", &index_url])
+            .status()
+            .context("Failed to install CUDA PyTorch wheels")?;
+        if !status.success() {
+            bail!("CUDA PyTorch wheel installation failed with {status}");
+        }
+    }
+    crate::logging::info("hmr_setup", "Installing requirements-hmr.txt...");
+    let status = Command::new(&venv_py)
+        .args(["-m", "pip", "install", "-r"])
+        .arg(req)
+        .status()
+        .context("Failed to install requirements-hmr.txt")?;
+    if !status.success() {
+        bail!("pip install -r requirements-hmr.txt failed with {status}");
+    }
     Ok(())
 }
 

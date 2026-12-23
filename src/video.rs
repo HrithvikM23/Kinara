@@ -378,7 +378,16 @@ impl VideoInputSource {
                             }
                         }
                         FfmpegEvent::Log(LogLevel::Error | LogLevel::Fatal, message)
-                        | FfmpegEvent::Error(message) => last_error = Some(message),
+                        | FfmpegEvent::Error(message) => {
+                            crate::logging::error("ffmpeg", &message);
+                            last_error = Some(message);
+                        }
+                        FfmpegEvent::Log(LogLevel::Warning, message) => {
+                            crate::logging::warn("ffmpeg", &message);
+                        }
+                        FfmpegEvent::Log(LogLevel::Info, message) => {
+                            crate::logging::debug("ffmpeg", &message);
+                        }
                         _ => {}
                     }
                 }
