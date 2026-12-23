@@ -261,7 +261,7 @@ pub fn describe_error(err: &anyhow::Error) -> ErrorReport {
 
     const HINTS: &[(&[&str], &str)] = &[
         (
-            &["kinara_python", "requirements-hmr", "setup-hmr", "kinara_pear_engine_dir", "hmr_worker"],
+            &["kinara_python", "setup-hmr", "kinara_pear_engine_dir", "hmr_worker"],
             "HMR needs a Python environment with PyTorch/CUDA and a PEAR checkout. Run `kinara setup-hmr` and set KINARA_PEAR_ENGINE_DIR, or switch Backend to rtmpose/mediapipe.",
         ),
         (

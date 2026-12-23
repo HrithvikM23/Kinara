@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use glam::{Vec2, Vec3};
-use image::RgbImage;
+use crate::video::RgbImage;
 use ort::session::Session;
 use std::path::Path;
 
@@ -754,7 +754,7 @@ mod tests {
         }
         let path = std::env::var_os("KINARA_RTMPOSE_TEST_IMAGE")
             .expect("set KINARA_RTMPOSE_TEST_IMAGE to a full-body image");
-        let img = image::open(path).unwrap().to_rgb8();
+        let img = crate::video::open_image_rgb(std::path::Path::new(&path)).unwrap();
         let rig = MixamoRig::default();
         for detector in [YoloxVariant::TinyHumanArt, YoloxVariant::Coco] {
             let mut pipeline =

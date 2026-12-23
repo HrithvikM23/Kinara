@@ -1,4 +1,4 @@
-//! Multi-track drag-and-drop video/audio timeline with trim, split, audio detach, and target assignment.
+//! Multi-track drag-and-drop video timeline with trim, split, and target assignment.
 
 use eframe::egui;
 use std::path::PathBuf;
@@ -15,7 +15,6 @@ pub enum ClipTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipKind {
     Video(ClipTarget),
-    Audio,
 }
 
 #[derive(Debug, Clone)]
@@ -29,7 +28,6 @@ pub struct TimelineClip {
     pub trim_in_sec: f64,
     pub trim_out_sec: f64,
     pub source_duration_sec: f64,
-    pub has_audio: bool,
 }
 
 impl TimelineClip {
@@ -49,13 +47,6 @@ pub struct TimelineState {
     pub next_id: u64,
     pub status_msg: Option<String>,
     pending_probes: Vec<(u64, String, std::sync::mpsc::Receiver<Option<f64>>)>,
-    pending_audio: Vec<PendingAudio>,
-}
-
-struct PendingAudio {
-    parent_id: u64,
-    clip: TimelineClip,
-    result: std::sync::mpsc::Receiver<bool>,
 }
 
 impl Default for TimelineState {
@@ -67,7 +58,6 @@ impl Default for TimelineState {
             next_id: 1,
             status_msg: None,
             pending_probes: Vec::new(),
-            pending_audio: Vec::new(),
         }
     }
 }
@@ -113,7 +103,6 @@ impl TimelineState {
             trim_in_sec: 0.0,
             trim_out_sec: dur,
             source_duration_sec: dur,
-            has_audio: true,
         });
     }
 
@@ -149,59 +138,6 @@ impl TimelineState {
             start_sec: at_sec,
             trim_in_sec: split_src,
             ..c
-        });
-    }
-
-    pub fn split_audio(&mut self, clip_id: u64) {
-        let Some(idx) = self.clips.iter().position(|c| c.id == clip_id) else {
-            return;
-        };
-        if !self.clips[idx].has_audio
-            || self.clips[idx].kind == ClipKind::Audio
-            || self.pending_audio.iter().any(|p| p.parent_id == clip_id)
-        {
-            return;
-        }
-        let c = self.clips[idx].clone();
-        let new_id = self.next_id;
-        self.next_id += 1;
-        let wav_path = PathBuf::from(&c.path).with_extension(format!("kinara-{new_id}.wav"));
-        let audio_path = wav_path.to_string_lossy().to_string();
-        let src_path = c.path.clone();
-        let (tx, result) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let ffmpeg_bin = ffmpeg_sidecar::paths::ffmpeg_path();
-            let mut cmd = std::process::Command::new(ffmpeg_bin);
-            cmd.args([
-                "-nostdin",
-                "-n",
-                "-i",
-                &src_path,
-                "-vn",
-                "-acodec",
-                "pcm_s16le",
-                &audio_path,
-            ]);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000);
-            }
-            let _ = tx.send(cmd.output().is_ok_and(|out| out.status.success()));
-        });
-        self.status_msg = Some(format!("Splitting audio from {}…", c.name));
-        self.pending_audio.push(PendingAudio {
-            parent_id: clip_id,
-            clip: TimelineClip {
-                id: new_id,
-                name: format!("{} [Audio]", c.name),
-                path: wav_path.to_string_lossy().to_string(),
-                kind: ClipKind::Audio,
-                track: 2,
-                has_audio: true,
-                ..c
-            },
-            result,
         });
     }
 
@@ -248,7 +184,7 @@ fn probe_duration_sec(path: &str) -> Option<f64> {
         }
     }
     // Fallback: parse `Duration: HH:MM:SS.xx` from bundled ffmpeg stderr
-    let ffmpeg_bin = ffmpeg_sidecar::paths::ffmpeg_path();
+    let ffmpeg_bin = crate::video::ffmpeg_path();
     let mut ff = std::process::Command::new(ffmpeg_bin);
     ff.args(["-i", path]);
     #[cfg(windows)]
@@ -271,34 +207,6 @@ fn probe_duration_sec(path: &str) -> Option<f64> {
 }
 
 pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
-    let mut i = 0;
-    while i < tl.pending_audio.len() {
-        let ok = match tl.pending_audio[i].result.try_recv() {
-            Ok(ok) => ok,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                i += 1;
-                continue;
-            }
-        };
-        let pending = tl.pending_audio.swap_remove(i);
-        if let Some(source) = tl.clips.iter_mut().find(|c| c.id == pending.parent_id) {
-            if ok {
-                source.has_audio = false;
-                tl.status_msg = Some(format!("Split audio from {}", source.name));
-                let clip = TimelineClip {
-                    start_sec: source.start_sec,
-                    trim_in_sec: source.trim_in_sec,
-                    trim_out_sec: source.trim_out_sec,
-                    source_duration_sec: source.source_duration_sec,
-                    ..pending.clip
-                };
-                tl.clips.push(clip);
-            } else {
-                tl.status_msg = Some(format!("Could not split audio from {}", source.name));
-            }
-        }
-    }
     let mut resolved = Vec::new();
     tl.pending_probes
         .retain(|(id, name, rx)| match rx.try_recv() {
@@ -309,7 +217,7 @@ pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
             Err(std::sync::mpsc::TryRecvError::Empty) => true,
         });
-    if !tl.pending_probes.is_empty() || !tl.pending_audio.is_empty() {
+    if !tl.pending_probes.is_empty() {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(50));
     }
@@ -379,7 +287,7 @@ pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
     let track_h = 34.0_f32;
     let ruler_h = 20.0_f32;
     let label_w = 72.0_f32;
-    let total_h = (ruler_h + track_h * 3.0 + 10.0).min(avail.y.max(120.0));
+    let total_h = (ruler_h + track_h * 2.0 + 10.0).min(avail.y.max(96.0));
 
     let (rect, ruler_resp) =
         ui.allocate_exact_size(egui::vec2(avail.x, total_h), egui::Sense::click_and_drag());
@@ -402,7 +310,7 @@ pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
     }
 
     // Track labels & lanes
-    for (t_idx, title) in ["BODY (T1)", "HEAD (T2)", "AUDIO (T3)"].iter().enumerate() {
+    for (t_idx, title) in ["BODY (T1)", "HEAD (T2)"].iter().enumerate() {
         let y = rect.top() + ruler_h + t_idx as f32 * track_h;
         let lane_rect = egui::Rect::from_min_max(
             egui::pos2(rect.left(), y),
@@ -445,12 +353,11 @@ pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
     // Render clips + interactive trim/drag + right-click context menu
     let mut action_target: Option<(u64, ClipTarget)> = None;
     let mut action_split: Option<u64> = None;
-    let mut action_audio: Option<u64> = None;
     let mut action_delete: Option<u64> = None;
 
     let clip_snapshots: Vec<TimelineClip> = tl.clips.clone();
     for clip in &clip_snapshots {
-        let y = rect.top() + ruler_h + (clip.track.min(2) as f32) * track_h + 2.0;
+        let y = rect.top() + ruler_h + (clip.track.min(1) as f32) * track_h + 2.0;
         let x0 = origin_x + clip.start_sec as f32 * tl.px_per_sec;
         let w = (clip.duration_sec() as f32 * tl.px_per_sec).max(18.0);
         let clip_rect = egui::Rect::from_min_size(egui::pos2(x0, y), egui::vec2(w, track_h - 6.0));
@@ -463,10 +370,6 @@ pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
             ClipKind::Video(ClipTarget::Unassigned) => (
                 egui::Color32::from_rgb(36, 44, 84),
                 egui::Color32::from_rgb(130, 118, 185),
-            ),
-            ClipKind::Audio => (
-                egui::Color32::from_rgb(68, 52, 142),
-                egui::Color32::from_rgb(175, 145, 245),
             ),
         };
         painter.rect_filled(clip_rect, 8.0, fill);
@@ -481,7 +384,6 @@ pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
             ClipKind::Video(ClipTarget::Body) => "[BODY] ",
             ClipKind::Video(ClipTarget::Head) => "[HEAD] ",
             ClipKind::Video(ClipTarget::Unassigned) => "",
-            ClipKind::Audio => "[WAV] ",
         };
         let clip_painter = painter.with_clip_rect(clip_rect.shrink(2.0));
         clip_painter.text(
@@ -534,10 +436,6 @@ pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
                     action_split = Some(clip.id);
                     ui.close_menu();
                 }
-                if clip.has_audio && ui.button("Split Audio").clicked() {
-                    action_audio = Some(clip.id);
-                    ui.close_menu();
-                }
             }
             if ui.button("Delete Clip").clicked() {
                 action_delete = Some(clip.id);
@@ -551,9 +449,6 @@ pub fn draw_timeline(ui: &mut egui::Ui, tl: &mut TimelineState) {
     }
     if let Some(id) = action_split {
         tl.split_clip(id, tl.playhead_sec);
-    }
-    if let Some(id) = action_audio {
-        tl.split_audio(id);
     }
     if let Some(id) = action_delete {
         tl.clips.retain(|c| c.id != id);

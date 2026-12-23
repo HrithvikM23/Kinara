@@ -13,7 +13,7 @@ Technical reference for the Rust engine (`src/`), PyTorch HMR IPC bridge (`tools
 5. [Export & Coordinate Binding (`src/export/`)](#5-export--coordinate-binding-srcexport)
 6. [Blender TCP BoneStream Server (`src/network/mod.rs`)](#6-blender-tcp-bonestream-server-srcnetworkmodrs)
 7. [Blender Add-on (`blender_addon/kinara_stream/`)](#7-blender-add-on-blender_addonkinara_stream)
-8. [CLI & Configuration (`src/main.rs`, `src/config.rs`)](#8-cli--configuration-srcmainrs-srcconfigrs)
+8. [CLI & Logging (`src/main.rs`, `src/logging.rs`)](#8-cli--logging-srcmainrs-srcloggingrs)
 
 ---
 
@@ -32,8 +32,9 @@ Technical reference for the Rust engine (`src/`), PyTorch HMR IPC bridge (`tools
 ## 2. Video & Image Ingestion (`src/video.rs`)
 
 - **`VideoInputSource::open(src: &str, fps: Option<f64>) -> Result<Self>`**:
-  - Supports `synthetic:N:WxH`, image directories (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.ppm`, `.webp`), single image files, video files via `ffmpeg-sidecar`, and cameras (`camera:`, `webcam:`, `dshow:`, `/dev/video`).
+  - Supports `synthetic:N:WxH`, image directories (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.ppm`, `.webp`), single image files (native PNG/PPM decoder + FFmpeg fallback for compressed formats), video files via direct FFmpeg PPM pipe, and cameras (`camera:`, `webcam:`, `dshow:`, `/dev/video`).
   - Fails explicitly when a non-synthetic path does not exist or is unsupported.
+- **`RgbImage` & `decode_png_rgba`**: Built-in RGB24 buffer and `flate2`-backed 8-bit PNG/PPM codec (zero `image`/`ffmpeg-sidecar` crate dependency).
 - **`VideoInputSource::read_frame(&mut self) -> Result<Option<RgbImage>>`**: Sequential RGB24 frame reader.
 - **`VideoInputSource::seek_frame(&mut self, index: usize) -> Result<()>`**: Frame seeking for offline/image sources.
 
@@ -59,8 +60,9 @@ Technical reference for the Rust engine (`src/`), PyTorch HMR IPC bridge (`tools
   - Face: `mp_face_det.onnx` (`896` anchors, with BlazePose head-ROI fallback) -> `mp_face_mesh.onnx` (`478` 3D landmarks + geometric `jawOpen`, `mouthSmile`, `eyeBlinkLeft`, `eyeBlinkRight`, `browInnerUp`).
 
 ### `src/inference/hmr.rs` & `tools/hmr_worker.py`
-- **`HmrModel`**: `Pear`, `Exmr`, `FlowHmr`, `Gvhmr`, `Gemx`, `PromptHmr`.
-- **`HmrIpcClient`**: Spawns Python worker over binary stdin/stdout (`<IId` request + `KP` binary response containing `root_pos` and `52` local `3x3` rotations).
+- **`HmrModel`**: `Pear` (external `Pixel-Talk/PEAR` CUDA checkout via `KINARA_PEAR_ENGINE_DIR`).
+- **`setup_hmr_venv`**: Provisions `venv-base` using Python dependencies listed in `Cargo.toml` (`[package.metadata.hmr]`).
+- **`HmrIpcClient`**: Spawns Python worker over binary stdin/stdout (`<IId` request + `KP` binary response containing `root_pos` and `52` local `3x3` rotations), piping worker `stderr` into `kinara::logging`.
 
 ### `src/inference/mod.rs`
 - **`InferenceBackendKind`** & **`MotionInferenceSession`**: Unified open/infer interface across `Rtmpose`, `MediaPipe`, and `Hmr`.
@@ -104,14 +106,19 @@ Technical reference for the Rust engine (`src/`), PyTorch HMR IPC bridge (`tools
 
 ---
 
-## 8. CLI (`src/main.rs`)
+## 8. CLI & Logging (`src/main.rs`, `src/logging.rs`)
 
 Subcommands in `kinara`:
 - `process --input <src> --output <out.fbx|out.bvh|out.json> [--face-input <src>] [flags]` (writes `<stem>_actor<id>.<ext>` per actor when >1 actor is tracked)
 - `stream --input <src> [--port 49168] [--hold] [--output <optional>] [flags]`
 - `export --input <clip.json> --output <out.fbx|out.bvh> [--fps N]`
 - `fetch-models [--preset all|rtmpose|mediapipe|hmr] [--mediapipe-pose lite|full|heavy] [--hmr-model pear] [--model-dir models]`
-- `ui`
+- `setup-hmr [--venv venv-base] [--cuda cu121|cu124|cpu]` (creates `venv-base` and installs `[package.metadata.hmr]` Python deps from `Cargo.toml`)
+- `ui` (requires `ui` feature, enabled by default; omit with `--no-default-features` for headless CLI builds)
 - `info [--model-dir models]` (prints 152-bone rig summary and ONNX model cache status)
 
-Common flags: `--backend`, `--mediapipe-pose`, `--no-mediapipe-hand`, `--mediapipe-face`, `--hmr-model`, `--device`, `--model-dir`, `--filter-strength`, `--no-body-ik`, `--no-hand-ik`, `--no-foot-lock`.
+Global flags: `--log-file <path>` (defaults to `logs/kinara.log`; rotates any previous non-empty log to `logs/kinara-YYYYMMDD-HHMMSS.zip`), `-v`/`--verbose`, `-h`/`--help`, `-V`/`--version`.
+
+Common flags: `--backend`, `--mediapipe-pose`, `--no-mediapipe-hand`, `--mediapipe-face`, `--hmr-model`, `--device`, `--model-dir`, `--filter-strength`, `--max-people`, `--no-body-ik`, `--no-hand-ik`, `--no-foot-lock`, `--rest-pose`, `--overwrite`, `--prepend-tpose`.
+
+Error diagnostics (`src/logging.rs`): `describe_error` / `report_error` logs full error chains and attaches probable-cause hints (FFmpeg, camera, HMR, ONNX providers, downloads, file locks/overwrite, Blender TCP port) surfaced in CLI stderr and the UI `Error Details` dialog.

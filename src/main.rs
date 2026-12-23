@@ -2,7 +2,6 @@
 //! Kinara — Real-Time & Offline Markerless 3D Motion Capture CLI & Desktop UI.
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, Parser, Subcommand};
 use glam::{Mat3, Vec3};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -22,95 +21,69 @@ use kinara::solver::{
     apply_face_bones_from_blendshapes, apply_offline_foot_contacts, LiveFootLock,
     PoseTemporalFilter,
 };
-use kinara::ui::launch_desktop_ui;
 use kinara::video::{is_camera_source, VideoInputSource};
 
-#[derive(Parser, Debug)]
-#[command(
-    name = "kinara",
-    version,
-    about = "Markerless 152-bone motion capture with ONNX/DirectML/CUDA, MediaPipe, HMR IPC, Blender live stream, FBX 7.4 & BVH"
-)]
+fn open_desktop_ui() -> Result<()> {
+    #[cfg(feature = "ui")]
+    {
+        kinara::ui::launch_desktop_ui()
+    }
+    #[cfg(not(feature = "ui"))]
+    {
+        bail!("Desktop UI is disabled in this headless build (rebuild with `--features ui`)")
+    }
+}
+
+#[derive(Debug)]
 struct CliArgs {
-    /// Write diagnostic logs to a file (in addition to in-app Logs view)
-    #[arg(long, global = true)]
     log_file: Option<PathBuf>,
-
-    /// Enable verbose diagnostic logging
-    #[arg(long, short = 'v', global = true)]
     verbose: bool,
-
-    #[command(subcommand)]
+    help: bool,
+    version: bool,
     command: Option<Commands>,
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 struct BackendArgs {
-    /// Pose backend: rtmpose, rtmpose-body, rtmpose-coco, mediapipe, hmr:pear (optional external CUDA backend)
-    #[arg(long, default_value = "rtmpose")]
     backend: String,
-
-    /// MediaPipe pose variant: lite, full, heavy
-    #[arg(long, default_value = "full")]
     mediapipe_pose: String,
-
-    /// Disable MediaPipe 3D hand pipeline
-    #[arg(long)]
     no_mediapipe_hand: bool,
-
-    /// Enable MediaPipe 478-point FaceMesh & blendshapes
-    #[arg(long, default_value_t = false)]
     mediapipe_face: bool,
-
-    /// Optional dedicated closeup face camera/video/image source (runs FaceMesh-478 while `--input` tracks body + head)
-    #[arg(long)]
     face_input: Option<String>,
-
-    /// Default HMR checkpoint/model when `--backend hmr` is selected
-    #[arg(long)]
     hmr_model: Option<String>,
-
-    /// Execution device: auto, directml, cuda, cpu
-    #[arg(long, default_value = "auto")]
     device: String,
-
-    /// Directory where `.onnx` and checkpoint files are cached
-    #[arg(long, default_value = "models")]
     model_dir: PathBuf,
-
-    /// Adaptive temporal filter strength (1.0 - 100.0)
-    #[arg(long, default_value_t = 50.0)]
     filter_strength: f64,
-
-    /// Maximum tracked actors per frame
-    #[arg(long, default_value_t = 1)]
     max_people: usize,
-
-    /// Disable knee/elbow hinge constraints
-    #[arg(long)]
     no_body_ik: bool,
-
-    /// Disable finger/hand solving
-    #[arg(long)]
     no_hand_ik: bool,
-
-    /// Disable foot lock
-    #[arg(long)]
     no_foot_lock: bool,
 }
 
-#[derive(Args, Debug, Clone, Default)]
+impl Default for BackendArgs {
+    fn default() -> Self {
+        Self {
+            backend: "rtmpose".into(),
+            mediapipe_pose: "full".into(),
+            no_mediapipe_hand: false,
+            mediapipe_face: false,
+            face_input: None,
+            hmr_model: None,
+            device: "auto".into(),
+            model_dir: PathBuf::from("models"),
+            filter_strength: 50.0,
+            max_people: 1,
+            no_body_ik: false,
+            no_hand_ik: false,
+            no_foot_lock: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 struct ExportFlags {
-    /// Optional FBX bind rest pose: t or a (-45 deg arm bind)
-    #[arg(long)]
     rest_pose: Option<String>,
-
-    /// Replace existing output files rather than refusing to overwrite them
-    #[arg(long)]
     overwrite: bool,
-
-    /// Prepend a leading bind rest pose keyframe at frame 0 (FBX only)
-    #[arg(long)]
     prepend_tpose: bool,
 }
 
@@ -133,84 +106,208 @@ impl ExportFlags {
     }
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Debug)]
 enum Commands {
-    /// Process video/images into Binary FBX 7.4, BVH, or canonical 152-bone JSON
     Process {
-        #[arg(short, long)]
         input: String,
-        #[arg(short, long)]
         output: PathBuf,
-        #[arg(long, default_value_t = 30.0)]
         fps: f64,
-        #[command(flatten)]
         opts: BackendArgs,
-        #[command(flatten)]
         export: ExportFlags,
     },
-
-    /// Stream live 152-bone poses to Blender over TCP (with multi-actor bake & selection)
     Stream {
-        #[arg(short, long, default_value = "synthetic:30:640x480")]
         input: String,
-        #[arg(long, default_value_t = BLENDER_STREAM_PORT)]
         port: u16,
-        #[arg(long, default_value_t = 30.0)]
         fps: f64,
-        #[arg(long)]
         output: Option<PathBuf>,
-        /// Keep TCP server open after input finishes so Blender can trigger Bake
-        #[arg(long)]
         hold: bool,
-        #[command(flatten)]
         opts: BackendArgs,
-        #[command(flatten)]
         export: ExportFlags,
     },
-
-    /// Convert a canonical 152-bone JSON clip into Binary FBX 7.4 or BVH
     Export {
-        #[arg(short, long)]
         input: PathBuf,
-        #[arg(short, long)]
         output: PathBuf,
-        #[arg(long)]
         fps: Option<f64>,
-        #[command(flatten)]
         export: ExportFlags,
     },
-
-    /// Pre-fetch ONNX or HMR models into the model cache directory
     FetchModels {
-        /// Preset to fetch: rtmpose, mediapipe, hmr, or all
-        #[arg(long, default_value = "all")]
         preset: String,
-        #[arg(long, default_value = "full")]
         mediapipe_pose: String,
-        #[arg(long, default_value = "pear")]
         hmr_model: String,
-        #[arg(long, default_value = "models")]
         model_dir: PathBuf,
     },
-
-    /// Create venv-base and install Python dependencies from requirements-hmr.txt
     SetupHmr {
-        /// Target virtual environment directory
-        #[arg(long, default_value = "venv-base")]
         venv: PathBuf,
-        /// Optional PyTorch CUDA wheel tag (e.g. cu121, cu124) or cpu
-        #[arg(long)]
         cuda: Option<String>,
     },
-
-    /// Launch native desktop live capture & 3D skeleton preview UI
     Ui,
-
-    /// Display 152-bone rig, backend, and model cache information
     Info {
-        #[arg(long, default_value = "models")]
         model_dir: PathBuf,
     },
+}
+
+const HELP_TEXT: &str = "\
+Kinara - Markerless 152-bone motion capture (ONNX/DirectML/CUDA, MediaPipe, HMR IPC, Blender TCP, FBX 7.4 & BVH)
+
+USAGE:
+  kinara [OPTIONS] [COMMAND]
+
+GLOBAL OPTIONS:
+  --log-file <PATH>   Write diagnostic logs to a file (rotates previous log to .zip)
+  -v, --verbose       Enable verbose diagnostic logging
+  -h, --help          Print help
+  -V, --version       Print version
+
+COMMANDS:
+  process       Process video/images into Binary FBX 7.4, BVH, or canonical JSON
+  stream        Stream live 152-bone poses to Blender over TCP
+  export        Convert a canonical JSON clip into Binary FBX 7.4 or BVH
+  fetch-models  Pre-fetch ONNX or HMR models into the model cache directory
+  setup-hmr     Create venv-base and install optional HMR Python dependencies (from Cargo.toml)
+  ui            Launch native desktop live capture & 3D skeleton preview UI (default)
+  info          Display 152-bone rig, backend, and model cache information";
+
+fn next_flag_val(
+    flag: &str,
+    inline: Option<&str>,
+    iter: &mut impl Iterator<Item = String>,
+) -> Result<String> {
+    if let Some(v) = inline {
+        return Ok(v.to_owned());
+    }
+    iter.next()
+        .with_context(|| format!("Missing value for {flag}"))
+}
+
+fn parse_backend_or_export(
+    flag: &str,
+    inline: Option<&str>,
+    iter: &mut impl Iterator<Item = String>,
+    opts: &mut BackendArgs,
+    export: &mut ExportFlags,
+) -> Result<bool> {
+    match flag {
+        "--backend" => opts.backend = next_flag_val(flag, inline, iter)?,
+        "--mediapipe-pose" => opts.mediapipe_pose = next_flag_val(flag, inline, iter)?,
+        "--no-mediapipe-hand" => opts.no_mediapipe_hand = true,
+        "--mediapipe-face" => opts.mediapipe_face = true,
+        "--face-input" => opts.face_input = Some(next_flag_val(flag, inline, iter)?),
+        "--hmr-model" => opts.hmr_model = Some(next_flag_val(flag, inline, iter)?),
+        "--device" => opts.device = next_flag_val(flag, inline, iter)?,
+        "--model-dir" => opts.model_dir = PathBuf::from(next_flag_val(flag, inline, iter)?),
+        "--filter-strength" => opts.filter_strength = next_flag_val(flag, inline, iter)?.parse()?,
+        "--max-people" => opts.max_people = next_flag_val(flag, inline, iter)?.parse()?,
+        "--no-body-ik" => opts.no_body_ik = true,
+        "--no-hand-ik" => opts.no_hand_ik = true,
+        "--no-foot-lock" => opts.no_foot_lock = true,
+        "--rest-pose" => export.rest_pose = Some(next_flag_val(flag, inline, iter)?),
+        "--overwrite" => export.overwrite = true,
+        "--prepend-tpose" => export.prepend_tpose = true,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliArgs> {
+    let mut iter = args.into_iter().skip(1);
+    let (mut log_file, mut verbose, mut help, mut version) = (None, false, false, false);
+    let mut subcmd: Option<String> = None;
+
+    let (mut input, mut output, mut fps) = (None, None, None);
+    let (mut port, mut hold) = (BLENDER_STREAM_PORT, false);
+    let (mut preset, mut hmr_opt) = ("all".to_string(), "pear".to_string());
+    let (mut venv, mut cuda) = (PathBuf::from("venv-base"), None);
+    let mut opts = BackendArgs::default();
+    let mut export = ExportFlags::default();
+
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(f, v)| (f, Some(v)));
+        if !flag.starts_with('-') && subcmd.is_none() {
+            subcmd = Some(arg);
+            continue;
+        }
+        match flag {
+            "--log-file" => log_file = Some(PathBuf::from(next_flag_val(flag, inline, &mut iter)?)),
+            "-v" | "--verbose" => verbose = true,
+            "-h" | "--help" => help = true,
+            "-V" | "--version" => version = true,
+            "-i" | "--input" => input = Some(next_flag_val(flag, inline, &mut iter)?),
+            "-o" | "--output" => output = Some(PathBuf::from(next_flag_val(flag, inline, &mut iter)?)),
+            "--fps" => fps = Some(next_flag_val(flag, inline, &mut iter)?.parse()?),
+            "--port" => port = next_flag_val(flag, inline, &mut iter)?.parse()?,
+            "--hold" => hold = true,
+            "--preset" => preset = next_flag_val(flag, inline, &mut iter)?,
+            "--venv" => venv = PathBuf::from(next_flag_val(flag, inline, &mut iter)?),
+            "--cuda" => cuda = Some(next_flag_val(flag, inline, &mut iter)?),
+            "--hmr-model" => {
+                let v = next_flag_val(flag, inline, &mut iter)?;
+                hmr_opt = v.clone();
+                opts.hmr_model = Some(v);
+            }
+            _ => {
+                if !parse_backend_or_export(flag, inline, &mut iter, &mut opts, &mut export)? {
+                    bail!("Unexpected argument '{arg}'. Run `kinara --help` for usage.");
+                }
+            }
+        }
+    }
+
+    if help || version || subcmd.is_none() {
+        return Ok(CliArgs {
+            log_file,
+            verbose,
+            help,
+            version,
+            command: None,
+        });
+    }
+
+    let command = match subcmd.as_deref().unwrap() {
+        "process" => Commands::Process {
+            input: input.context("Missing required `--input` for `process`")?,
+            output: output.context("Missing required `--output` for `process`")?,
+            fps: fps.unwrap_or(30.0),
+            opts,
+            export,
+        },
+        "stream" => Commands::Stream {
+            input: input.unwrap_or_else(|| "synthetic:30:640x480".to_string()),
+            port,
+            fps: fps.unwrap_or(30.0),
+            output,
+            hold,
+            opts,
+            export,
+        },
+        "export" => Commands::Export {
+            input: PathBuf::from(input.context("Missing required `--input` for `export`")?),
+            output: output.context("Missing required `--output` for `export`")?,
+            fps,
+            export,
+        },
+        "fetch-models" => Commands::FetchModels {
+            preset,
+            mediapipe_pose: opts.mediapipe_pose,
+            hmr_model: hmr_opt,
+            model_dir: opts.model_dir,
+        },
+        "setup-hmr" => Commands::SetupHmr { venv, cuda },
+        "ui" => Commands::Ui,
+        "info" => Commands::Info {
+            model_dir: opts.model_dir,
+        },
+        other => bail!("Unknown command '{other}'. Run `kinara --help` for usage."),
+    };
+
+    Ok(CliArgs {
+        log_file,
+        verbose,
+        help,
+        version,
+        command: Some(command),
+    })
 }
 
 fn synthetic_oscillating_frame(rig: &MixamoRig, frame_index: usize, timestamp: f64) -> PoseFrame {
@@ -557,10 +654,18 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    let cli = CliArgs::parse();
+    let cli = parse_cli(std::env::args())?;
+    if cli.help {
+        println!("{HELP_TEXT}");
+        return Ok(());
+    }
+    if cli.version {
+        println!("kinara {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     kinara::logging::init(cli.log_file.as_deref(), cli.verbose)?;
     let Some(cmd) = cli.command else {
-        let res = launch_desktop_ui();
+        let res = open_desktop_ui();
         kinara::logging::info("kinara", "Session ended");
         return res;
     };
@@ -691,7 +796,7 @@ fn run() -> Result<()> {
             println!("HMR Python environment ready at {venv:?}");
         }
         Commands::Ui => {
-            launch_desktop_ui()?;
+            open_desktop_ui()?;
         }
         Commands::Info { model_dir } => {
             let rig = MixamoRig::default();

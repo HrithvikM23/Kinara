@@ -12,7 +12,7 @@ pub(crate) const GLINT_WHITE: egui::Color32 = egui::Color32::WHITE;
 use anyhow::Result;
 use eframe::egui;
 use glam::{Mat3, Vec3};
-use image::RgbImage;
+use crate::video::{is_camera_source, RgbImage, VideoInputSource};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -30,7 +30,6 @@ use crate::inference::{
 use crate::network::{BlenderStreamServer, BLENDER_STREAM_PORT};
 use crate::skeleton::{MixamoRig, PoseFrame};
 use crate::solver::{apply_face_bones_from_blendshapes, LiveFootLock, PoseTemporalFilter};
-use crate::video::{is_camera_source, VideoInputSource};
 use mannequin::MannequinMesh;
 use timeline::{draw_timeline, ClipTarget, TimelineState};
 use viewport3d::{draw_3d_viewport, ViewportCamera};
@@ -1369,12 +1368,10 @@ impl eframe::App for KinaraApp {
 }
 
 fn load_app_icon() -> Option<Arc<egui::IconData>> {
-    let img = image::load_from_memory(include_bytes!("../../assets/logo.png"))
-        .ok()?
-        .into_rgba8();
-    let (width, height) = img.dimensions();
+    let (width, height, rgba) =
+        crate::video::decode_png_rgba(include_bytes!("../../assets/logo.png")).ok()?;
     Some(Arc::new(egui::IconData {
-        rgba: img.into_raw(),
+        rgba,
         width,
         height,
     }))

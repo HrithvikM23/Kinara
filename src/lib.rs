@@ -4,5 +4,6 @@ pub mod logging;
 pub mod network;
 pub mod skeleton;
 pub mod solver;
+#[cfg(feature = "ui")]
 pub mod ui;
 pub mod video;

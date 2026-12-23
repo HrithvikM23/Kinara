@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use glam::Vec2;
-use image::RgbImage;
+use crate::video::RgbImage;
 use ort::session::Session;
 use std::path::Path;
 
@@ -1158,7 +1158,7 @@ mod tests {
         }
         let image_path = std::env::var_os("KINARA_MEDIAPIPE_TEST_IMAGE")
             .expect("set KINARA_MEDIAPIPE_TEST_IMAGE to a full-body image with a visible face");
-        let img = image::open(image_path).expect("open test image").to_rgb8();
+        let img = crate::video::open_image_rgb(std::path::Path::new(&image_path)).expect("open test image");
         let mut pipe = MediaPipePipeline::load(
             model_dir,
             ExecutionBackend::Cpu,

@@ -6,7 +6,7 @@ pub mod models;
 pub mod rtmpose;
 
 use anyhow::{bail, Result};
-use image::RgbImage;
+use crate::video::RgbImage;
 use std::path::PathBuf;
 
 use crate::inference::hmr::{HmrIpcClient, HmrModel};

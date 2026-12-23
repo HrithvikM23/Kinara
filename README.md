@@ -62,7 +62,7 @@ flowchart LR
 | **RTMPose WholeBody** (default) | `--backend rtmpose` | `yolox_tiny_humanart.onnx` + `rtmpose_m_wholebody.onnx` | Single-pass 133-keypoint body, feet & L/R hands with inferred 3D rotations from 2D observations |
 | **RTMPose Modular** | `--backend rtmpose-body` | `yolox_tiny_humanart.onnx` + `rtmpose_m_body.onnx` + `rtmpose_m_hand.onnx` | 17-keypoint body + forearm-guided 21-keypoint hand crops |
 | **MediaPipe ONNX** | `--backend mediapipe` | `mp_person_det.onnx` + `blaze_pose_{lite,full,heavy}.onnx` + `mp_palm_det.onnx` + `mp_hand_cv.onnx` + `mp_face_det.onnx` + `mp_face_mesh.onnx` | Direct 3D metric world landmarks (`33` body, `21` per hand) + optional 478-point FaceMesh & geometric blendshapes |
-| **PyTorch HMR IPC** | `--backend hmr[:model]` | Python worker (`tools/hmr_worker.py`) over binary stdin/stdout pipe | Optional PEAR CUDA backend; requires an external engine, Python dependencies, and weights. Other HMR models are not integrated. |
+| **PyTorch HMR IPC** | `--backend hmr[:pear]` | Python worker (`tools/hmr_worker.py`) over binary stdin/stdout pipe | Optional PEAR CUDA backend; requires an external `Pixel-Talk/PEAR` checkout, Python dependencies (`kinara setup-hmr`), and weights. |
 
 ---
 
@@ -122,23 +122,25 @@ The TCP stream is a localhost Blender protocol. It does not replace the former U
 
 ```text
 Kinara/
- ├── Cargo.toml                 # Rust manifest (glam, ort, ffmpeg-sidecar, clap, serde, image)
+ ├── Cargo.toml                 # Rust manifest (glam, ort, flate2, serde, anyhow; optional eframe) + [package.metadata.hmr]
  ├── blender_addon/
  │    ├── kinara_stream/        # Blender 4.0+/5.x add-on (constants, rig, bake, stream, ui)
  │    └── kinara_stream.zip     # Packaged installable add-on archive
  ├── docs/
  │    ├── functions.md          # Subsystem and API technical reference
  │    ├── ik_and_skeleton.md    # 152-bone hierarchy, solver math & Binary FBX 7.4 spec
- │    └── programflow.mmd       # End-to-end Mermaid pipeline diagram
+ │    ├── programflow.mmd       # End-to-end Mermaid pipeline diagram
+ │    └── verification.md       # Setup, HMR preflight, and verification commands
  ├── src/
  │    ├── skeleton.rs           # 152-bone MixamoRig, PoseFrame, Y_TO_Z, FK & Procrustes math
  │    ├── inference/            # models.rs (JIT + ORT + cache status), rtmpose.rs, mediapipe.rs, hmr.rs
  │    ├── solver/               # body_constraints.rs, hand_constraints.rs, head_solver.rs, filter.rs, foot_lock.rs
  │    ├── export/               # coords.rs, fbx.rs (Binary FBX 7.4), bvh.rs, canonical.rs (JSON v2)
  │    ├── network/mod.rs        # BlenderStreamServer (TCP 49168, R/S/V/B/A/H/D/Z/F)
- │    ├── ui/                   # Native egui studio, 3D mannequin viewport, multi-track timeline
- │    ├── video.rs              # VideoInputSource (FFmpeg, dir, image, camera, synthetic)
- │    └── main.rs               # CLI (process, stream, export, fetch-models, ui, info)
+ │    ├── ui/                   # Optional native egui studio (`ui` feature), 3D mannequin, timeline
+ │    ├── logging.rs            # Per-runtime logs (`logs/kinara.log` + `.zip` rotation) & error hints
+ │    ├── video.rs              # VideoInputSource (direct FFmpeg PPM pipe, native PNG/PPM, camera, synthetic)
+ │    └── main.rs               # CLI (process, stream, export, fetch-models, setup-hmr, ui, info)
  └── tools/
       └── hmr_worker.py         # PyTorch HMR IPC worker (binary stdin/stdout pipe)
 ```
@@ -147,6 +149,7 @@ Kinara/
 
 ## 📚 Documentation
 
+- **[Setup & Verification Guide](./docs/verification.md)** — Native/headless builds, optional PEAR HMR setup, and test suite.
 - **[Program Flow Diagram](./docs/programflow.mmd)** — End-to-end pipeline architecture in Mermaid.
 - **[152-Bone Rig, Solvers & Binary FBX Spec](./docs/ik_and_skeleton.md)** — Coordinate frames, kinematics, foot lock, and FBX 7.4 layout.
 - **[Subsystem & Function Reference](./docs/functions.md)** — Module-by-module API reference across Rust, Python IPC, and Blender add-on.

@@ -87,9 +87,6 @@ if exist "tools" (
     if not exist "dist\tools" mkdir "dist\tools" || goto :package_failed
     xcopy /E /I /Y "tools" "dist\tools" >nul || goto :package_failed
 )
-if exist "requirements-hmr.txt" (
-    copy /Y "requirements-hmr.txt" "dist\requirements-hmr.txt" >nul || goto :package_failed
-)
 
 :: 4. Bundle FFmpeg into .\dist\ (models are downloaded on-demand inside the app)
 echo.
@@ -115,7 +112,7 @@ powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $dir=Join-Path ([
 
 :ffmpeg_done
 
-:: 5. Optional Python HMR environment (venv-base via requirements-hmr.txt)
+:: 5. Optional Python HMR environment (venv-base via Cargo.toml [package.metadata.hmr])
 echo.
 if exist "venv-base\Scripts\python.exe" (
     echo [5/5] Python HMR environment already present in .\venv-base.

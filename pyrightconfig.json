@@ -2,8 +2,7 @@
   "venvPath": ".",
   "venv": ".venv",
   "extraPaths": [
-    "tools",
-    "tools/pear_engine"
+    "tools"
   ],
   "include": [
     "tools/hmr_worker.py",
@@ -12,8 +11,7 @@
   ],
   "exclude": [
     ".venv",
-    "target",
-    "tools/pear_engine",
-    "tools/pear_packages"
+    "venv-base",
+    "target"
   ]
 }

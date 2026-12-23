@@ -2,17 +2,19 @@
 
 ## Native engine
 
-- On Windows, use the stable MSVC Rust toolchain with Visual Studio C++ Build Tools and Windows SDK. Build from the checkout with `cargo build --locked`. The default build includes DirectML; `--device cpu` runs ONNX on CPU, and `--features cuda` builds CUDA provider support (a matching CUDA runtime is still required).
-- Install FFmpeg with `ffmpeg` on `PATH`, or place a working standalone FFmpeg next to `kinara.exe`. Verify with `ffmpeg -version`. FFmpeg is not needed for image input or `synthetic:`. Kinara uses `ffprobe` when available for exact rational FPS and timeline media duration. On Windows, use `camera:0` for the first DirectShow video device or `dshow:<device name>` for a specific device. On Linux, use `camera:0` or `/dev/video0`.
+- On Windows, use the stable MSVC Rust toolchain with Visual Studio C++ Build Tools and Windows SDK. Build from the checkout with `cargo build --locked` (default includes DirectML + Desktop UI; use `--no-default-features` for a minimal headless CLI build, or `--features cuda` for CUDA provider support).
+- Install FFmpeg with `ffmpeg` on `PATH`, or place a working standalone FFmpeg next to `kinara.exe` (or set `KINARA_FFMPEG`). Verify with `ffmpeg -version`. FFmpeg is not needed for PNG/PPM image inputs or `synthetic:`. Kinara uses `ffprobe` when available for exact rational FPS and timeline media duration. On Windows, use `camera:0` for the first DirectShow video device or `dshow:<device name>` for a specific device. On Linux, use `camera:0` or `/dev/video0`.
 - ONNX inference does not require Python, OpenCV, or HMR model weights. Use `kinara info --model-dir <directory>` to inspect the cache. Fetch only the backend you need with `kinara fetch-models --preset rtmpose` or `--preset mediapipe`; `--preset all` also requests HMR assets.
+- Runtime logs default to `logs/kinara.log` (or `--log-file <path>`). On each startup, any non-empty previous log is zipped into `logs/kinara-YYYYMMDD-HHMMSS.zip` before opening a fresh log.
 
 ## Optional HMR backend
 
 PEAR is the only integrated HMR model and is **not installed by the normal Kinara build**. Use a CUDA-capable NVIDIA GPU and an isolated Python environment with CUDA PyTorch, full PyTorch3D (including `pytorch3d.structures`), NumPy, OpenCV, OmegaConf, and the PEAR upstream requirements. `--device cpu` is not supported by upstream PEAR. Kinara resolves the interpreter from `KINARA_PYTHON`, an activated virtual environment, a local virtual environment, or `python` on `PATH`, in that order. Check the environment shown in a startup error: installing NumPy alone does not install PEAR or its other requirements.
 
-1. Get a complete trusted checkout of [Pixel-Talk/PEAR](https://github.com/Pixel-Talk/PEAR) in a separate directory. The Kinara adapter matches the upstream layout at `230fa1534367c9f357c1c192a328cdc87ab4491c`. The partial files under `tools/pear_engine` are not a complete engine. Install upstream requirements in your selected Python environment; Windows CUDA/PyTorch3D compatibility must be checked for that environment.
-2. Supply a trusted PEAR checkpoint with `KINARA_HMR_CHECKPOINT`, or use `kinara fetch-models --preset hmr --hmr-model pear` to place it in the model cache (~2.69 GB for the checkpoint). The optional local YOLO detector uses Ultralytics; fallback crops use the full frame.
-3. In PowerShell, point Kinara to your checkout and run a real initialization check before opening the capture UI:
+1. Provision `venv-base` with `kinara setup-hmr` (installs Python dependencies declared under `[package.metadata.hmr]` in `Cargo.toml` with automatic NVIDIA CUDA wheel detection).
+2. Get a complete trusted checkout of [Pixel-Talk/PEAR](https://github.com/Pixel-Talk/PEAR) in a separate directory. The Kinara adapter matches the upstream layout at `230fa1534367c9f357c1c192a328cdc87ab4491c`. Install upstream PEAR requirements in your selected Python environment; Windows CUDA/PyTorch3D compatibility must be checked for that environment.
+3. Supply a trusted PEAR checkpoint with `KINARA_HMR_CHECKPOINT`, or use `kinara fetch-models --preset hmr --hmr-model pear` to place it in the model cache (~2.69 GB for the checkpoint). The optional local YOLO detector uses Ultralytics; fallback crops use the full frame.
+4. In PowerShell, point Kinara to your checkout and run a real initialization check before opening the capture UI:
 
 ```powershell
 $env:KINARA_PEAR_ENGINE_DIR = 'C:\path\to\complete\PEAR'
@@ -29,7 +31,9 @@ The Rust IPC roundtrip uses the real worker in a standard-library-only protocol 
 ```sh
 cargo fmt --check
 cargo check --locked
+cargo check --no-default-features --locked
 cargo test --locked
+cargo test --no-default-features --locked
 cargo clippy --all-targets --locked -- -D warnings
 python -m unittest discover -s tools -v
 python blender_addon/package.py --check

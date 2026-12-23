@@ -1,7 +1,7 @@
 //! ONNX model registry, JIT downloader, ORT session initialization, and image/tensor helpers.
 
 use anyhow::{bail, Context, Result};
-use image::RgbImage;
+use crate::video::RgbImage;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -895,8 +895,8 @@ mod tests {
         // Red marker at +X from center (50,50); Blue marker at +Y from center (50,50).
         for dy in -4i32..=4 {
             for dx in -4i32..=4 {
-                img.put_pixel((80 + dx) as u32, (50 + dy) as u32, image::Rgb([255, 0, 0]));
-                img.put_pixel((50 + dx) as u32, (80 + dy) as u32, image::Rgb([0, 0, 255]));
+                img.put_pixel((80 + dx) as u32, (50 + dy) as u32, crate::video::Rgb([255, 0, 0]));
+                img.put_pixel((50 + dx) as u32, (80 + dy) as u32, crate::video::Rgb([0, 0, 255]));
             }
         }
         // Hand/body pointing along +X (up_dir = (1, 0)): crop top (-y) must see Red, crop right (+x) must see Blue.

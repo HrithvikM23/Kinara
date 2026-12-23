@@ -2,7 +2,7 @@
 
 use anyhow::{bail, Context, Result};
 use glam::{Mat3, Vec3};
-use image::RgbImage;
+use crate::video::RgbImage;
 use serde::Deserialize;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -289,7 +289,7 @@ pub fn validate_hmr_environment(py: &std::ffi::OsStr) -> Result<()> {
     let mut cmd = Command::new(py);
     cmd.args([
         "-c",
-        "import numpy, torch, torchvision, cv2, omegaconf, yaml, safetensors, ultralytics",
+        "import numpy, torch, torchvision, cv2, omegaconf, yaml, ultralytics",
     ]);
     super::configure_no_window(&mut cmd);
     let out = cmd.output().with_context(|| {
@@ -300,11 +300,24 @@ pub fn validate_hmr_environment(py: &std::ffi::OsStr) -> Result<()> {
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         bail!(
-            "Python environment {py:?} is missing HMR dependencies ({}). Run `kinara setup-hmr` (or `pip install -r requirements-hmr.txt`) or set KINARA_PYTHON.",
+            "Python environment {py:?} is missing HMR dependencies ({}). Run `kinara setup-hmr` or set KINARA_PYTHON.",
             stderr.lines().last().unwrap_or("import check failed").trim()
         );
     }
     Ok(())
+}
+
+fn hmr_python_deps() -> Vec<&'static str> {
+    let manifest = include_str!("../../Cargo.toml");
+    let Some(sec) = manifest.split("[package.metadata.hmr]").nth(1) else {
+        return Vec::new();
+    };
+    let Some(arr) = sec.split('[').nth(1).and_then(|s| s.split(']').next()) else {
+        return Vec::new();
+    };
+    arr.lines()
+        .filter_map(|l| l.trim().trim_end_matches(',').strip_prefix('"')?.strip_suffix('"'))
+        .collect()
 }
 
 fn has_nvidia_gpu() -> bool {
@@ -313,11 +326,10 @@ fn has_nvidia_gpu() -> bool {
     cmd.output().is_ok_and(|o| o.status.success())
 }
 
-/// Creates a `venv-base` virtual environment and installs `requirements-hmr.txt`.
+/// Creates a `venv-base` virtual environment and installs HMR Python deps from `Cargo.toml`.
 pub fn setup_hmr_venv(venv_dir: &Path, cuda: Option<&str>) -> Result<()> {
-    let req = super::resolve_bundled_path("requirements-hmr.txt")
-        .filter(|p| p.is_file())
-        .context("requirements-hmr.txt not found in the working directory or next to the Kinara installation")?;
+    let deps = hmr_python_deps();
+    anyhow::ensure!(!deps.is_empty(), "No [package.metadata.hmr] Python deps found in Cargo.toml");
     if !venv_dir.exists() {
         let base_py = std::env::var_os("KINARA_PYTHON").unwrap_or_else(|| "python".into());
         crate::logging::info("hmr_setup", &format!("Creating virtual environment at {venv_dir:?}..."));
@@ -355,14 +367,14 @@ pub fn setup_hmr_venv(venv_dir: &Path, cuda: Option<&str>) -> Result<()> {
             bail!("CUDA PyTorch wheel installation failed with {status}");
         }
     }
-    crate::logging::info("hmr_setup", "Installing requirements-hmr.txt...");
+    crate::logging::info("hmr_setup", "Installing HMR Python dependencies...");
     let status = Command::new(&venv_py)
-        .args(["-m", "pip", "install", "-r"])
-        .arg(&req)
+        .args(["-m", "pip", "install"])
+        .args(&deps)
         .status()
-        .context("Failed to install requirements-hmr.txt")?;
+        .context("Failed to install HMR Python dependencies")?;
     if !status.success() {
-        bail!("pip install -r requirements-hmr.txt failed with {status}");
+        bail!("pip install failed with {status}");
     }
     Ok(())
 }
@@ -475,6 +487,13 @@ mod tests {
             panic!("non-finite rotation accepted");
         };
         assert!(error.to_string().contains("Non-finite HMR rotation"));
+    }
+
+    #[test]
+    fn cargo_toml_hmr_deps_parse_cleanly() {
+        let deps = hmr_python_deps();
+        assert!(deps.iter().any(|d| d.starts_with("numpy")));
+        assert!(deps.iter().any(|d| d.starts_with("torch")));
     }
 
     #[test]
